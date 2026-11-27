@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { hostname } from "node:os";
 import { setDefaultResultOrder } from "node:dns";
 import { mkdir, readdir, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -46,7 +47,8 @@ type Run = {
 type Fill = { buyOrderId?: string; sellOrderId?: string; error?: string; tries?: number; buyAt?: number; cancelAsked?: boolean };
 type Creds = { clientId: string; accessToken: string };
 
-const owner = randomUUID();
+/** Lock owner names the machine and process, so a log can say who holds the desk. */
+const owner = `${hostname()}:${process.pid}:${randomUUID().slice(0, 8)}`;
 const claimed = new Set<string>();
 const fills = new Map<string, Fill>();
 const pending = new Map<string, OrderIntent>();
@@ -65,6 +67,12 @@ const warnedAt = new Map<string, number>();
 const staleLogged = new Set<string>();
 let reconcileBusy = false;
 let reconcileAgain = false;
+
+/** HH:MM:SS IST. */
+function hms(ts: number): string {
+  const d = new Date(ts + (5 * 60 + 30) * 60_000);
+  return d.toISOString().slice(11, 19);
+}
 
 function flattenUnknown(): boolean {
   return process.env.ARTHA_FLATTEN_UNKNOWN === "1";
@@ -176,24 +184,62 @@ async function main(env: DhanEnv) {
       await sleep(Math.min(wait, 30_000));
       continue;
     }
+    let lockWait = false;
     try {
       await runSession(env);
     } catch (err) {
+      lockWait = err instanceof LockBusy;
       acceptOrders = false;
       note = err instanceof Error ? err.message : "The Mumbai watcher stopped.";
-      console.error("[desk] session stopped:", note);
+      if (!lockWait) console.error("[desk] session stopped:", note);
     }
     phase = deskPhase();
     if (phase === "shutdown" || phase === "sleep") continue;
-    const login = /login failed|too many attempts|every 2 minutes|access token/i.test(note);
-    await sleep(login ? 130_000 : 2000);
+    const login = /login failed|too many attempts|every 2 minutes|access token|invalid totp/i.test(note);
+    await sleep(login ? 130_000 : lockWait ? 15_000 : 2000);
+  }
+}
+
+class LockBusy extends Error {}
+
+async function lockHolder(): Promise<string> {
+  try {
+    const rows = await niftyQuery<{ owner: string; age: number }>(
+      "select owner, extract(epoch from now() - beat)::float8 as age from desk_lock where id = 1",
+    );
+    const row = rows[0];
+    return row ? `${row.owner || "(nobody)"}, last beat ${Math.round(Number(row.age))}s ago` : "(no lock row)";
+  } catch (err) {
+    return `unknown (${err instanceof Error ? err.message : "database error"})`;
   }
 }
 
 async function runSession(env: DhanEnv) {
-  note = "Logging in to Dhan.";
+  note = "Taking the desk lock.";
   holdsLock = await within(tryLock(), 12_000, "The database");
-  const token = await within(mintAccessToken(env), 20_000, "Dhan login");
+  if (!holdsLock) {
+    // Only the lock holder logs in. A second process minting tokens with the same TOTP secret ends the
+    // holder's token (Dhan keeps one, one new token per 2 minutes) and gets "Invalid TOTP" / "once every
+    // 2 minutes" itself, which broke the holder's orders. A dead holder's lock lapses after 20 s.
+    const who = await lockHolder();
+    note = `Another process holds the desk (${who}). Waiting; no Dhan login from this one.`;
+    warnOnce("lock-busy", `[desk] desk lock held by ${who}; this process (${owner}) waits and does not log in to Dhan`);
+    throw new LockBusy(note);
+  }
+  console.log(`[desk] desk lock held by this process (${owner})`);
+  // Keep the lock fresh while the chains load (can take longer than the 20 s lapse); the feed's own
+  // heartbeat takes over once it runs.
+  const setupBeat = setInterval(() => void tryLock(), 8_000);
+  try {
+    await openSession(env);
+  } finally {
+    clearInterval(setupBeat);
+  }
+}
+
+async function openSession(env: DhanEnv) {
+  note = "Logging in to Dhan.";
+  const token = await within(mintAccessToken(env), 50_000, "Dhan login");
   const creds = { clientId: env.clientId, accessToken: token };
   note = "Reading the Nifty chain.";
   const chain = await within(loadNiftyBook(creds), 90_000, "The Nifty chain");
@@ -459,7 +505,11 @@ function step(run: Run, nowPhase: DeskPhase, env: DhanEnv) {
     if (intent.side !== "BUY") continue;
     const trade = next.trades.find((row) => row.id === intent.tradeId);
     if (!trade) continue;
-    const label = `${run.symbol} ${trade.buy.type} ${trade.buy.strike} (${trade.buy.securityId}) x${intent.qty}`;
+    const ltp = run.legs.get(trade.buy.securityId)?.ltp ?? 0;
+    // Paper time/price is the interpolated CE/PE cross between two 1-minute closes (each close is stamped at
+    // its bar's start), so it is not a traded price and reads up to ~1-2 min earlier than the chart candle
+    // that shows it. The live order goes out now, at the market.
+    const label = `${run.symbol} ${trade.buy.type} ${trade.buy.strike} (${trade.buy.securityId}) x${intent.qty} [paper cross ${hms(trade.entryTs)} @ ${trade.buy.entry.toFixed(2)}, seen ${hms(now)} LTP ${ltp.toFixed(2)}]`;
     if (!ordersAllowed(nowPhase, "BUY")) {
       console.log(`[desk] paper entry ${label}: no live buy, entries are closed in phase ${nowPhase}`);
       continue;
@@ -481,7 +531,9 @@ function step(run: Run, nowPhase: DeskPhase, env: DhanEnv) {
   const exits = raw.filter((intent) => intent.side === "SELL");
   for (const intent of exits) {
     const trade = next.trades.find((row) => row.id === intent.tradeId);
-    console.log(`[desk] paper exit ${run.symbol} ${trade?.buy.type ?? ""} ${trade?.buy.strike ?? ""} (${intent.securityId}) ${trade?.exitWhy ?? ""} -> live SELL sync`);
+    const ltp = run.legs.get(intent.securityId)?.ltp ?? 0;
+    const at = trade?.exitTs ? `${hms(trade.exitTs)} @ ${(trade.buy.exit ?? 0).toFixed(2)}` : "?";
+    console.log(`[desk] paper exit ${run.symbol} ${trade?.buy.type ?? ""} ${trade?.buy.strike ?? ""} (${intent.securityId}) ${trade?.exitWhy ?? ""} [paper ${at}, seen ${hms(now)} LTP ${ltp.toFixed(2)}] -> live SELL sync`);
   }
   run.book = next;
   if (!acceptOrders || !holdsLock) {
