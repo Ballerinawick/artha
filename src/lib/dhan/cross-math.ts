@@ -1,7 +1,17 @@
-/** ATM only. Buy the rising leg at the circle, one lot, on the 1-minute bar.
- *  Hold while that leg stays ahead. A ₹5 lead that gives back ₹2 closes at the high.
- *  If the other leg is ahead by ₹2 on a later minute, the idea is dead: get out, do not switch.
- *  Default flat is 15:29. The Lightsail desk passes its own cut; the circle rules do not change. */
+/** ATM only. Buy the rising leg at the circle, one lot.
+ *  Hold while that leg stays ahead. A ₹5 lead that gives back ₹2 closes the buy.
+ *  If the other leg is ahead by ₹2 after entry, the idea is dead: get out, do not switch.
+ *  Default flat is 15:29. The Lightsail desk passes its own cut; the circle rules do not change.
+ *
+ *  Two frames:
+ *  - "1m" (default here, used by backtests): detect on closed 1-minute bars. The paper time is
+ *    interpolated, and a "turned" exit is stamped at the peak, so both can read 1–2 minutes earlier
+ *    than the moment the desk can actually fire a live order.
+ *  - "live": detect on 1-second LTP prints (plus the current quote). Paper time and price are the
+ *    quote at detection, which is when the live order goes out. A ₹1 lead is required after a cross,
+ *    exits wait 3 s after entry, and a new entry waits 15 s after an exit, to limit tick whipsaw.
+ *  The desk uses "live" unless ARTHA_CROSS_FRAME=1m.
+ */
 
 import { istClock } from "../market/hours.ts";
 import { inCashSession } from "./day-tape.ts";
@@ -16,6 +26,21 @@ const CASH_FLAT = 15 * 60 + 29;
 export type SessionCut = { lastEntry: number; flat: number };
 
 export const CASH_CUT: SessionCut = { lastEntry: CASH_LAST, flat: CASH_FLAT };
+
+export type CrossFrame = "1m" | "live";
+
+/** The live desk detects on the LTP feed unless this is set to "1m" (closed candles only). */
+export function crossFrame(env: NodeJS.Dict<string> = process.env): CrossFrame {
+  return env.ARTHA_CROSS_FRAME === "1m" ? "1m" : "live";
+}
+
+/** After a live cross, the rising leg must be at least this far ahead before we buy. */
+export const LIVE_CROSS_LEAD = 1;
+/** Ignore exit signals this long after a live entry, so a single noisy tick does not bounce us out. */
+export const LIVE_HOLD_MS = 3_000;
+/** After a live exit, do not buy the same idea again this soon. */
+export const LIVE_COOLDOWN_MS = 15_000;
+
 /** Our lead must open by at least this much before a turn is a real high. */
 const REAL_EXPAND = 5;
 /** Our lead must fall at least this far from that high before the buy is closed. */
@@ -65,7 +90,7 @@ export type CrossTrade = {
   lots: number;
   lot: number;
   expiry: string;
-  frame: "1m";
+  frame: CrossFrame;
   reason: string;
   exitWhy?: ExitWhy;
   buy: CrossSide;
@@ -108,6 +133,7 @@ export function reduceAtm(
   anchor: number,
   now = Date.now(),
   cut: SessionCut = CASH_CUT,
+  frame: CrossFrame = "1m",
 ): BookSnap {
   const seen = new Set(book.seen);
   let trades = book.trades;
@@ -116,9 +142,9 @@ export function reduceAtm(
   let changed = false;
   let open = trades.find((trade) => trade.status === "open") ?? null;
   const pair = atmPair(legs, anchor);
-  const cePts = pair ? samplesOf(pair.ce, now) : [];
-  const pePts = pair ? samplesOf(pair.pe, now) : [];
-  const hits = pair ? pairHits(pair.ce, cePts, pair.pe, pePts) : [];
+  const cePts = pair ? samplesOf(pair.ce, now, frame) : [];
+  const pePts = pair ? samplesOf(pair.pe, now, frame) : [];
+  const hits = pair ? (frame === "live" ? liveHits(pair.ce, cePts, pair.pe, pePts) : pairHits(pair.ce, cePts, pair.pe, pePts)) : [];
 
   const closeOpen = (at: Quote, why: ExitWhy) => {
     if (!open) return;
@@ -131,15 +157,15 @@ export function reduceAtm(
 
   for (const hit of hits) {
     if (open && hit.ceId === open.ceId && hit.peId === open.peId) {
-      const turn = turnOf(open, quotesOf(open, legs, now), hit.t);
+      const turn = turnOf(open, quotesOf(open, legs, now, frame), hit.t, frame);
       if (turn) closeOpen(turn.at, turn.why);
     }
     if (seen.has(hit.id)) continue;
     if (open) continue;
     seen.add(hit.id);
     changed = true;
-    if (!canEnter(hit.t, cut) || hit.t < latestTs(trades)) continue;
-    const opened = openFrom(hit, lot, expiry);
+    if (!canEnter(hit.t, cut) || hit.t < latestTs(trades) + (frame === "live" ? LIVE_COOLDOWN_MS : 0)) continue;
+    const opened = openFrom(hit, lot, expiry, frame);
     if (!opened) continue;
     total += 1;
     trades = [opened, ...trades];
@@ -147,8 +173,8 @@ export function reduceAtm(
   }
 
   if (open) {
-    const path = quotesOf(open, legs, now);
-    const turn = turnOf(open, path, Number.POSITIVE_INFINITY);
+    const path = quotesOf(open, legs, now, frame);
+    const turn = turnOf(open, path, Number.POSITIVE_INFINITY, frame);
     if (turn) closeOpen(turn.at, turn.why);
     else if (mustFlat(now, cut)) {
       const last = [...path].reverse().find((point) => istClock(new Date(point.t)).minutes <= cut.flat);
@@ -178,7 +204,7 @@ export function markTrades(trades: CrossTrade[], priceOf: (id: string) => number
   return changed ? next : trades;
 }
 
-function openFrom(hit: Hit, lot: number, expiry: string): CrossTrade | null {
+function openFrom(hit: Hit, lot: number, expiry: string, frame: CrossFrame = "1m"): CrossTrade | null {
   const buyPut = hit.ceDelta < 0 && hit.peDelta > 0;
   const buyCall = hit.ceDelta > 0 && hit.peDelta < 0;
   if ((!buyPut && !buyCall) || !(lot > 0)) return null;
@@ -192,7 +218,7 @@ function openFrom(hit: Hit, lot: number, expiry: string): CrossTrade | null {
     lots: 1,
     lot,
     expiry,
-    frame: "1m",
+    frame,
     reason: buyCall ? "Call rising" : "Put rising",
     buy: side(buyType, hit),
     status: "open",
@@ -228,31 +254,36 @@ function latestTs(trades: CrossTrade[]): number {
   return last;
 }
 
-function quotesOf(trade: CrossTrade, legs: WaveLeg[], now: number): Quote[] {
+function quotesOf(trade: CrossTrade, legs: WaveLeg[], now: number, frame: CrossFrame = "1m"): Quote[] {
   const ce = legs.find((leg) => leg.contract.securityId === trade.ceId);
   const pe = legs.find((leg) => leg.contract.securityId === trade.peId);
   if (!ce || !pe) return [];
-  return align(samplesOf(ce, now), samplesOf(pe, now));
+  return align(samplesOf(ce, now, frame), samplesOf(pe, now, frame));
 }
 
 function leadOf(trade: CrossTrade, point: Quote): number {
   return trade.buy.type === "CE" ? point.ce - point.pe : point.pe - point.ce;
 }
 
-function turnOf(trade: CrossTrade, path: Quote[], until: number): { at: Quote; why: ExitWhy } | null {
+function turnOf(trade: CrossTrade, path: Quote[], until: number, frame: CrossFrame = "1m"): { at: Quote; why: ExitWhy } | null {
   let peak = 0;
   let at: Quote | null = null;
   const entryMinute = Math.floor(trade.entryTs / MINUTE);
+  const holdUntil = frame === "live" ? trade.entryTs + LIVE_HOLD_MS : 0;
   for (const point of path) {
     if (point.t <= trade.entryTs || point.t >= until) continue;
-    if (Math.floor(point.t / MINUTE) <= entryMinute) continue;
+    if (frame === "live") {
+      if (point.t < holdUntil) continue;
+    } else if (Math.floor(point.t / MINUTE) <= entryMinute) continue;
     const lead = leadOf(trade, point);
     if (lead > peak) {
       peak = lead;
       at = point;
       continue;
     }
-    if (at && peak >= REAL_EXPAND && peak - lead >= REAL_GIVE) return { at, why: "turned" };
+    // 1m books the exit at the peak (known only after the next close). Live books it at the
+    // confirming quote, which is the price a market sell can actually get.
+    if (at && peak >= REAL_EXPAND && peak - lead >= REAL_GIVE) return { at: frame === "live" ? point : at, why: "turned" };
     if (lead <= -FLIP) return { at: point, why: "flipped" };
   }
   return null;
@@ -353,7 +384,87 @@ function segmentHit(call: WaveLeg, a0: Point, a1: Point, put: WaveLeg, b0: Point
   };
 }
 
-function samplesOf(leg: WaveLeg, now: number): Point[] {
+
+/** 1-second prints (and the current LTP), with closed 1-minute closes only as a fallback
+ *  for minutes before the feed was up. A 1m bar is stamped at the minute start but holds the
+ *  close, so the fallback point is placed at the last second of that minute. */
+function liveSamples(leg: WaveLeg, now: number): Point[] {
+  const forming = Math.floor(now / 60_000) * 60_000;
+  const day = istDay(now);
+  const map = new Map<number, number>();
+  for (const bar of leg.bars) {
+    if (!(bar.c > 0) || !inCashSession(bar.t) || istDay(bar.t) !== day) continue;
+    const closeT = bar.t + 59_000;
+    if (closeT >= forming || closeT > now) continue;
+    map.set(closeT, bar.c);
+  }
+  for (const print of leg.prints ?? []) {
+    if (!(print.c > 0) || print.t > now || !inCashSession(print.t)) continue;
+    if (istDay(print.t) !== day) continue;
+    map.set(print.t, print.c);
+  }
+  if (leg.ltp > 0 && inCashSession(now) && istDay(now) === day) {
+    map.set(Math.floor(now / 1000) * 1000, leg.ltp);
+  }
+  const points = despike(
+    [...map.entries()]
+      .sort((a, b) => a[0] - b[0])
+      .map(([t, price]) => ({ t, price })),
+  );
+  if (points.length < 2) return points;
+  const end = points[points.length - 1]!.t;
+  return points.filter((point) => point.t >= end - 7 * 60 * 60 * 1000);
+}
+
+/** A live hit is stamped at the first quote where the rising leg is at least LIVE_CROSS_LEAD
+ *  ahead, not at the interpolated equality. That is the price a market order can actually get. */
+function liveHits(call: WaveLeg, cePts: Point[], put: WaveLeg, pePts: Point[]): Hit[] {
+  if (call.contract.strike !== put.contract.strike) return [];
+  const quotes = align(cePts, pePts);
+  const hits: Hit[] = [];
+  let pending: { side: "CE" | "PE"; ceDelta: number; peDelta: number } | null = null;
+  for (let i = 1; i < quotes.length; i++) {
+    const prev = quotes[i - 1]!;
+    const cur = quotes[i]!;
+    if (cur.t - prev.t > GAP_MS) {
+      pending = null;
+      continue;
+    }
+    const dPrev = prev.ce - prev.pe;
+    const dCur = cur.ce - cur.pe;
+    if (dPrev * dCur < 0) {
+      const ceDelta = cur.ce - prev.ce;
+      const peDelta = cur.pe - prev.pe;
+      const buyPut = ceDelta < 0 && peDelta > 0;
+      const buyCall = ceDelta > 0 && peDelta < 0;
+      pending = buyPut ? { side: "PE", ceDelta, peDelta } : buyCall ? { side: "CE", ceDelta, peDelta } : null;
+    }
+    if (!pending) continue;
+    const lead = pending.side === "CE" ? dCur : -dCur;
+    if (lead >= LIVE_CROSS_LEAD) {
+      const bucket = Math.floor(cur.t / MINUTE) * MINUTE;
+      hits.push({
+        id: `live|${call.contract.securityId}|${put.contract.securityId}|${bucket}`,
+        t: cur.t,
+        ceId: call.contract.securityId,
+        peId: put.contract.securityId,
+        ceStrike: call.contract.strike,
+        peStrike: put.contract.strike,
+        ce: cur.ce,
+        pe: cur.pe,
+        ceDelta: pending.ceDelta,
+        peDelta: pending.peDelta,
+      });
+      pending = null;
+    } else if (lead <= 0) {
+      pending = null;
+    }
+  }
+  return hits;
+}
+
+function samplesOf(leg: WaveLeg, now: number, frame: CrossFrame = "1m"): Point[] {
+  if (frame === "live") return liveSamples(leg, now);
   const forming = Math.floor(now / 60_000) * 60_000;
   const day = istDay(now);
   const map = new Map<number, number>();

@@ -8,7 +8,7 @@ import { niftyQuery } from "@/lib/nifty-db.server";
 import { loadAltBook } from "./alt-load";
 import { sendOrder } from "./board";
 import { dhan, DhanError } from "./client";
-import { crossPnl, EMPTY_BOOK, markTrades, reduceAtm, type BookSnap, type CrossTrade, type WaveLeg } from "./cross-math";
+import { crossFrame, crossPnl, EMPTY_BOOK, markTrades, reduceAtm, type BookSnap, type CrossTrade, type WaveLeg } from "./cross-math";
 import { forgetAccessToken, mintAccessToken, readDhanEnv, type DhanEnv } from "./dhan-auth.server";
 import {
   deskHoldings,
@@ -170,7 +170,8 @@ export function startDesk() {
   started = true;
   owns = true;
   note = "Lightsail owns the book. The feed wakes at 09:08 IST. Live orders start at 09:15.";
-  console.log(`[desk] started. live orders ${liveOrdersEnabled() ? "ON (ARTHA_LIVE=1)" : "OFF"}`);
+  const frame = crossFrame();
+  console.log(`[desk] started. live orders ${liveOrdersEnabled() ? "ON (ARTHA_LIVE=1)" : "OFF"} · cross frame ${frame === "live" ? "live (LTP)" : "1m (candle close)"}`);
   void main(env);
 }
 
@@ -453,13 +454,22 @@ function onTicks(ticks: FeedTick[], runs: Run[], env: DhanEnv) {
       const leg = run.legs.get(tick.securityId);
       if (!leg) continue;
       leg.ltp = tick.ltp;
-      const bucket = Math.floor((tick.ts || Date.now()) / 60_000) * 60_000;
+      const ts = tick.ts || Date.now();
+      const bucket = Math.floor(ts / 60_000) * 60_000;
       const last = leg.bars[leg.bars.length - 1];
       if (!last || last.t !== bucket) {
         leg.bars.push({ t: bucket, c: tick.ltp });
         if (leg.bars.length > 400) leg.bars.shift();
       } else {
         last.c = tick.ltp;
+      }
+      const second = Math.floor(ts / 1000) * 1000;
+      const lastPrint = leg.prints[leg.prints.length - 1];
+      if (!lastPrint || lastPrint.t !== second) {
+        leg.prints.push({ t: second, c: tick.ltp });
+        if (leg.prints.length > 8000) leg.prints.shift();
+      } else {
+        lastPrint.c = tick.ltp;
       }
       tickBuf.push({
         day: istDateKey(),
@@ -497,7 +507,8 @@ function step(run: Run, nowPhase: DeskPhase, env: DhanEnv) {
   const priceOf = (id: string) => run.legs.get(id)?.ltp;
   const marked = markTrades(run.book.trades, priceOf);
   const base = marked === run.book.trades ? run.book : { ...run.book, trades: marked };
-  let next = reduceAtm(base, [...run.legs.values()], run.lot, run.expiry, anchor, now, SERVER_CUT);
+  const frame = crossFrame();
+  let next = reduceAtm(base, [...run.legs.values()], run.lot, run.expiry, anchor, now, SERVER_CUT, frame);
   if (nowPhase === "flatten") next = clampFlat(next, priceOf, now);
   const raw = orderIntents(run.book, next, run.symbol);
   const buys: OrderIntent[] = [];
@@ -506,10 +517,9 @@ function step(run: Run, nowPhase: DeskPhase, env: DhanEnv) {
     const trade = next.trades.find((row) => row.id === intent.tradeId);
     if (!trade) continue;
     const ltp = run.legs.get(trade.buy.securityId)?.ltp ?? 0;
-    // Paper time/price is the interpolated CE/PE cross between two 1-minute closes (each close is stamped at
-    // its bar's start), so it is not a traded price and reads up to ~1-2 min earlier than the chart candle
-    // that shows it. The live order goes out now, at the market.
-    const label = `${run.symbol} ${trade.buy.type} ${trade.buy.strike} (${trade.buy.securityId}) x${intent.qty} [paper cross ${hms(trade.entryTs)} @ ${trade.buy.entry.toFixed(2)}, seen ${hms(now)} LTP ${ltp.toFixed(2)}]`;
+    // In live frame, paper time/price is the LTP at detection, which is also when this buy goes out.
+    // In 1m frame, paper is the interpolated cross of two closed minutes and can read 1–2 min early.
+    const label = `${run.symbol} ${trade.buy.type} ${trade.buy.strike} (${trade.buy.securityId}) x${intent.qty} [paper ${hms(trade.entryTs)} @ ${trade.buy.entry.toFixed(2)}, seen ${hms(now)} LTP ${ltp.toFixed(2)}]`;
     if (!ordersAllowed(nowPhase, "BUY")) {
       console.log(`[desk] paper entry ${label}: no live buy, entries are closed in phase ${nowPhase}`);
       continue;
