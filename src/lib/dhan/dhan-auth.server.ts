@@ -17,11 +17,13 @@ type AuthState = {
   cachedToken: CachedToken | null;
   pendingToken: { fingerprint: string; promise: Promise<string> } | null;
   loginNotBefore: number;
+  lastTotpStep: number;
 };
 const auth: AuthState = ((globalThis as typeof globalThis & { __arthaDhanAuth?: AuthState }).__arthaDhanAuth ??= {
   cachedToken: null,
   pendingToken: null,
   loginNotBefore: 0,
+  lastTotpStep: 0,
 });
 
 /** Drop the cached token after Dhan refuses it, so the next call logs in again. */
@@ -79,14 +81,29 @@ export async function mintAccessToken(env: DhanEnv): Promise<string> {
   return promise;
 }
 
+/** Wait until a TOTP code can be used safely: not one already sent, and not one in the last 3 s of its
+ *  30 s window (it can expire on the way to Dhan, which answers "Invalid TOTP"). */
+export function totpDelay(now: number, lastStep: number): number {
+  const step = Math.floor(now / 30_000);
+  const left = (step + 1) * 30_000 - now;
+  if (step <= lastStep) return (lastStep + 1) * 30_000 - now + 1000;
+  if (left < 3000) return left + 1000;
+  return 0;
+}
+
 async function requestAccessToken(env: DhanEnv): Promise<string> {
-  const totp = totpCode(env.totpSecret);
+  const delay = totpDelay(Date.now(), auth.lastTotpStep);
+  if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
+  const now = Date.now();
+  auth.lastTotpStep = Math.floor(now / 30_000);
+  const totp = totpCode(env.totpSecret, now);
   const url = `https://auth.dhan.co/app/generateAccessToken?dhanClientId=${encodeURIComponent(env.clientId)}&pin=${encodeURIComponent(env.pin)}&totp=${encodeURIComponent(totp)}`;
   const response = await fetch(url, { method: "POST", signal: AbortSignal.timeout(15000) });
   const text = await response.text();
   if (!response.ok) {
     const detail = text.replace(/\s+/g, " ").slice(0, 160);
-    if (/2 minutes|too many|attempt/i.test(detail)) auth.loginNotBefore = Date.now() + 130_000;
+    // Dhan allows one token per 2 minutes; a rejected TOTP is not retried sooner either.
+    if (/2 minutes|too many|attempt|invalid totp/i.test(detail)) auth.loginNotBefore = Date.now() + 130_000;
     throw new Error(`Dhan login failed (${response.status}). ${detail}`.trim());
   }
   let token = "";

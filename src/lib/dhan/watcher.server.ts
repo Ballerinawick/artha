@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { hostname } from "node:os";
 import { setDefaultResultOrder } from "node:dns";
 import { mkdir, readdir, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -7,7 +8,7 @@ import { niftyQuery } from "@/lib/nifty-db.server";
 import { loadAltBook } from "./alt-load";
 import { sendOrder } from "./board";
 import { dhan, DhanError } from "./client";
-import { crossPnl, EMPTY_BOOK, markTrades, reduceAtm, type BookSnap, type CrossTrade, type WaveLeg } from "./cross-math";
+import { crossFrame, crossPnl, EMPTY_BOOK, markTrades, reduceAtm, type BookSnap, type CrossTrade, type WaveLeg } from "./cross-math";
 import { forgetAccessToken, mintAccessToken, readDhanEnv, type DhanEnv } from "./dhan-auth.server";
 import {
   deskHoldings,
@@ -46,7 +47,8 @@ type Run = {
 type Fill = { buyOrderId?: string; sellOrderId?: string; error?: string; tries?: number; buyAt?: number; cancelAsked?: boolean };
 type Creds = { clientId: string; accessToken: string };
 
-const owner = randomUUID();
+/** Lock owner names the machine and process, so a log can say who holds the desk. */
+const owner = `${hostname()}:${process.pid}:${randomUUID().slice(0, 8)}`;
 const claimed = new Set<string>();
 const fills = new Map<string, Fill>();
 const pending = new Map<string, OrderIntent>();
@@ -65,6 +67,12 @@ const warnedAt = new Map<string, number>();
 const staleLogged = new Set<string>();
 let reconcileBusy = false;
 let reconcileAgain = false;
+
+/** HH:MM:SS IST. */
+function hms(ts: number): string {
+  const d = new Date(ts + (5 * 60 + 30) * 60_000);
+  return d.toISOString().slice(11, 19);
+}
 
 function flattenUnknown(): boolean {
   return process.env.ARTHA_FLATTEN_UNKNOWN === "1";
@@ -162,7 +170,8 @@ export function startDesk() {
   started = true;
   owns = true;
   note = "Lightsail owns the book. The feed wakes at 09:08 IST. Live orders start at 09:15.";
-  console.log(`[desk] started. live orders ${liveOrdersEnabled() ? "ON (ARTHA_LIVE=1)" : "OFF"}`);
+  const frame = crossFrame();
+  console.log(`[desk] started. live orders ${liveOrdersEnabled() ? "ON (ARTHA_LIVE=1)" : "OFF"} · cross frame ${frame === "live" ? "live (LTP)" : "1m (candle close)"}`);
   void main(env);
 }
 
@@ -176,24 +185,62 @@ async function main(env: DhanEnv) {
       await sleep(Math.min(wait, 30_000));
       continue;
     }
+    let lockWait = false;
     try {
       await runSession(env);
     } catch (err) {
+      lockWait = err instanceof LockBusy;
       acceptOrders = false;
       note = err instanceof Error ? err.message : "The Mumbai watcher stopped.";
-      console.error("[desk] session stopped:", note);
+      if (!lockWait) console.error("[desk] session stopped:", note);
     }
     phase = deskPhase();
     if (phase === "shutdown" || phase === "sleep") continue;
-    const login = /login failed|too many attempts|every 2 minutes|access token/i.test(note);
-    await sleep(login ? 130_000 : 2000);
+    const login = /login failed|too many attempts|every 2 minutes|access token|invalid totp/i.test(note);
+    await sleep(login ? 130_000 : lockWait ? 15_000 : 2000);
+  }
+}
+
+class LockBusy extends Error {}
+
+async function lockHolder(): Promise<string> {
+  try {
+    const rows = await niftyQuery<{ owner: string; age: number }>(
+      "select owner, extract(epoch from now() - beat)::float8 as age from desk_lock where id = 1",
+    );
+    const row = rows[0];
+    return row ? `${row.owner || "(nobody)"}, last beat ${Math.round(Number(row.age))}s ago` : "(no lock row)";
+  } catch (err) {
+    return `unknown (${err instanceof Error ? err.message : "database error"})`;
   }
 }
 
 async function runSession(env: DhanEnv) {
-  note = "Logging in to Dhan.";
+  note = "Taking the desk lock.";
   holdsLock = await within(tryLock(), 12_000, "The database");
-  const token = await within(mintAccessToken(env), 20_000, "Dhan login");
+  if (!holdsLock) {
+    // Only the lock holder logs in. A second process minting tokens with the same TOTP secret ends the
+    // holder's token (Dhan keeps one, one new token per 2 minutes) and gets "Invalid TOTP" / "once every
+    // 2 minutes" itself, which broke the holder's orders. A dead holder's lock lapses after 20 s.
+    const who = await lockHolder();
+    note = `Another process holds the desk (${who}). Waiting; no Dhan login from this one.`;
+    warnOnce("lock-busy", `[desk] desk lock held by ${who}; this process (${owner}) waits and does not log in to Dhan`);
+    throw new LockBusy(note);
+  }
+  console.log(`[desk] desk lock held by this process (${owner})`);
+  // Keep the lock fresh while the chains load (can take longer than the 20 s lapse); the feed's own
+  // heartbeat takes over once it runs.
+  const setupBeat = setInterval(() => void tryLock(), 8_000);
+  try {
+    await openSession(env);
+  } finally {
+    clearInterval(setupBeat);
+  }
+}
+
+async function openSession(env: DhanEnv) {
+  note = "Logging in to Dhan.";
+  const token = await within(mintAccessToken(env), 50_000, "Dhan login");
   const creds = { clientId: env.clientId, accessToken: token };
   note = "Reading the Nifty chain.";
   const chain = await within(loadNiftyBook(creds), 90_000, "The Nifty chain");
@@ -407,13 +454,22 @@ function onTicks(ticks: FeedTick[], runs: Run[], env: DhanEnv) {
       const leg = run.legs.get(tick.securityId);
       if (!leg) continue;
       leg.ltp = tick.ltp;
-      const bucket = Math.floor((tick.ts || Date.now()) / 60_000) * 60_000;
+      const ts = tick.ts || Date.now();
+      const bucket = Math.floor(ts / 60_000) * 60_000;
       const last = leg.bars[leg.bars.length - 1];
       if (!last || last.t !== bucket) {
         leg.bars.push({ t: bucket, c: tick.ltp });
         if (leg.bars.length > 400) leg.bars.shift();
       } else {
         last.c = tick.ltp;
+      }
+      const second = Math.floor(ts / 1000) * 1000;
+      const lastPrint = leg.prints[leg.prints.length - 1];
+      if (!lastPrint || lastPrint.t !== second) {
+        leg.prints.push({ t: second, c: tick.ltp });
+        if (leg.prints.length > 8000) leg.prints.shift();
+      } else {
+        lastPrint.c = tick.ltp;
       }
       tickBuf.push({
         day: istDateKey(),
@@ -451,7 +507,8 @@ function step(run: Run, nowPhase: DeskPhase, env: DhanEnv) {
   const priceOf = (id: string) => run.legs.get(id)?.ltp;
   const marked = markTrades(run.book.trades, priceOf);
   const base = marked === run.book.trades ? run.book : { ...run.book, trades: marked };
-  let next = reduceAtm(base, [...run.legs.values()], run.lot, run.expiry, anchor, now, SERVER_CUT);
+  const frame = crossFrame();
+  let next = reduceAtm(base, [...run.legs.values()], run.lot, run.expiry, anchor, now, SERVER_CUT, frame);
   if (nowPhase === "flatten") next = clampFlat(next, priceOf, now);
   const raw = orderIntents(run.book, next, run.symbol);
   const buys: OrderIntent[] = [];
@@ -459,7 +516,10 @@ function step(run: Run, nowPhase: DeskPhase, env: DhanEnv) {
     if (intent.side !== "BUY") continue;
     const trade = next.trades.find((row) => row.id === intent.tradeId);
     if (!trade) continue;
-    const label = `${run.symbol} ${trade.buy.type} ${trade.buy.strike} (${trade.buy.securityId}) x${intent.qty}`;
+    const ltp = run.legs.get(trade.buy.securityId)?.ltp ?? 0;
+    // In live frame, paper time/price is the LTP at detection, which is also when this buy goes out.
+    // In 1m frame, paper is the interpolated cross of two closed minutes and can read 1–2 min early.
+    const label = `${run.symbol} ${trade.buy.type} ${trade.buy.strike} (${trade.buy.securityId}) x${intent.qty} [paper ${hms(trade.entryTs)} @ ${trade.buy.entry.toFixed(2)}, seen ${hms(now)} LTP ${ltp.toFixed(2)}]`;
     if (!ordersAllowed(nowPhase, "BUY")) {
       console.log(`[desk] paper entry ${label}: no live buy, entries are closed in phase ${nowPhase}`);
       continue;
@@ -481,7 +541,9 @@ function step(run: Run, nowPhase: DeskPhase, env: DhanEnv) {
   const exits = raw.filter((intent) => intent.side === "SELL");
   for (const intent of exits) {
     const trade = next.trades.find((row) => row.id === intent.tradeId);
-    console.log(`[desk] paper exit ${run.symbol} ${trade?.buy.type ?? ""} ${trade?.buy.strike ?? ""} (${intent.securityId}) ${trade?.exitWhy ?? ""} -> live SELL sync`);
+    const ltp = run.legs.get(intent.securityId)?.ltp ?? 0;
+    const at = trade?.exitTs ? `${hms(trade.exitTs)} @ ${(trade.buy.exit ?? 0).toFixed(2)}` : "?";
+    console.log(`[desk] paper exit ${run.symbol} ${trade?.buy.type ?? ""} ${trade?.buy.strike ?? ""} (${intent.securityId}) ${trade?.exitWhy ?? ""} [paper ${at}, seen ${hms(now)} LTP ${ltp.toFixed(2)}] -> live SELL sync`);
   }
   run.book = next;
   if (!acceptOrders || !holdsLock) {
