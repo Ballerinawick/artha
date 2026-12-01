@@ -235,6 +235,7 @@ export function CircleChart() {
         {symbols.map((s) => (
           <button key={s} type="button" onClick={() => setSymbol(s)} className={cn("h-9 rounded-full px-4 text-sm", s === symbol ? "bg-accent text-accent-fg" : "text-muted shadow-[var(--shadow-border)] hover:text-fg")}>
             {symbolLabel(s)}
+            {data?.notTraded?.includes(s) ? <span className="ml-1 text-[10px] opacity-70">not traded</span> : null}
           </button>
         ))}
         <select value={day} onChange={(e) => setDay(e.target.value)} className="h-9 rounded-full bg-surface px-3 text-sm shadow-[var(--shadow-border)]">
@@ -268,6 +269,9 @@ export function CircleChart() {
           <option value="higher">One strike higher (CE OTM / PE ITM)</option>
         </select>
         {today ? <span className="rounded-full bg-surface-2 px-2.5 py-1 text-xs text-up">Live · every 5 s</span> : null}
+        {data?.notTraded?.includes(symbol) ? (
+          <span className="rounded-full bg-surface-2 px-2.5 py-1 text-xs text-warn">{symbolLabel(symbol)} not traded (ARTHA_BANKNIFTY=1 to enable): chart and replay only</span>
+        ) : null}
       </div>
 
       <div ref={box} className="relative rounded-lg bg-surface shadow-[var(--shadow-border)]">

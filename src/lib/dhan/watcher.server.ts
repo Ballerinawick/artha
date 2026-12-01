@@ -20,6 +20,7 @@ import {
   gateOrder,
   intentIsFresh,
   liveOrdersEnabled,
+  indexTraded,
   nextIntent,
   orderIntents,
   orderTag,
@@ -322,8 +323,10 @@ async function openSession(env: DhanEnv) {
   console.log(`${stamp()} [desk] session ready: ${note} (lock ${holdsLock ? "held" : "not held"})`);
   sessionLive = true;
   const runs = [nifty, bank].filter((run): run is Run => !!run);
-  // Only the index runs may ever reach the order path (reconcile reads activeRuns).
-  activeRuns = runs;
+  // Only traded index runs may ever reach the order path (reconcile reads activeRuns). BANKNIFTY is
+  // in the feed (chart + replay) but out of activeRuns unless ARTHA_BANKNIFTY=1.
+  activeRuns = runs.filter((run) => indexTraded(run.symbol));
+  if (bank && !indexTraded("BANKNIFTY")) console.log(`${stamp()} [desk] BANKNIFTY not traded (ARTHA_BANKNIFTY is not 1): ticks recorded for the chart, no paper entries, no orders`);
   stockRuns = stocks;
   if (stocks.length) {
     console.log(`${stamp()} [desk] stock paper desk: ${stocks.map((run) => `${run.symbol} lot ${run.lot} exp ${run.expiry}`).join(", ")}`);
@@ -712,6 +715,7 @@ function queueStep(runs: Run[], env: DhanEnv) {
 
 function step(run: Run, nowPhase: DeskPhase, env: DhanEnv) {
   if (run.kind !== "index" || (run.symbol !== "NIFTY" && run.symbol !== "BANKNIFTY")) return; // orders: indices only
+  if (!indexTraded(run.symbol)) return; // BANKNIFTY off: chart-only (ticks are recorded in onTicks)
   const symbol: OrderIntent["symbol"] = run.symbol;
   const now = Date.now();
   const { next: stepped, priceOf } = followRun(run, now);
@@ -812,6 +816,12 @@ async function drain(symbol: OrderIntent["symbol"], env: DhanEnv) {
 async function send(intent: OrderIntent, env: DhanEnv): Promise<"done" | "wait"> {
   const tag = orderTag(intent.tradeId, intent.side);
   if (!liveOrdersEnabled() || !acceptOrders || !holdsLock) return "wait";
+  if (!indexTraded(intent.symbol)) {
+    // Last gate before Dhan: an index that is not traded never gets an order, whatever queued it.
+    pending.delete(tag);
+    warnOnce(`untraded:${intent.symbol}`, `[desk] ${intent.symbol} ${intent.side} ${intent.securityId} refused: ${intent.symbol} is not traded (ARTHA_BANKNIFTY is not 1)`);
+    return "done";
+  }
   if (claimed.has(tag)) {
     pending.delete(tag);
     return "done";
@@ -1046,7 +1056,7 @@ async function reconcileOnce(env: DhanEnv, why: string): Promise<void> {
   const touched = new Set<string>();
   for (const run of activeRuns) {
     const symbol = indexSymbol(run);
-    if (!symbol) continue; // stocks never reach the order path
+    if (!symbol || !indexTraded(symbol)) continue; // stocks and untraded indices never reach the order path
     const nets = netsFor(rows, symbol);
     const held = new Set<string>();
     if (phaseNow !== "flatten") {
@@ -1091,7 +1101,7 @@ async function exitPosition(
   why: string,
 ): Promise<void> {
   const symbol = indexSymbol(run);
-  if (!symbol) return;
+  if (!symbol || !indexTraded(symbol)) return;
   const id = sell.securityId;
   const now = Date.now();
   const work = exitWork.get(id);

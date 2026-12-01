@@ -318,11 +318,15 @@ function linkTrades(circles: Circle[], trades: CrossTrade[]) {
       continue;
     }
     const at = circle.confirmT;
-    const open = ordered.find((trade) => trade.entryTs < at && (trade.exitTs ?? Number.POSITIVE_INFINITY) >= at);
+    // A trade that exits on this very close is not "still open": it was closed by this circle.
+    const open = ordered.find((trade) => trade.entryTs < at && (trade.exitTs ?? Number.POSITIVE_INFINITY) > at);
     const lastExit = ordered.reduce((last, trade) => (trade.exitTs != null && trade.exitTs <= at ? Math.max(last, trade.exitTs) : last), 0);
+    const ended = ordered.find((trade) => trade.exitTs === circle.crossT);
     const minute = istClock(new Date(at)).minutes;
     circle.note = open
       ? `Confirmed at ${clock(at)}, not bought: the ${open.buy.type} trade from ${clock(open.entryTs)} was still open.`
+      : ended
+        ? `Confirmed at ${clock(at)}, not bought: this circle is the cross that closed the ${ended.buy.type} trade at ${clock(ended.exitTs!)} (${ended.exitWhy ?? "exit"}); stop-and-reverse is off (ARTHA_CROSS_REVERSE=0) or it was on another pair.`
       : circle.crossT <= lastExit
         ? `Confirmed at ${clock(at)}, not bought: the circle formed before the last exit (${clock(lastExit)}). No re-entry on the same cross.`
         : minute < OPEN || minute >= SERVER_CUT.lastEntry

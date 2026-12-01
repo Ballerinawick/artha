@@ -523,9 +523,9 @@ test("close frame: the entry exists from the first tick after the confirming clo
 });
 
 test("close frame: a cross smaller than the gap waits a candle; one that never widens is skipped", () => {
-  // PE premium ~700: need max(₹1, 0.7) = ₹1. 09:21 lead is ₹0.40, 09:22 lead ₹3 → enter at 09:23:00.
-  const ce = closes("c", "CE", [[ist(9, 20), 702], [ist(9, 21), 699.8], [ist(9, 22), 698.5]]);
-  const pe = closes("p", "PE", [[ist(9, 20), 698], [ist(9, 21), 700.2], [ist(9, 22), 701.5]]);
+  // Premium ~700: need max(₹1, 0.5% of 700) = ₹3.50. 09:21 lead is ₹0.40, 09:22 lead ₹4 → enter at 09:23:00.
+  const ce = closes("c", "CE", [[ist(9, 20), 702], [ist(9, 21), 699.8], [ist(9, 22), 698]]);
+  const pe = closes("p", "PE", [[ist(9, 20), 698], [ist(9, 21), 700.2], [ist(9, 22), 702]]);
   const book = reduceAtm(EMPTY_BOOK, [ce, pe], 30, "2026-12-30", 64400, ist(9, 23, 1), undefined, "close");
   assert.equal(book.total, 1);
   assert.equal(book.trades[0]?.entryTs, ist(9, 23));
@@ -560,24 +560,48 @@ test("close frame: a turn exits at the close that confirms it (one candle after 
   assert.equal(closed.trades[0]?.buy.exit, 711);
 });
 
-test("close frame: a flip exit does not switch into the other leg on the same close", () => {
+test("close frame: a flip exit on a confirmed opposite circle reverses into the other leg on that close", () => {
   const ce = closes("c", "CE", [[ist(9, 20), 710], [ist(9, 21), 698], [ist(9, 22), 712]]);
   const pe = closes("p", "PE", [[ist(9, 20), 700], [ist(9, 21), 706], [ist(9, 22), 696]]);
   const book = reduceAtm(EMPTY_BOOK, [ce, pe], 30, "2026-12-30", 64400, ist(9, 23, 1), undefined, "close");
-  assert.equal(book.total, 1);
-  assert.equal(book.trades[0]?.exitWhy, "flipped");
-  assert.equal(book.trades[0]?.exitTs, ist(9, 23));
+  assert.equal(book.total, 2);
+  const [rev, first] = book.trades;
+  assert.equal(first?.buy.type, "PE");
+  assert.equal(first?.exitWhy, "flipped");
+  assert.equal(first?.exitTs, ist(9, 23));
+  assert.equal(rev?.buy.type, "CE");
+  assert.equal(rev?.entryTs, ist(9, 23)); // same close as the exit
+  assert.equal(rev?.buy.entry, 712);
+  assert.equal(rev?.status, "open");
+  // ARTHA_CROSS_REVERSE=0: the old rule (exit, then wait for a new circle).
+  const old = reduceAtm(EMPTY_BOOK, [ce, pe], 30, "2026-12-30", 64400, ist(9, 23, 1), undefined, "close", crossTune({ ARTHA_CROSS_REVERSE: "0" }));
+  assert.equal(old.total, 1);
+  assert.equal(old.trades[0]?.exitWhy, "flipped");
 });
 
-test("close frame: a flip whose cross confirms a candle after the exit is still not bought", () => {
-  // 09:21 close: PE bought. 09:22 close: CE back ahead by ₹2, which is both the flip exit and the
-  // CE circle. 09:23 widens to ₹10, confirming that circle, but it formed at the exit close, so it is
-  // not a new circle and the desk does not switch into the CE.
-  const ce = closes("c", "CE", [[ist(9, 20), 710], [ist(9, 21), 698], [ist(9, 22), 702.5], [ist(9, 23), 707]]);
-  const pe = closes("p", "PE", [[ist(9, 20), 700], [ist(9, 21), 706], [ist(9, 22), 700.5], [ist(9, 23), 697]]);
+test("close frame: no reverse into a weak opposite cross (gap under the minimum)", () => {
+  // 09:22: CE back ahead by ₹2.40 (flip exit), needed ₹3.52; 09:23 swaps back by ₹0.50 (also weak): no trade.
+  const ce = closes("c", "CE", [[ist(9, 20), 710], [ist(9, 21), 698], [ist(9, 22), 704.2], [ist(9, 23), 703]]);
+  const pe = closes("p", "PE", [[ist(9, 20), 700], [ist(9, 21), 706], [ist(9, 22), 701.8], [ist(9, 23), 703.5]]);
   const book = reduceAtm(EMPTY_BOOK, [ce, pe], 30, "2026-12-30", 64400, ist(9, 24, 1), undefined, "close");
   assert.equal(book.total, 1);
   assert.equal(book.trades[0]?.exitWhy, "flipped");
+});
+
+test("close frame: a flip whose opposite circle confirms a candle after the exit is bought then", () => {
+  // 09:21 close: PE bought. 09:22 close: CE back ahead by ₹2, which is both the flip exit and the
+  // CE circle (under the ₹3.51 gap). 09:23 widens to ₹10, confirming that circle: reverse into CE at
+  // the 09:24:00 close @ 707. With ARTHA_CROSS_REVERSE=0 it is not bought (old rule).
+  const ce = closes("c", "CE", [[ist(9, 20), 710], [ist(9, 21), 698], [ist(9, 22), 702.5], [ist(9, 23), 707]]);
+  const pe = closes("p", "PE", [[ist(9, 20), 700], [ist(9, 21), 706], [ist(9, 22), 700.5], [ist(9, 23), 697]]);
+  const book = reduceAtm(EMPTY_BOOK, [ce, pe], 30, "2026-12-30", 64400, ist(9, 24, 1), undefined, "close");
+  assert.equal(book.total, 2);
+  assert.equal(book.trades[1]?.exitWhy, "flipped");
+  assert.equal(book.trades[0]?.buy.type, "CE");
+  assert.equal(book.trades[0]?.entryTs, ist(9, 24));
+  assert.equal(book.trades[0]?.buy.entry, 707);
+  const old = reduceAtm(EMPTY_BOOK, [ce, pe], 30, "2026-12-30", 64400, ist(9, 24, 1), undefined, "close", crossTune({ ARTHA_CROSS_REVERSE: "off" }));
+  assert.equal(old.total, 1);
 });
 
 /** 23100 CE/PE, 1-second prints with ±amp tick noise per leg (gap noise ±2·amp). CE takes the lead

@@ -7,6 +7,8 @@ export type CircleDay = {
   symbol: string;
   /** NIFTY, BANKNIFTY, then the configured stocks (ARTHA_STOCKS). */
   symbols: string[];
+  /** Symbols on the chart that the desk does not trade (BANKNIFTY unless ARTHA_BANKNIFTY=1). */
+  notTraded: string[];
   /** Every paper trade of the day, all instruments, with the circle that triggered it. */
   allTrades: PaperTrade[];
   day: string;
@@ -185,6 +187,7 @@ export const loadCircleDay = createServerFn({ method: "POST" })
     return {
       symbol: data.symbol,
       symbols: deskSymbols(),
+      notTraded: process.env.ARTHA_BANKNIFTY?.trim() === "1" ? [] : ["BANKNIFTY"],
       allTrades,
       day: data.day,
       days,
