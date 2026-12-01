@@ -4,7 +4,7 @@ import { setDefaultResultOrder } from "node:dns";
 import { mkdir, readdir, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { istDateKey } from "@/lib/market/hours";
-import { niftyQuery } from "@/lib/nifty-db.server";
+import { lockQuery, niftyQuery } from "@/lib/nifty-db.server";
 import { loadAltBook } from "./alt-load";
 import { sendOrder } from "./board";
 import { dhan, DhanError } from "./client";
@@ -12,6 +12,9 @@ import { crossFrame, crossPnl, crossTune, EMPTY_BOOK, markTrades, reduceAtm, typ
 import { forgetAccessToken, mintAccessToken, readDhanEnv, type DhanEnv } from "./dhan-auth.server";
 import {
   deskHoldings,
+  lockAfterBeat,
+  pauseReason,
+  type LockState,
   exitTag,
   FRESH_MS,
   gateOrder,
@@ -30,6 +33,7 @@ import { loadNiftyBook, type NiftyBook } from "./nifty";
 import { keepTwoDays } from "./session-api";
 import { deskPhase, msUntilSession, ordersAllowed, SERVER_CUT, type DeskPhase } from "./session-clock";
 import { parseFeed, type FeedTick } from "./ticks";
+import { observeOrders, recordTick } from "./tick-history.server";
 import { contractIsLive } from "./week";
 
 setDefaultResultOrder("ipv4first");
@@ -48,7 +52,11 @@ type Fill = { buyOrderId?: string; sellOrderId?: string; error?: string; tries?:
 type Creds = { clientId: string; accessToken: string };
 
 /** Lock owner names the machine and process, so a log can say who holds the desk. */
-const owner = `${hostname()}:${process.pid}:${randomUUID().slice(0, 8)}`;
+// Shared on globalThis: Nitro bundles this file twice (plugin chunk and SSR chunk); both copies must
+// name the same owner.
+const ownerGlobal = globalThis as typeof globalThis & { __arthaDeskOwner?: string };
+ownerGlobal.__arthaDeskOwner ??= `${hostname()}:${process.pid}:${randomUUID().slice(0, 8)}`;
+const owner = ownerGlobal.__arthaDeskOwner;
 const claimed = new Set<string>();
 const fills = new Map<string, Fill>();
 const pending = new Map<string, OrderIntent>();
@@ -78,12 +86,19 @@ function flattenUnknown(): boolean {
   return process.env.ARTHA_FLATTEN_UNKNOWN === "1";
 }
 
+/** IST wall time on every desk log line. pm2 writes console.log to artha-out.log and console.warn/error to
+ *  artha-error.log, and `pm2 logs` prints the tail of each file one after the other, so without a time
+ *  an old warning (even from an earlier process) reads as if it came after the newest lines. */
+function stamp(): string {
+  return new Date(Date.now() + (5 * 60 + 30) * 60_000).toISOString().slice(0, 23).replace("T", " ") + " IST";
+}
+
 /** Same warning at most once a minute per key. */
 function warnOnce(key: string, message: string) {
   const now = Date.now();
   if ((warnedAt.get(key) ?? 0) > now - 60_000) return;
   warnedAt.set(key, now);
-  console.warn(message);
+  console.warn(`${stamp()} ${message}`);
 }
 
 let started = false;
@@ -123,6 +138,8 @@ type DeskSnap = {
   bank: BookSnap;
   bankExpiry: string;
   orders: Record<string, Fill>;
+  /** What the running desk believes right now (read-only diagnostics). */
+  desk?: { lock: boolean; ordersOn: boolean; brokerSynced: boolean; owner: string; lastBeatOkSec: number | null };
 };
 
 /** The build bundles this file twice (the Nitro plugin chunk and the SSR chunk the page calls).
@@ -137,17 +154,7 @@ export function deskSnapshot(): DeskSnap {
   return localSnapshot();
 }
 
-function localSnapshot(): {
-  owns: boolean;
-  note: string;
-  phase: DeskPhase;
-  live: boolean;
-  book: BookSnap;
-  expiry: string;
-  bank: BookSnap;
-  bankExpiry: string;
-  orders: Record<string, Fill>;
-} {
+function localSnapshot(): DeskSnap {
   phase = deskPhase();
   return {
     owns,
@@ -159,11 +166,22 @@ function localSnapshot(): {
     bank: bankBook,
     bankExpiry,
     orders: Object.fromEntries(fills),
+    desk: {
+      lock: holdsLock,
+      ordersOn: acceptOrders,
+      brokerSynced,
+      owner,
+      lastBeatOkSec: lastBeatOk ? Math.round((Date.now() - lastBeatOk) / 1000) : null,
+    },
   };
 }
 
 export function startDesk() {
   if (started || deskGlobal.__arthaDesk) return;
+  // A serverless deployment (Vercel sets VERCEL=1) cannot hold a feed, but with DHAN_* and the same
+  // DATABASE_URL it used to take the desk lock whenever the Lightsail beat lapsed and log in to Dhan,
+  // which ended Lightsail's token. It never runs the desk unless ARTHA_DESK=1 says so.
+  if (process.env.VERCEL && process.env.ARTHA_DESK !== "1") return;
   const env = readDhanEnv();
   if (!env) return;
   deskGlobal.__arthaDesk = { snapshot: localSnapshot };
@@ -178,7 +196,7 @@ export function startDesk() {
       : frame === "live"
         ? "live (LTP ticks)"
         : "1m (interpolated, legacy)";
-  console.log(`[desk] started. live orders ${liveOrdersEnabled() ? "ON (ARTHA_LIVE=1)" : "OFF"} · cross frame ${frameLabel}`);
+  console.log(`${stamp()} [desk] started. live orders ${liveOrdersEnabled() ? "ON (ARTHA_LIVE=1)" : "OFF"} · cross frame ${frameLabel}`);
   void main(env);
 }
 
@@ -199,7 +217,7 @@ async function main(env: DhanEnv) {
       lockWait = err instanceof LockBusy;
       acceptOrders = false;
       note = err instanceof Error ? err.message : "The Mumbai watcher stopped.";
-      if (!lockWait) console.error("[desk] session stopped:", note);
+      if (!lockWait) console.error(`${stamp()} [desk] session stopped:`, note);
     }
     phase = deskPhase();
     if (phase === "shutdown" || phase === "sleep") continue;
@@ -212,7 +230,7 @@ class LockBusy extends Error {}
 
 async function lockHolder(): Promise<string> {
   try {
-    const rows = await niftyQuery<{ owner: string; age: number }>(
+    const rows = await lockQuery<{ owner: string; age: number }>(
       "select owner, extract(epoch from now() - beat)::float8 as age from desk_lock where id = 1",
     );
     const row = rows[0];
@@ -224,7 +242,7 @@ async function lockHolder(): Promise<string> {
 
 async function runSession(env: DhanEnv) {
   note = "Taking the desk lock.";
-  holdsLock = await within(tryLock(), 12_000, "The database");
+  holdsLock = (await within(tryLock(), 12_000, "The database")) === "held";
   if (!holdsLock) {
     // Only the lock holder logs in. A second process minting tokens with the same TOTP secret ends the
     // holder's token (Dhan keeps one, one new token per 2 minutes) and gets "Invalid TOTP" / "once every
@@ -234,14 +252,16 @@ async function runSession(env: DhanEnv) {
     warnOnce("lock-busy", `[desk] desk lock held by ${who}; this process (${owner}) waits and does not log in to Dhan`);
     throw new LockBusy(note);
   }
-  console.log(`[desk] desk lock held by this process (${owner})`);
+  lastBeatOk = Date.now();
+  console.log(`${stamp()} [desk] desk lock held by this process (${owner})`);
   // Keep the lock fresh while the chains load (can take longer than the 20 s lapse); the feed's own
   // heartbeat takes over once it runs.
-  const setupBeat = setInterval(() => void tryLock(), 8_000);
+  const setupBeat = setInterval(() => void heartbeat(env), BEAT_MS);
   try {
     await openSession(env);
   } finally {
     clearInterval(setupBeat);
+    sessionLive = false;
   }
 }
 
@@ -282,12 +302,13 @@ async function openSession(env: DhanEnv) {
   } else {
     note = "Another Lightsail process holds the desk. This one will not send orders.";
   }
-  console.log(`[desk] session ready: ${note} (lock ${holdsLock ? "held" : "not held"})`);
+  console.log(`${stamp()} [desk] session ready: ${note} (lock ${holdsLock ? "held" : "not held"})`);
+  sessionLive = true;
   const runs = [nifty, bank].filter((run): run is Run => !!run);
   activeRuns = runs;
   for (const run of runs) {
     const open = run.book.trades.find((trade) => trade.status === "open");
-    console.log(`[desk] ${run.symbol} lot ${run.lot}, expiry ${run.expiry}, paper open: ${open ? `${open.buy.type} ${open.buy.strike} (${open.buy.securityId})` : "none"}`);
+    console.log(`${stamp()} [desk] ${run.symbol} lot ${run.lot}, expiry ${run.expiry}, paper open: ${open ? `${open.buy.type} ${open.buy.strike} (${open.buy.securityId})` : "none"}`);
   }
   // Startup reconcile: a desk position the restored paper book does not hold is closed; anything else is reported.
   if (acceptOrders) void reconcile(env, "startup");
@@ -305,7 +326,7 @@ async function trySync(env: DhanEnv): Promise<void> {
     const token = await mintAccessToken(env);
     await syncBrokerTags({ clientId: env.clientId, accessToken: token });
     brokerSynced = true;
-    console.log("[desk] broker order list read; live orders can go out.");
+    console.log(`${stamp()} [desk] broker order list read; live orders can go out.`);
   } catch (err) {
     warnOnce("sync", `[desk] broker order list still unreadable: ${err instanceof Error ? err.message : err}`);
   }
@@ -358,28 +379,32 @@ async function feed(env: DhanEnv, _creds: Creds, runs: Run[]) {
       if (expired) note = "The contract expired. Lightsail is loading the next one.";
       if (phase === "shutdown" || phase === "sleep" || expired) finish();
     }, 500);
-    const beat = setInterval(() => {
-      void tryLock().then(async (ok) => {
-        holdsLock = ok;
-        if (ok && liveOrdersEnabled() && !brokerSynced) await trySync(env);
-        const was = acceptOrders;
-        // One slow or failed heartbeat used to switch live orders off until the next
-        // session while the paper kept trading. Come back once the lock is held again.
-        acceptOrders = holdsLock && brokerSynced && liveOrdersEnabled();
-        if (was !== acceptOrders) {
-          console.warn(`[desk] live orders ${acceptOrders ? "back ON" : "PAUSED (desk lock not held)"}`);
-          if (acceptOrders) void reconcile(env, "lock regained");
-        }
+    // The session's heartbeat (runSession) keeps the lock and the live-order switch up to date.
+    // One flush and one save at a time: unguarded, a slow database stacked these up in the shared
+    // pool's queue without limit.
+    let flushing = false;
+    let saving = false;
+    const ticksFlush = setInterval(() => {
+      if (flushing) return;
+      flushing = true;
+      void flushTicks().finally(() => {
+        flushing = false;
       });
-    }, 10_000);
-    const ticksFlush = setInterval(() => void flushTicks(), 250);
-    const bookFlush = setInterval(() => void persistBooks(runs).catch(() => undefined), 2000);
+    }, 250);
+    const bookFlush = setInterval(() => {
+      if (saving) return;
+      saving = true;
+      void persistBooks(runs)
+        .catch((err) => warnOnce("persist", `[desk] book save failed: ${err instanceof Error ? err.message : String(err)}`))
+        .finally(() => {
+          saving = false;
+        });
+    }, 2000);
     const exitSync = setInterval(() => void reconcile(env, "timer"), SYNC_MS);
     const finish = () => {
       if (stopped) return;
       stopped = true;
       clearInterval(clock);
-      clearInterval(beat);
       clearInterval(ticksFlush);
       clearInterval(bookFlush);
       clearInterval(exitSync);
@@ -486,6 +511,8 @@ function onTicks(ticks: FeedTick[], runs: Run[], env: DhanEnv) {
         strike: leg.strike,
         ltp: tick.ltp,
       });
+      // Chart history: memory only, never throws, written later on its own connection.
+      recordTick(run.symbol, leg.contract.securityId, leg.kind, leg.strike, ts, tick.ltp);
     }
   }
   if (tickBuf.length > 5000) tickBuf.splice(0, tickBuf.length - 5000);
@@ -528,18 +555,18 @@ function step(run: Run, nowPhase: DeskPhase, env: DhanEnv) {
     // tick after it. "live": paper is the LTP at detection. "1m": interpolated, reads 1–2 min early.
     const label = `${run.symbol} ${trade.buy.type} ${trade.buy.strike} (${trade.buy.securityId}) x${intent.qty} [paper ${hms(trade.entryTs)} @ ${trade.buy.entry.toFixed(2)}, seen ${hms(now)} LTP ${ltp.toFixed(2)}]`;
     if (!ordersAllowed(nowPhase, "BUY")) {
-      console.log(`[desk] paper entry ${label}: no live buy, entries are closed in phase ${nowPhase}`);
+      console.log(`${stamp()} [desk] paper entry ${label}: no live buy, entries are closed in phase ${nowPhase}`);
       continue;
     }
     if (!intentIsFresh(trade, "BUY", now)) {
       // A late entry is not chased: the price the paper used is gone. Logged so it is not silent.
       if (!staleLogged.has(trade.id)) {
         staleLogged.add(trade.id);
-        console.warn(`[desk] paper entry ${label} is ${Math.round((now - trade.entryTs) / 1000)}s old (> ${FRESH_MS / 1000}s); live buy skipped`);
+        console.warn(`${stamp()} [desk] paper entry ${label} is ${Math.round((now - trade.entryTs) / 1000)}s old (> ${FRESH_MS / 1000}s); live buy skipped`);
       }
       continue;
     }
-    console.log(`[desk] paper entry ${label} -> live BUY`);
+    console.log(`${stamp()} [desk] paper entry ${label} -> live BUY`);
     buys.push(intent);
   }
   // Exits are not sent from the paper diff any more. Any paper exit (turned, flipped, 15:20 flat) just
@@ -550,11 +577,11 @@ function step(run: Run, nowPhase: DeskPhase, env: DhanEnv) {
     const trade = next.trades.find((row) => row.id === intent.tradeId);
     const ltp = run.legs.get(intent.securityId)?.ltp ?? 0;
     const at = trade?.exitTs ? `${hms(trade.exitTs)} @ ${(trade.buy.exit ?? 0).toFixed(2)}` : "?";
-    console.log(`[desk] paper exit ${run.symbol} ${trade?.buy.type ?? ""} ${trade?.buy.strike ?? ""} (${intent.securityId}) ${trade?.exitWhy ?? ""} [paper ${at}, seen ${hms(now)} LTP ${ltp.toFixed(2)}] -> live SELL sync`);
+    console.log(`${stamp()} [desk] paper exit ${run.symbol} ${trade?.buy.type ?? ""} ${trade?.buy.strike ?? ""} (${intent.securityId}) ${trade?.exitWhy ?? ""} [paper ${at}, seen ${hms(now)} LTP ${ltp.toFixed(2)}] -> live SELL sync`);
   }
   run.book = next;
   if (!acceptOrders || !holdsLock) {
-    if (raw.length) console.warn(`[desk] ${run.symbol} paper changed but live orders are paused (lock ${holdsLock ? "held" : "not held"}, live ${liveOrdersEnabled() ? "on" : "off"}); exits are synced when they resume`);
+    if (raw.length) console.warn(`${stamp()} [desk] ${run.symbol} paper changed but live orders are paused (${pauseReason({ lock: holdsLock, synced: brokerSynced, live: liveOrdersEnabled() })}; lock ${holdsLock ? "held" : "not held"}); exits are synced when they resume`);
     return;
   }
   for (const intent of buys) {
@@ -622,7 +649,7 @@ async function send(intent: OrderIntent, env: DhanEnv): Promise<"done" | "wait">
     claimed.add(tag);
     pending.delete(tag);
     note = `${intent.symbol} entry window passed; the live buy was not sent.`;
-    console.warn(`[desk] ${intent.symbol} BUY ${intent.securityId} dropped: entry is older than ${FRESH_MS / 1000}s`);
+    console.warn(`${stamp()} [desk] ${intent.symbol} BUY ${intent.securityId} dropped: entry is older than ${FRESH_MS / 1000}s`);
     return "done";
   }
   let token: string;
@@ -630,7 +657,7 @@ async function send(intent: OrderIntent, env: DhanEnv): Promise<"done" | "wait">
     token = await mintAccessToken(env);
   } catch (err) {
     note = `${intent.symbol} ${intent.side} is waiting for a Dhan login. ${err instanceof Error ? err.message : ""}`.trim();
-    console.error("[desk] login before order failed:", note);
+    console.error(`${stamp()} [desk] login before order failed:`, note);
     await sleep(5000);
     return "wait";
   }
@@ -644,12 +671,12 @@ async function send(intent: OrderIntent, env: DhanEnv): Promise<"done" | "wait">
       pending.delete(tag);
       flatWaits.delete(tag);
       void remember(tag, intent, existingId);
-      console.log(`[desk] ${intent.symbol} ${intent.side} ${intent.securityId} filled · ${existingId}`);
+      console.log(`${stamp()} [desk] ${intent.symbol} ${intent.side} ${intent.securityId} filled · ${existingId}`);
       void reconcile(env, "entry filled");
       return "done";
     }
     if (state === "REJECTED" || state === "CANCELLED" || state === "EXPIRED") {
-      console.warn(`[desk] ${intent.symbol} ${intent.side} ${intent.securityId} ${state} at Dhan · ${existingId}`);
+      console.warn(`${stamp()} [desk] ${intent.symbol} ${intent.side} ${intent.securityId} ${state} at Dhan · ${existingId}`);
       const weCancelled = !!known.cancelAsked;
       if (intent.side === "BUY") known.buyOrderId = undefined;
       else known.sellOrderId = undefined;
@@ -670,9 +697,9 @@ async function send(intent: OrderIntent, env: DhanEnv): Promise<"done" | "wait">
         fills.set(intent.tradeId, known);
         try {
           await cancelOrder(creds, existingId);
-          console.warn(`[desk] ${intent.symbol} ${intent.side} ${intent.securityId} unfilled after ${STUCK_MS / 1000}s (${state || "unknown"}); cancel sent · ${existingId}`);
+          console.warn(`${stamp()} [desk] ${intent.symbol} ${intent.side} ${intent.securityId} unfilled after ${STUCK_MS / 1000}s (${state || "unknown"}); cancel sent · ${existingId}`);
         } catch (err) {
-          console.error(`[desk] cancel of ${existingId} failed: ${err instanceof Error ? err.message : err}`);
+          console.error(`${stamp()} [desk] cancel of ${existingId} failed: ${err instanceof Error ? err.message : err}`);
         }
       }
       note = `${intent.symbol} ${intent.side} is still working at Dhan (${state || "status unknown"}).`;
@@ -725,14 +752,14 @@ async function send(intent: OrderIntent, env: DhanEnv): Promise<"done" | "wait">
     delete fill.error;
     fills.set(intent.tradeId, fill);
     note = `${intent.symbol} ${intent.side} market ${gate.qty} · ${res.orderId}`;
-    console.log("[desk] order sent:", tag, note);
+    console.log(`${stamp()} [desk] order sent:`, tag, note);
     const state = await orderState(creds, res.orderId);
     if (state === "TRADED") {
       claimed.add(tag);
       pending.delete(tag);
       flatWaits.delete(tag);
       void remember(tag, { ...intent, qty: gate.qty }, res.orderId);
-      console.log(`[desk] ${intent.symbol} ${intent.side} ${intent.securityId} filled · ${res.orderId}`);
+      console.log(`${stamp()} [desk] ${intent.symbol} ${intent.side} ${intent.securityId} filled · ${res.orderId}`);
       void reconcile(env, "entry filled");
       return "done";
     }
@@ -748,7 +775,7 @@ async function send(intent: OrderIntent, env: DhanEnv): Promise<"done" | "wait">
     fill.error = message;
     fills.set(intent.tradeId, fill);
     note = `${intent.symbol} ${intent.side} failed. ${message}`;
-    console.error("[desk] order failed:", tag, intent.symbol, intent.side, intent.securityId, gate.qty, err instanceof DhanError ? err.status : "", message);
+    console.error(`${stamp()} [desk] order failed:`, tag, intent.symbol, intent.side, intent.securityId, gate.qty, err instanceof DhanError ? err.status : "", message);
     if (err instanceof DhanError && err.status === 401) forgetAccessToken(token);
     try {
       const existing = await findOrder(creds, tag);
@@ -841,6 +868,7 @@ async function reconcileOnce(env: DhanEnv, why: string): Promise<void> {
   const token = await mintAccessToken(env);
   const creds = { clientId: env.clientId, accessToken: token };
   const [orders, rows] = await Promise.all([brokerOrders(creds), brokerPositions(creds)]);
+  observeOrders(orders); // chart history of fills: memory only, never throws
   const desk = deskHoldings(orders);
   const touched = new Set<string>();
   for (const run of activeRuns) {
@@ -871,7 +899,7 @@ async function reconcileOnce(env: DhanEnv, why: string): Promise<void> {
     const state = await orderState(creds, work.orderId);
     if (state === "TRADED" || state === "REJECTED" || state === "CANCELLED" || state === "EXPIRED") {
       exitWork.delete(id);
-      console.log(`[desk] exit ${id} ${state === "TRADED" ? "filled" : state} · ${work.orderId}`);
+      console.log(`${stamp()} [desk] exit ${id} ${state === "TRADED" ? "filled" : state} · ${work.orderId}`);
     }
   }
 }
@@ -890,22 +918,22 @@ async function exitPosition(
     if (state === "TRADED") {
       exitWork.delete(id);
       exitRetryAt.set(id, now + 4000); // let the position book catch up before another look
-      console.log(`[desk] ${run.symbol} exit ${id} filled · ${work.orderId}`);
+      console.log(`${stamp()} [desk] ${run.symbol} exit ${id} filled · ${work.orderId}`);
       return;
     }
     if (state === "REJECTED" || state === "CANCELLED" || state === "EXPIRED") {
       exitWork.delete(id);
       if (state === "REJECTED") exitRetryAt.set(id, now + 30_000);
-      console.warn(`[desk] ${run.symbol} exit ${id} ${state} at Dhan · ${work.orderId}; ${state === "REJECTED" ? "retry in 30s" : "re-sending"}`);
+      console.warn(`${stamp()} [desk] ${run.symbol} exit ${id} ${state} at Dhan · ${work.orderId}; ${state === "REJECTED" ? "retry in 30s" : "re-sending"}`);
       if (state === "REJECTED") return;
     } else {
       if (!work.cancelAsked && now - work.sentAt > STUCK_MS) {
         work.cancelAsked = true;
         try {
           await cancelOrder(creds, work.orderId);
-          console.warn(`[desk] ${run.symbol} exit ${id} unfilled after ${STUCK_MS / 1000}s (${state || "unknown"}); cancelled to re-send at a fresh price · ${work.orderId}`);
+          console.warn(`${stamp()} [desk] ${run.symbol} exit ${id} unfilled after ${STUCK_MS / 1000}s (${state || "unknown"}); cancelled to re-send at a fresh price · ${work.orderId}`);
         } catch (err) {
-          console.error(`[desk] cancel of exit ${work.orderId} failed: ${err instanceof Error ? err.message : err}`);
+          console.error(`${stamp()} [desk] cancel of exit ${work.orderId} failed: ${err instanceof Error ? err.message : err}`);
         }
       }
       return;
@@ -918,7 +946,7 @@ async function exitPosition(
     exitWork.set(id, { tag, orderId: res.orderId, sentAt: now });
     watchId(run.symbol, id);
     note = `${run.symbol} SELL market ${sell.qty} · ${res.orderId}`;
-    console.log(`[desk] ${run.symbol} exit SELL ${id} x${sell.qty} sent (${sell.why}; ${why}) · ${res.orderId}`);
+    console.log(`${stamp()} [desk] ${run.symbol} exit SELL ${id} x${sell.qty} sent (${sell.why}; ${why}) · ${res.orderId}`);
     const closed = run.book.trades.find((trade) => trade.status === "closed" && trade.buy.securityId === id);
     if (closed) {
       const fill = fills.get(closed.id) ?? {};
@@ -929,7 +957,7 @@ async function exitPosition(
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     const status = err instanceof DhanError ? err.status : 0;
-    console.error(`[desk] ${run.symbol} exit SELL ${id} x${sell.qty} failed (${status || "network"}): ${message}`);
+    console.error(`${stamp()} [desk] ${run.symbol} exit SELL ${id} x${sell.qty} failed (${status || "network"}): ${message}`);
     note = `${run.symbol} exit failed. ${message}`;
     if (status === 401) forgetAccessToken(creds.accessToken);
     try {
@@ -979,17 +1007,59 @@ async function syncBrokerTags(creds: Creds) {
   }
 }
 
-async function tryLock(): Promise<boolean> {
+/** "held": we own the row. "busy": another owner beat within 20 s. "error": the database did not answer. */
+async function tryLock(): Promise<LockState> {
   try {
-    const rows = await niftyQuery<{ owner: string }>(
+    const rows = await lockQuery<{ owner: string }>(
       `update desk_lock set owner = $1, beat = now()
        where id = 1 and (owner = $1 or owner = '' or beat < now() - interval '20 seconds')
        returning owner`,
       [owner],
     );
-    return rows.length > 0;
-  } catch {
-    return false;
+    return rows.length > 0 ? "held" : "busy";
+  } catch (err) {
+    warnOnce("lock-error", `[desk] desk lock heartbeat failed: ${err instanceof Error ? err.message : String(err)}`);
+    return "error";
+  }
+}
+
+/** Beat every 5 s; the row lapses after 20 s. A failed beat keeps the lock for up to LOCK_GRACE_MS after
+ *  the last good one (nobody else can take it before 20 s), so one slow query no longer pauses orders. */
+const BEAT_MS = 5_000;
+const LOCK_GRACE_MS = 12_000;
+let lastBeatOk = 0;
+let lastStatus = 0;
+let sessionLive = false;
+let beating = false;
+
+async function heartbeat(env: DhanEnv) {
+  if (beating) return;
+  beating = true;
+  try {
+    const state = await tryLock();
+    const now = Date.now();
+    if (state === "held") lastBeatOk = now;
+    const was = holdsLock;
+    holdsLock = lockAfterBeat(holdsLock, state, now, lastBeatOk, LOCK_GRACE_MS);
+    if (was && !holdsLock) {
+      const who = state === "busy" ? await lockHolder() : `no answer from the database for ${Math.round((now - lastBeatOk) / 1000)}s`;
+      console.warn(`${stamp()} [desk] desk lock lost (${state}): ${who}; this process is ${owner}`);
+    }
+    // Before "session ready" the session sets acceptOrders itself; the beat only keeps the row fresh.
+    if (!sessionLive) return;
+    if (holdsLock && liveOrdersEnabled() && !brokerSynced) await trySync(env);
+    const before = acceptOrders;
+    acceptOrders = holdsLock && brokerSynced && liveOrdersEnabled();
+    if (before !== acceptOrders) {
+      console.warn(`${stamp()} [desk] live orders ${acceptOrders ? "back ON" : `PAUSED (${pauseReason({ lock: holdsLock, synced: brokerSynced, live: liveOrdersEnabled(), state })})`}`);
+      if (acceptOrders) void reconcile(env, "lock regained");
+    }
+    if (now - lastStatus >= 60_000) {
+      lastStatus = now;
+      console.log(`${stamp()} [desk] status: lock ${holdsLock ? "held" : "NOT held"} (${state}), live orders ${acceptOrders ? "ON" : `OFF (${pauseReason({ lock: holdsLock, synced: brokerSynced, live: liveOrdersEnabled(), state })})`}, broker list ${brokerSynced ? "read" : "not read"}, owner ${owner}`);
+    }
+  } finally {
+    beating = false;
   }
 }
 

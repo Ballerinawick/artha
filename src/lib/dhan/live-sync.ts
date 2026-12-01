@@ -179,3 +179,22 @@ export function planExits(input: {
   }
   return plan;
 }
+
+export type LockState = "held" | "busy" | "error";
+
+/** After one heartbeat: do we still hold the desk? "held" yes, "busy" (another owner beat within 20 s) no.
+ *  "error" (the database did not answer) keeps a lock we had for up to graceMs after the last good beat;
+ *  nobody else can take the row before it is 20 s old, so this never lets two desks send orders. */
+export function lockAfterBeat(had: boolean, state: LockState, now: number, lastOk: number, graceMs: number): boolean {
+  if (state === "held") return true;
+  if (state === "busy") return false;
+  return had && now - lastOk < graceMs;
+}
+
+/** Why live orders are off, in words, for the log. */
+export function pauseReason(o: { lock: boolean; synced: boolean; live: boolean; state?: LockState }): string {
+  if (!o.live) return "ARTHA_LIVE is not 1";
+  if (!o.lock) return o.state === "busy" ? "desk lock held by another process" : o.state === "error" ? "desk lock heartbeat failing" : "desk lock not held";
+  if (!o.synced) return "Dhan order list not read yet";
+  return "unknown";
+}

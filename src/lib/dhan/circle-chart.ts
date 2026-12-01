@@ -1,0 +1,348 @@
+/** Circle chart: replays a stored day through the desk's own reduceAtm() ("close" frame) and marks the
+ *  circles, so what the chart shows is what the desk would have done with the same candles.
+ *  Pure: used by the page (live) and by tests. Nothing here places or changes an order. */
+
+import { atmPair, crossPnl, EMPTY_BOOK, reduceAtm, type BookSnap, type CrossTrade, type CrossTune, type WaveLeg } from "./cross-math.ts";
+import { FLAT_MINUTE, SERVER_CUT } from "./session-clock.ts";
+import { istClock } from "../market/hours.ts";
+import type { LegKind } from "./tick-history.ts";
+
+const MINUTE = 60_000;
+const GAP_MS = 6 * 60 * 1000;
+const OPEN = 9 * 60 + 15;
+
+export type TapeMinute = { t: number; close: number; px?: (number | null)[] | null };
+export type TapeLeg = { securityId: string; kind: LegKind; strike: number; minutes: TapeMinute[] };
+
+/** The ATM pair the desk would pick at one candle close, with both closes. */
+export type Step = { t: number; strike: number; ceId: string; peId: string; ce: number | null; pe: number | null; anchor: number };
+
+export type CircleStatus = "entered" | "confirmed" | "weak" | "faded" | "mixed";
+
+export type Circle = {
+  id: string;
+  /** Where the two close lines meet (interpolated), for drawing. */
+  t: number;
+  price: number;
+  /** The candle close where the legs were first seen on the new sides. */
+  crossT: number;
+  strike: number;
+  ceId: string;
+  peId: string;
+  side: "CE" | "PE" | null;
+  status: CircleStatus;
+  /** Why it was not bought, in words. */
+  note: string;
+  confirmT?: number;
+  confirmCe?: number;
+  confirmPe?: number;
+  tradeId?: string;
+};
+
+type Quote = { t: number; ce: number; pe: number };
+
+/** Value at `at` from a leg's 1 s slots, else the last close at or before it. */
+export function priceAt(leg: TapeLeg | undefined, at: number): number | null {
+  if (!leg?.minutes.length) return null;
+  const m = Math.floor(at / MINUTE) * MINUTE;
+  let best: number | null = null;
+  for (const row of leg.minutes) {
+    if (row.t > m) break;
+    if (row.t < m) {
+      best = row.close;
+      continue;
+    }
+    const slot = Math.floor((at - m) / 1000);
+    if (row.px) {
+      for (let i = Math.min(slot, 59); i >= 0; i--) {
+        const value = row.px[i];
+        if (value != null && value > 0) return value;
+      }
+    } else if (slot >= 59) return row.close;
+  }
+  return best;
+}
+
+function sorted(legs: TapeLeg[]): TapeLeg[] {
+  return legs.map((leg) => ({ ...leg, minutes: [...leg.minutes].sort((a, b) => a.t - b.t) }));
+}
+
+function waveLegs(legs: TapeLeg[]): WaveLeg[] {
+  return legs.map((leg) => ({
+    contract: { securityId: leg.securityId, type: leg.kind, strike: leg.strike },
+    ltp: leg.minutes[leg.minutes.length - 1]?.close ?? 0,
+    bars: leg.minutes.map((row) => ({ t: row.t, c: row.close })),
+    prints: [],
+  }));
+}
+
+/**
+ * Step the desk's reduceAtm once per candle close (1 s after it, when the desk first acts), with the
+ * future's price at that moment as the ATM anchor, exactly like watcher step() in the "close" frame.
+ * From 15:20 an open trade is squared at the current price ("flat"), like the desk's clampFlat().
+ */
+export function replayDay(
+  input: TapeLeg[],
+  opts: { lot: number; expiry: string; tune: CrossTune; until?: number },
+): { book: BookSnap; steps: Step[] } {
+  const legs = sorted(input);
+  const fut = legs.find((leg) => leg.kind === "FUT");
+  const options = legs.filter((leg) => leg.kind !== "FUT");
+  const waves = waveLegs(legs);
+  const byId = new Map(legs.map((leg) => [leg.securityId, leg]));
+  const minutes = [...new Set(options.flatMap((leg) => leg.minutes.map((row) => row.t)))].sort((a, b) => a - b);
+  const until = opts.until ?? Number.POSITIVE_INFINITY;
+  let book: BookSnap = EMPTY_BOOK;
+  const steps: Step[] = [];
+  for (const m of minutes) {
+    const now = m + MINUTE + 1000;
+    if (now > until) break;
+    const anchor = priceAt(fut, now) ?? 0;
+    const pair = atmPair(waves, anchor);
+    if (pair) {
+      const ce = byId.get(pair.ce.contract.securityId);
+      const pe = byId.get(pair.pe.contract.securityId);
+      steps.push({
+        t: m + MINUTE,
+        strike: pair.ce.contract.strike,
+        ceId: pair.ce.contract.securityId,
+        peId: pair.pe.contract.securityId,
+        ce: ce?.minutes.find((row) => row.t === m)?.close ?? null,
+        pe: pe?.minutes.find((row) => row.t === m)?.close ?? null,
+        anchor,
+      });
+    }
+    book = reduceAtm(book, waves, opts.lot, opts.expiry, anchor, now, SERVER_CUT, "close", opts.tune);
+    if (istClock(new Date(now)).minutes >= FLAT_MINUTE) book = flat(book, byId, now);
+  }
+  return { book, steps };
+}
+
+function flat(book: BookSnap, byId: Map<string, TapeLeg>, now: number): BookSnap {
+  const open = book.trades.find((trade) => trade.status === "open");
+  if (!open) return book;
+  const px = priceAt(byId.get(open.buy.securityId), now);
+  if (!(px && px > 0)) return book;
+  const closed: CrossTrade = { ...open, status: "closed", exitTs: now, exitWhy: "flat", buy: { ...open.buy, exit: px, mark: px } };
+  return {
+    ...book,
+    trades: book.trades.map((trade) => (trade.id === closed.id ? closed : trade)),
+    closedPnl: book.closedPnl + crossPnl(closed, px, true),
+  };
+}
+
+/** Candle closes of one pair, stamped at the close (minute start + 60 s), on common times. */
+function quotesOf(ce: TapeLeg, pe: TapeLeg): Quote[] {
+  const put = new Map(pe.minutes.map((row) => [row.t, row.close]));
+  const out: Quote[] = [];
+  for (const row of ce.minutes) {
+    const p = put.get(row.t);
+    if (p != null && row.close > 0 && p > 0) out.push({ t: row.t + MINUTE, ce: row.close, pe: p });
+  }
+  return out;
+}
+
+/**
+ * Every circle (consecutive ATM closes on opposite sides) and what became of it, with the desk's
+ * confirmation rule: the new leg stays ahead for confirmBars closes and leads by
+ * max(minGap, minGapPct% of premium) within maxWaitBars closes of the crossing close.
+ */
+export function circlesOf(input: TapeLeg[], steps: Step[], tune: CrossTune, trades: CrossTrade[]): Circle[] {
+  const legs = new Map(sorted(input).map((leg) => [leg.securityId, leg]));
+  const atmAt = new Map(steps.map((step) => [step.t, step]));
+  const pairs = [...new Set(steps.map((step) => `${step.ceId}|${step.peId}`))];
+  const circles: Circle[] = [];
+  for (const key of pairs) {
+    const [ceId, peId] = key.split("|") as [string, string];
+    const ce = legs.get(ceId);
+    const pe = legs.get(peId);
+    if (!ce || !pe) continue;
+    const quotes = quotesOf(ce, pe);
+    for (let i = 1; i < quotes.length; i++) {
+      const prev = quotes[i - 1]!;
+      const cur = quotes[i]!;
+      if (cur.t - prev.t > GAP_MS) continue;
+      const step = atmAt.get(cur.t);
+      if (!step || step.ceId !== ceId || step.peId !== peId) continue; // not the ATM pair at that close
+      const d0 = prev.ce - prev.pe;
+      const d1 = cur.ce - cur.pe;
+      if (!(d0 * d1 < 0)) continue;
+      const u = d0 / (d0 - d1);
+      const ceDelta = cur.ce - prev.ce;
+      const peDelta = cur.pe - prev.pe;
+      const side = ceDelta < 0 && peDelta > 0 ? "PE" : ceDelta > 0 && peDelta < 0 ? "CE" : null;
+      const circle: Circle = {
+        id: `${key}|${cur.t}`,
+        t: prev.t + u * (cur.t - prev.t),
+        price: prev.ce + u * (cur.ce - prev.ce),
+        crossT: cur.t,
+        strike: ce.strike,
+        ceId,
+        peId,
+        side,
+        status: "mixed",
+        note: "Both legs moved the same way at this close, so neither is 'rising'. No entry.",
+      };
+      if (side) classify(circle, quotes, i, tune);
+      circles.push(circle);
+    }
+  }
+  circles.sort((a, b) => a.crossT - b.crossT);
+  linkTrades(circles, trades);
+  return circles;
+}
+
+function classify(circle: Circle, quotes: Quote[], index: number, tune: CrossTune) {
+  for (let k = index; k < quotes.length; k++) {
+    const cur = quotes[k]!;
+    if (k > index && cur.t - quotes[k - 1]!.t > GAP_MS) break;
+    const d = cur.ce - cur.pe;
+    const lead = circle.side === "CE" ? d : -d;
+    if (lead <= 0) {
+      circle.status = "faded";
+      circle.note = `Swapped back at the ${clock(cur.t)} close before it confirmed. No entry.`;
+      return;
+    }
+    const bars = k - index + 1;
+    const need = Math.max(tune.minGap, (tune.minGapPct / 100) * ((cur.ce + cur.pe) / 2));
+    if (bars >= tune.confirmBars && lead >= need) {
+      circle.status = "confirmed";
+      circle.confirmT = cur.t;
+      circle.confirmCe = cur.ce;
+      circle.confirmPe = cur.pe;
+      circle.note = `Confirmed at the ${clock(cur.t)} close (${circle.side} ahead by ₹${lead.toFixed(2)}, needed ₹${need.toFixed(2)}).`;
+      return;
+    }
+    if (bars >= tune.maxWaitBars) {
+      circle.status = "weak";
+      circle.note = `Gap stayed under ₹${need.toFixed(2)} for ${tune.maxWaitBars} closes. No entry.`;
+      return;
+    }
+  }
+  circle.status = "weak";
+  circle.note = "Waiting for the next close to confirm.";
+}
+
+function linkTrades(circles: Circle[], trades: CrossTrade[]) {
+  const ordered = [...trades].sort((a, b) => a.entryTs - b.entryTs);
+  for (const circle of circles) {
+    if (circle.status !== "confirmed" || circle.confirmT == null) continue;
+    const taken = ordered.find((trade) => trade.entryTs === circle.confirmT && trade.ceId === circle.ceId && trade.peId === circle.peId);
+    if (taken) {
+      circle.status = "entered";
+      circle.tradeId = taken.id;
+      circle.note = `Bought ${taken.buy.type} at the ${clock(circle.confirmT)} close @ ${taken.buy.entry.toFixed(2)}.`;
+      continue;
+    }
+    const at = circle.confirmT;
+    const open = ordered.find((trade) => trade.entryTs < at && (trade.exitTs ?? Number.POSITIVE_INFINITY) >= at);
+    const lastExit = ordered.reduce((last, trade) => (trade.exitTs != null && trade.exitTs <= at ? Math.max(last, trade.exitTs) : last), 0);
+    const minute = istClock(new Date(at)).minutes;
+    circle.note = open
+      ? `Confirmed at ${clock(at)}, not bought: the ${open.buy.type} trade from ${clock(open.entryTs)} was still open.`
+      : circle.crossT <= lastExit
+        ? `Confirmed at ${clock(at)}, not bought: the circle formed before the last exit (${clock(lastExit)}). No re-entry on the same cross.`
+        : minute < OPEN || minute >= SERVER_CUT.lastEntry
+          ? `Confirmed at ${clock(at)}, not bought: outside 09:15–15:20.`
+          : `Confirmed at ${clock(at)}, not bought.`;
+  }
+}
+
+// ---------- validation: paper vs real ----------
+
+export type PaperTrade = {
+  id: string;
+  kind: "CE" | "PE";
+  strike: number;
+  securityId: string;
+  entryTs: number;
+  exitTs: number | null;
+  entry: number;
+  exit: number | null;
+  status: string;
+  exitWhy: string | null;
+  buyOrderId: string | null;
+  sellOrderId: string | null;
+};
+
+export type LiveFill = {
+  orderId: string;
+  side: "BUY" | "SELL";
+  securityId: string;
+  tradeId: string | null;
+  qty: number;
+  filledQty: number;
+  avgPrice: number | null;
+  status: string;
+  placedTs: number | null;
+  fillTs: number | null;
+  /** live_order.created_at: when the desk saw the fill (the only time known for older orders). */
+  seenTs: number | null;
+};
+
+export type Check = {
+  trade: PaperTrade;
+  circle: Circle | null;
+  replayed: boolean;
+  buy: LiveFill | null;
+  sell: LiveFill | null;
+  buyLagS: number | null;
+  sellLagS: number | null;
+  buySlip: number | null;
+  sellSlip: number | null;
+  verdict: "ok" | "late" | "no-live" | "no-circle";
+  note: string;
+};
+
+function fillTime(fill: LiveFill | null): number | null {
+  return fill ? (fill.fillTs ?? fill.seenTs ?? fill.placedTs) : null;
+}
+
+/** One row per paper trade: its circle, the replay, and the matching Dhan buy and sell. */
+export function checkTrades(paper: PaperTrade[], circles: Circle[], replay: CrossTrade[], fills: LiveFill[], lateS = 15): Check[] {
+  const used = new Set<string>();
+  const pick = (trade: PaperTrade, side: "BUY" | "SELL", orderId: string | null, from: number, to: number) => {
+    const exact = fills.find((fill) => fill.side === side && ((orderId && fill.orderId === orderId) || fill.tradeId === trade.id));
+    if (exact) return exact;
+    return (
+      fills
+        .filter((fill) => fill.side === side && fill.securityId === trade.securityId && !used.has(fill.orderId))
+        .map((fill) => ({ fill, at: fillTime(fill) ?? 0 }))
+        .filter((row) => row.at >= from && row.at <= to)
+        .sort((a, b) => a.at - b.at)[0]?.fill ?? null
+    );
+  };
+  return [...paper]
+    .sort((a, b) => a.entryTs - b.entryTs)
+    .map((trade) => {
+      const circle = circles.find((row) => row.confirmT === trade.entryTs && (row.ceId === trade.securityId || row.peId === trade.securityId)) ?? null;
+      const replayed = replay.some((row) => row.id === trade.id || (row.entryTs === trade.entryTs && row.buy.securityId === trade.securityId));
+      const buy = pick(trade, "BUY", trade.buyOrderId, trade.entryTs - 60_000, trade.entryTs + 5 * 60_000);
+      if (buy) used.add(buy.orderId);
+      const exitAt = trade.exitTs ?? Number.POSITIVE_INFINITY;
+      const sell = trade.exitTs == null ? null : pick(trade, "SELL", trade.sellOrderId, trade.entryTs, exitAt + 5 * 60_000);
+      if (sell) used.add(sell.orderId);
+      const buyAt = fillTime(buy);
+      const sellAt = fillTime(sell);
+      const buyLagS = buyAt != null ? Math.round((buyAt - trade.entryTs) / 1000) : null;
+      const sellLagS = sellAt != null && trade.exitTs != null ? Math.round((sellAt - trade.exitTs) / 1000) : null;
+      const buySlip = buy?.avgPrice != null ? buy.avgPrice - trade.entry : null;
+      const sellSlip = sell?.avgPrice != null && trade.exit != null ? sell.avgPrice - trade.exit : null;
+      const late = (buyLagS != null && Math.abs(buyLagS) > lateS) || (sellLagS != null && Math.abs(sellLagS) > lateS);
+      const verdict: Check["verdict"] = !circle ? "no-circle" : !buy ? "no-live" : late ? "late" : "ok";
+      const note =
+        verdict === "no-circle"
+          ? "No confirmed circle on the stored candles matches this paper entry (the ATM changed, or candles are missing for that time)."
+          : verdict === "no-live"
+            ? "No Dhan buy found for this paper trade (orders paused, stale entry skipped, or before fills were recorded)."
+            : verdict === "late"
+              ? `Dhan filled more than ${lateS} s away from the paper time.`
+              : "Entered on the circle's confirming close; Dhan followed within seconds.";
+      return { trade, circle, replayed, buy, sell, buyLagS, sellLagS, buySlip, sellSlip, verdict, note };
+    });
+}
+
+/** HH:MM:SS IST. */
+export function clock(ts: number): string {
+  return new Date(ts + (5 * 60 + 30) * 60_000).toISOString().slice(11, 19);
+}

@@ -199,11 +199,12 @@ export const saveNiftySession = createServerFn({ method: "POST" })
 /** Today and the previous stored day stay. Older ticks go. Trades are never deleted. */
 export async function keepTwoDays(): Promise<void> {
   const { niftyQuery } = await import("@/lib/nifty-db.server");
-  await niftyQuery(
-    `delete from nifty_tick where day not in (
-       select day from (select distinct day from nifty_tick order by day desc limit 2) kept
-     )`,
-  );
+  // "select distinct day from nifty_tick" scans the whole (day, ts) index, millions of rows by
+  // afternoon, every minute. max(day) below today is one index probe; the delete is an index range.
+  const [today] = await niftyQuery<{ day: string | null }>("select max(day) as day from nifty_tick");
+  if (!today?.day) return;
+  const [prev] = await niftyQuery<{ day: string | null }>("select max(day) as day from nifty_tick where day < $1", [today.day]);
+  if (prev?.day) await niftyQuery("delete from nifty_tick where day < $1", [prev.day]);
   await niftyQuery(
     `delete from nifty_session where day not in (
        select day from (select distinct day from nifty_session order by day desc limit 2) kept
