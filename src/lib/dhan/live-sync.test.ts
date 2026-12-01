@@ -204,3 +204,16 @@ test("pause reason names the real cause, not always the lock", () => {
   assert.equal(pauseReason({ lock: false, synced: true, live: true, state: "error" }), "desk lock heartbeat failing");
   assert.equal(pauseReason({ lock: true, synced: true, live: false }), "ARTHA_LIVE is not 1");
 });
+
+test("BANKNIFTY is traded only with ARTHA_BANKNIFTY=1; NIFTY always; stocks never on this path", async () => {
+  const { bankNiftyEnabled, indexTraded } = await import("./live-sync.ts");
+  assert.equal(bankNiftyEnabled({}), false);
+  assert.equal(bankNiftyEnabled({ ARTHA_BANKNIFTY: "0" }), false);
+  assert.equal(bankNiftyEnabled({ ARTHA_BANKNIFTY: "true" }), false);
+  assert.equal(bankNiftyEnabled({ ARTHA_BANKNIFTY: " 1 " }), true);
+  // Even with live on, BANKNIFTY stays off unless its own switch is set.
+  assert.equal(indexTraded("BANKNIFTY", { ARTHA_LIVE: "1" }), false);
+  assert.equal(indexTraded("BANKNIFTY", { ARTHA_LIVE: "1", ARTHA_BANKNIFTY: "1" }), true);
+  assert.equal(indexTraded("NIFTY", {}), true);
+  assert.equal(indexTraded("RELIANCE", { ARTHA_BANKNIFTY: "1" }), false);
+});

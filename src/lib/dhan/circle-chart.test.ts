@@ -285,3 +285,45 @@ test("groupByCircle: trades grouped by instrument, strike and circle time, newes
     ["NIFTY", 24050, "09:30:00", 1, 5],
   ]);
 });
+
+test("BANKNIFTY 64600 1 Dec 13:09–13:40: deployed rules lose 3 trades and skip the 13:34:28 amber; reverse1 takes it", async () => {
+  const { reverseDayLegs } = await import("./reverse-day.fixture.ts");
+  const legs = reverseDayLegs();
+  const run = (tune: CrossTune) => {
+    const { book, steps } = replayDay(legs, { lot: 30, expiry: "2026-12-30", tune });
+    const trades = [...book.trades].reverse().map((t) => ({
+      side: t.buy.type,
+      in: clock(t.entryTs),
+      entry: t.buy.entry,
+      out: t.exitTs ? clock(t.exitTs) : null,
+      exit: t.buy.exit ?? null,
+      why: t.exitWhy ?? null,
+      pnl: Number((((t.buy.exit ?? t.buy.entry) - t.buy.entry) * 30 - 60).toFixed(1)),
+    }));
+    return { trades, circles: circlesOf(legs, steps, tune, book.trades) };
+  };
+  // Deployed 5d9f997: gap 0.1%, no reverse. The three losing CE trades from the user's screen.
+  const before = run({ ...DEFAULT_TUNE, minGapPct: 0.1, reverse: false });
+  assert.deepEqual(before.trades.map((t) => [t.side, t.in, t.entry, t.out, t.exit, t.why]), [
+    ["CE", "13:10:00", 1187.3, "13:11:00", 1179.25, "flipped"],
+    ["CE", "13:12:00", 1196, "13:13:00", 1187.75, "flipped"],
+    ["CE", "13:33:00", 1188, "13:35:00", 1169.15, "turned"],
+  ]);
+  assert.deepEqual(before.trades.map((t) => t.pnl), [-301.5, -307.5, -625.5]); // the screen shows -302, -308, -625
+  const amber = before.circles.find((c) => clock(c.t) === "13:34:28")!;
+  assert.equal(amber.status, "confirmed");
+  assert.equal(amber.side, "PE");
+  assert.match(amber.note, /closed the CE trade at 13:35:00 \(turned\)/);
+  // reverse1 defaults: the 13:10 cross (₹1.80 < ₹5.93) is not bought; the amber becomes a PE buy.
+  const after = run(DEFAULT_TUNE);
+  assert.deepEqual(after.trades.map((t) => [t.side, t.in, t.entry, t.out, t.exit, t.why]), [
+    ["PE", "13:11:00", 1186, "13:12:00", 1182.5, "flipped"],
+    ["CE", "13:12:00", 1196, "13:13:00", 1187.75, "flipped"],
+    ["CE", "13:33:00", 1188, "13:35:00", 1169.15, "turned"],
+    ["PE", "13:35:00", 1180.56, "13:39:00", 1205, "turned"],
+  ]);
+  assert.deepEqual(after.trades.map((t) => t.pnl), [-165, -307.5, -625.5, 673.2]);
+  assert.equal(after.circles.find((c) => clock(c.t) === "13:34:28")!.status, "entered");
+  const sum = (rows: { pnl: number }[]) => rows.reduce((a, r) => a + r.pnl, 0);
+  assert.ok(sum(after.trades) > sum(before.trades));
+});

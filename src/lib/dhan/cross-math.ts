@@ -1,6 +1,7 @@
 /** ATM only. Buy the rising leg at the circle, one lot.
  *  Hold while that leg stays ahead. A ₹5 lead that gives back ₹2 closes the buy.
- *  If the other leg is ahead by ₹2 after entry, the idea is dead: get out, do not switch.
+ *  If the other leg is ahead by ₹2 after entry, the idea is dead: get out. In the "close" frame, if the
+ *  legs swapped on that exit close and the new circle confirms, buy it (stop-and-reverse).
  *  Default flat is 15:29. The Lightsail desk passes its own cut; the circle rules do not change.
  *
  *  Three frames:
@@ -48,9 +49,14 @@ export type CrossTune = {
   confirmBars: number;
   /** Give up on a cross that has not confirmed within this many closes. */
   maxWaitBars: number;
+  /** Stop-and-reverse: when a trade is closed by the opposite circle (the legs swap at the exit close),
+   *  that circle is bought in the new rising leg once it confirms, instead of waiting for another one. */
+  reverse: boolean;
 };
 
-export const DEFAULT_TUNE: CrossTune = { minGap: 1, minGapPct: 0.1, confirmBars: 1, maxWaitBars: 2 };
+// minGapPct 0.5: a BANKNIFTY ATM near ₹1,180 needs ~₹5.9, NIFTY near ₹100 still ₹1 (the floor).
+// 0.1% (₹1.18 on BANKNIFTY) let one-minute noise confirm, then flip out a minute later.
+export const DEFAULT_TUNE: CrossTune = { minGap: 1, minGapPct: 0.5, confirmBars: 1, maxWaitBars: 2, reverse: true };
 
 export function crossTune(env: NodeJS.Dict<string> = process.env): CrossTune {
   const num = (key: string, fallback: number, min: number, max: number) => {
@@ -65,6 +71,7 @@ export function crossTune(env: NodeJS.Dict<string> = process.env): CrossTune {
     minGapPct: num("ARTHA_CROSS_MIN_GAP_PCT", DEFAULT_TUNE.minGapPct, 0, 10),
     confirmBars,
     maxWaitBars: Math.max(confirmBars + 1, DEFAULT_TUNE.maxWaitBars),
+    reverse: !["0", "off", "false", "no"].includes(env.ARTHA_CROSS_REVERSE?.trim().toLowerCase() ?? ""),
   };
 }
 
@@ -200,7 +207,9 @@ export function reduceAtm(
 
   for (const hit of hits) {
     if (open && hit.ceId === open.ceId && hit.peId === open.peId) {
-      const turn = turnOf(open, quotesOf(open, legs, now, frame), hit.t, frame);
+      // "close": the exit close itself counts, so a circle that confirms on the close that ends the
+      // trade is seen right after that exit (stop-and-reverse below), not one step later.
+      const turn = turnOf(open, quotesOf(open, legs, now, frame), frame === "close" ? hit.t + 1 : hit.t, frame);
       if (turn) closeOpen(turn.at, turn.why);
     }
     if (seen.has(hit.id)) continue;
@@ -211,7 +220,10 @@ export function reduceAtm(
     // "close": never on the same close as the last exit (a flip exit must not switch into the other leg).
     // "close": the circle itself must form after the last exit. A cross that happened while a trade was
     // open (or the flip that closed it) is never bought later, even if it confirms after the exit.
-    const tooSoon = frame === "close" ? (hit.crossT ?? hit.t) <= last : hit.t < last + (frame === "live" ? LIVE_COOLDOWN_MS : 0);
+    // Stop-and-reverse ("close" only): the circle that formed on the very close that ended the last
+    // trade, on the same pair, in the other leg, is that trade's opposite circle: buy it once confirmed.
+    const reversal = frame === "close" && tune.reverse !== false && hit.crossT === last && reversesLast(trades, hit, last);
+    const tooSoon = frame === "close" ? (hit.crossT ?? hit.t) <= last && !reversal : hit.t < last + (frame === "live" ? LIVE_COOLDOWN_MS : 0);
     if (!canEnter(hit.t, cut) || tooSoon) continue;
     const opened = openFrom(hit, lot, expiry, frame);
     if (!opened) continue;
@@ -294,6 +306,15 @@ function closeAt(trade: CrossTrade, at: Quote, why: ExitWhy): CrossTrade {
     exitWhy: why,
     buy: { ...trade.buy, exit: buyExit, mark: buyExit },
   };
+}
+
+/** The trade that exited at `at` was on this hit's pair, in the other leg. */
+function reversesLast(trades: CrossTrade[], hit: Hit, at: number): boolean {
+  const side = hit.ceDelta > 0 && hit.peDelta < 0 ? "CE" : hit.ceDelta < 0 && hit.peDelta > 0 ? "PE" : null;
+  if (!side) return false;
+  return trades.some(
+    (trade) => trade.status === "closed" && trade.exitTs === at && trade.ceId === hit.ceId && trade.peId === hit.peId && trade.buy.type !== side,
+  );
 }
 
 function latestTs(trades: CrossTrade[]): number {

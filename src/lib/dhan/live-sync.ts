@@ -36,6 +36,19 @@ export function liveOrdersEnabled(): boolean {
   return process.env.ARTHA_LIVE === "1";
 }
 
+/** BANKNIFTY trades (paper and, with ARTHA_LIVE=1, live) only with ARTHA_BANKNIFTY=1. Default OFF:
+ *  its ticks are still recorded for the chart and replay, but it takes no entry and sends no order. */
+export function bankNiftyEnabled(env: NodeJS.Dict<string> = process.env): boolean {
+  return env.ARTHA_BANKNIFTY?.trim() === "1";
+}
+
+/** May this index take paper entries and reach the order path? NIFTY always; BANKNIFTY only when enabled. */
+export function indexTraded(symbol: string, env: NodeJS.Dict<string> = process.env): boolean {
+  if (symbol === "NIFTY") return true;
+  if (symbol === "BANKNIFTY") return bankNiftyEnabled(env);
+  return false;
+}
+
 /** Long is positive, short is negative, closed is zero. Dhan sends both shapes. */
 export function signedNet(positionType: string, netQty: number): number {
   const qty = Math.abs(netQty);
