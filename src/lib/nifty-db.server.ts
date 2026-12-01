@@ -68,6 +68,18 @@ alter table nifty_session add column if not exists bank_book jsonb;
 alter table nifty_trade add column if not exists symbol text not null default 'NIFTY';
 alter table nifty_trade add column if not exists buy_order_id text;
 alter table nifty_trade add column if not exists sell_order_id text;
+-- When the circle that triggered the trade formed (the close where its CE and PE changed sides).
+alter table nifty_trade add column if not exists circle_ts bigint;
+create index if not exists nifty_trade_day_idx on nifty_trade (day, symbol);
+-- Paper books of the stock option desks (indices keep theirs in nifty_session).
+create table if not exists paper_book (
+  day text not null,
+  symbol text not null,
+  expiry text not null,
+  book jsonb not null,
+  updated_at timestamptz not null default now(),
+  primary key (day, symbol)
+);
 create table if not exists live_order (
   tag text primary key,
   day text not null,

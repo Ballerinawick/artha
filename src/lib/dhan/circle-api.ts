@@ -1,9 +1,14 @@
 import { createServerFn } from "@tanstack/react-start";
 import type { CrossFrame, CrossTune } from "./cross-math";
 import type { LiveFill, PaperTrade, TapeLeg } from "./circle-chart";
+import { stockList } from "./stock-desk";
 
 export type CircleDay = {
-  symbol: "NIFTY" | "BANKNIFTY";
+  symbol: string;
+  /** NIFTY, BANKNIFTY, then the configured stocks (ARTHA_STOCKS). */
+  symbols: string[];
+  /** Every paper trade of the day, all instruments, with the circle that triggered it. */
+  allTrades: PaperTrade[];
   day: string;
   days: string[];
   legs: TapeLeg[];
@@ -17,14 +22,29 @@ export type CircleDay = {
   serverNow: number;
 };
 
-type Input = { symbol?: string; day?: string; since?: number; from?: number; to?: number };
+type Input = { symbol?: string; day?: string; since?: number; from?: number; to?: number; days?: boolean };
+
+function deskSymbols(): string[] {
+  // Server-only module, loaded lazily so the client bundle never reads process.env.
+  return ["NIFTY", "BANKNIFTY", ...stockListSafe()];
+}
+
+function stockListSafe(): string[] {
+  try {
+    return stockList();
+  } catch {
+    return [];
+  }
+}
 
 function clean(input: Input) {
-  const symbol = input?.symbol === "BANKNIFTY" ? "BANKNIFTY" : "NIFTY";
+  const asked = String(input?.symbol ?? "").toUpperCase();
+  // Shape only here; the handler (server) checks it against the desk's list.
+  const symbol = /^[A-Z][A-Z0-9&-]{0,19}$/.test(asked) ? asked : "NIFTY";
   const day = String(input?.day ?? "");
   if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) throw new Error("Bad day.");
   const num = (value: unknown) => (Number.isFinite(Number(value)) ? Math.max(0, Math.floor(Number(value))) : 0);
-  return { symbol: symbol as CircleDay["symbol"], day, since: num(input?.since), from: num(input?.from), to: num(input?.to) };
+  return { symbol, day, since: num(input?.since), from: num(input?.from), to: num(input?.to), days: input?.days !== false };
 }
 
 /**
@@ -34,32 +54,39 @@ function clean(input: Input) {
  */
 export const loadCircleDay = createServerFn({ method: "POST" })
   .validator((input: Input) => clean(input))
-  .handler(async ({ data }): Promise<CircleDay> => {
+  .handler(async ({ data: input }): Promise<CircleDay> => {
+    const data = { ...input, symbol: deskSymbols().includes(input.symbol) ? input.symbol : "NIFTY" };
     const store = await import("./tick-history.server");
     const { crossFrame, crossTune } = await import("./cross-math");
     const legs = new Map<string, TapeLeg>();
-    const put = (row: { security_id: string | number; kind: string; strike: number; t: number; close: number; px: (number | null)[] | null }) => {
+    const put = (row: { security_id: string | number; kind: string; strike: number; t: number; close: number; px: (number | null)[] | null; watch?: boolean | null }) => {
       const id = String(row.security_id);
-      const leg = legs.get(id) ?? { securityId: id, kind: row.kind as TapeLeg["kind"], strike: Number(row.strike), minutes: [] };
+      const leg = legs.get(id) ?? { securityId: id, kind: row.kind as TapeLeg["kind"], strike: Number(row.strike), minutes: [], watch: row.watch === true };
+      // A strike the desk followed at any time that day counts as a desk leg.
+      if (row.watch !== true) leg.watch = false;
       leg.minutes.push({ t: Number(row.t), close: Number(row.close), px: row.px ?? null });
       legs.set(id, leg);
     };
     let days: string[] = [];
     let paper: PaperTrade[] = [];
+    let allTrades: PaperTrade[] = [];
     let fills: LiveFill[] = [];
     let lot = 0;
     let expiry = "";
     try {
-      const rows = await store.historyQuery<{ security_id: number; kind: string; strike: number; t: number; close: number; px: (number | null)[] | null }>(
-        `select security_id, kind, strike, t::float8 as t, close,
+      const rows = await store.historyQuery<{ security_id: number; kind: string; strike: number; t: number; close: number; px: (number | null)[] | null; watch: boolean }>(
+        `select security_id, kind, strike, t::float8 as t, close, watch,
                 case when t >= $4 and t <= $5 then px else null end as px
            from tick_minute where symbol = $1 and day = $2 and t >= $3 order by t`,
         [data.symbol, data.day, data.since, data.from, data.to],
       );
       for (const row of rows) put(row);
-      days = (
-        await store.historyQuery<{ day: string }>("select distinct day from tick_minute where symbol = $1 order by day desc limit 60", [data.symbol])
-      ).map((row) => row.day);
+      // The day list is only needed on the first load, not on every 5 s poll.
+      if (data.days) {
+        days = (
+          await store.historyQuery<{ day: string }>("select distinct day from tick_minute where symbol = $1 order by day desc limit 60", [data.symbol])
+        ).map((row) => row.day);
+      }
     } catch (err) {
       console.warn(`[history] chart read failed: ${err instanceof Error ? err.message : err}`);
     }
@@ -69,26 +96,27 @@ export const loadCircleDay = createServerFn({ method: "POST" })
       const leg = legs.get(row.securityId);
       const inWindow = row.t >= data.from && row.t <= data.to;
       const minute = { t: row.t, close: row.close, px: inWindow ? row.px : null };
-      if (!leg) legs.set(row.securityId, { securityId: row.securityId, kind: row.kind, strike: row.strike, minutes: [minute] });
+      if (!leg) legs.set(row.securityId, { securityId: row.securityId, kind: row.kind, strike: row.strike, minutes: [minute], watch: row.watch === true });
       else {
+        if (row.watch !== true) leg.watch = false;
         const at = leg.minutes.findIndex((m) => m.t === row.t);
         if (at >= 0) leg.minutes[at] = minute;
         else leg.minutes.push(minute);
       }
     }
     try {
-      const trades = await store.historyQuery<{
+      const all = await store.historyQuery<{
         id: string; kind: string; strike: number; security_id: string; entry_ts: number; exit_ts: number | null; entry: number;
         exit: number | null; status: string; exit_why: string | null; buy_order_id: string | null; sell_order_id: string | null; lot: number; expiry: string;
+        symbol: string; circle_ts: number | null; pnl: number | null;
       }>(
         `select id, kind, strike, security_id, entry_ts::float8 as entry_ts, exit_ts::float8 as exit_ts, entry, exit, status, exit_why,
-                buy_order_id, sell_order_id, lot, expiry
-           from nifty_trade where day = $1 and symbol = $2 order by entry_ts`,
-        [data.day, data.symbol],
+                buy_order_id, sell_order_id, lot, expiry, symbol, circle_ts::float8 as circle_ts, pnl
+           from nifty_trade where day = $1 order by entry_ts`,
+        [data.day],
       );
-      paper = trades
-        .filter((row) => row.kind === "CE" || row.kind === "PE")
-        .map((row) => ({
+      const trades = all.filter((row) => row.symbol === data.symbol);
+      const toPaper = (row: (typeof all)[number]): PaperTrade => ({
           id: row.id,
           kind: row.kind as "CE" | "PE",
           strike: Number(row.strike),
@@ -101,7 +129,14 @@ export const loadCircleDay = createServerFn({ method: "POST" })
           exitWhy: row.exit_why,
           buyOrderId: row.buy_order_id,
           sellOrderId: row.sell_order_id,
-        }));
+          circleTs: row.circle_ts == null ? null : Number(row.circle_ts),
+          symbol: row.symbol,
+          pnl: row.pnl == null ? null : Number(row.pnl),
+          lot: Number(row.lot) || 0,
+        });
+      const options = (row: (typeof all)[number]) => row.kind === "CE" || row.kind === "PE";
+      paper = trades.filter(options).map(toPaper);
+      allTrades = all.filter(options).map(toPaper);
       lot = Number(trades[0]?.lot) || 0;
       expiry = String(trades[0]?.expiry ?? "");
     } catch {
@@ -146,9 +181,11 @@ export const loadCircleDay = createServerFn({ method: "POST" })
       if (known.has(row.orderId) || (row.symbol && row.symbol !== data.symbol)) continue;
       fills.push({ ...row, tradeId: null, seenTs: null });
     }
-    if (!days.includes(data.day)) days = [data.day, ...days];
+    if (data.days && !days.includes(data.day)) days = [data.day, ...days];
     return {
       symbol: data.symbol,
+      symbols: deskSymbols(),
+      allTrades,
       day: data.day,
       days,
       legs: [...legs.values()].map((leg) => ({ ...leg, minutes: leg.minutes.sort((a, b) => a.t - b.t) })),

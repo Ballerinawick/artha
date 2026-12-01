@@ -3,7 +3,12 @@
  *  - writes run on a timer, one batch at a time, on this module's own connection pool
  *    (never the desk pool that carries the desk-lock heartbeat and order bookkeeping);
  *  - a failed write is logged at most once a minute and retried later; nothing is awaited by the desk.
- *  Turn it off with ARTHA_TICK_HISTORY=0. Days kept: ARTHA_TICK_KEEP_DAYS (default 30). */
+ *  Turn it off with ARTHA_TICK_HISTORY=0.
+ *  Rolling retention: ARTHA_TICK_KEEP_DAYS trading days are kept (default 30, minimum 2). For the
+ *  user's "today and yesterday" set ARTHA_TICK_KEEP_DAYS=2 in .env; older days go at the next hourly trim.
+ *  Every contract the desk follows is recorded: per instrument the future plus CE and PE of ATM±2
+ *  (1 ATM, 2 ITM, 2 OTM), re-centred on the future as it moves. The watch column (true = chart-only
+ *  strike) is kept for older rows; this desk writes watch=false. */
 
 import { Pool } from "pg";
 import { changedFills, fillsFromOrders, minuteColumns, MinuteRecorder, type FillRow, type LegKind, type MinuteRow } from "./tick-history.ts";
@@ -21,6 +26,7 @@ create table if not exists tick_minute (
   primary key (symbol, security_id, t)
 );
 create index if not exists tick_minute_day_idx on tick_minute (day, symbol);
+alter table tick_minute add column if not exists watch boolean not null default false;
 create table if not exists live_fill (
   order_id text primary key,
   day text not null,
@@ -126,10 +132,10 @@ export async function historyQuery<T>(text: string, params: unknown[] = []): Pro
 }
 
 /** Called for every feed tick of a desk leg. Memory only; cannot throw. */
-export function recordTick(symbol: string, securityId: string, kind: LegKind, strike: number, ts: number, ltp: number): void {
+export function recordTick(symbol: string, securityId: string, kind: LegKind, strike: number, ts: number, ltp: number, watch = false): void {
   try {
     if (!historyEnabled()) return;
-    state().recorder.add(symbol, securityId, kind, strike, ts, ltp);
+    state().recorder.add(symbol, securityId, kind, strike, ts, ltp, watch);
     startWriter();
   } catch {
     /* history must never affect the desk */
@@ -202,11 +208,12 @@ export async function writeOnce(): Promise<void> {
 async function insertMinutes(rows: MinuteRow[]) {
   // A restart can write the same minute twice (part before, part after): merge second by second.
   await historyQuery(
-    `insert into tick_minute (day, symbol, security_id, kind, strike, t, close, px)
-     select day, symbol, security_id, kind, strike, t, close, px::real[]
-       from unnest($1::text[], $2::text[], $3::int[], $4::text[], $5::real[], $6::bigint[], $7::real[], $8::text[])
-         as u(day, symbol, security_id, kind, strike, t, close, px)
+    `insert into tick_minute (day, symbol, security_id, kind, strike, t, close, px, watch)
+     select day, symbol, security_id, kind, strike, t, close, px::real[], watch
+       from unnest($1::text[], $2::text[], $3::int[], $4::text[], $5::real[], $6::bigint[], $7::real[], $8::text[], $9::bool[])
+         as u(day, symbol, security_id, kind, strike, t, close, px, watch)
      on conflict (symbol, security_id, t) do update set
+       watch = tick_minute.watch and excluded.watch,
        px = (select array_agg(coalesce(n, o) order by i)
              from unnest(excluded.px, tick_minute.px) with ordinality as m(n, o, i)),
        close = coalesce((select coalesce(n, o)

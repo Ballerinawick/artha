@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { checkTrades, circlesOf, clock, priceAt, replayDay, type LiveFill, type PaperTrade, type TapeLeg } from "./circle-chart.ts";
+import { atmLines, checkTrades, circlesOf, clock, groupByCircle, marketSteps, priceAt, replayDay, type LiveFill, type PaperTrade, type TapeLeg } from "./circle-chart.ts";
 import { DEFAULT_TUNE, type CrossTune } from "./cross-math.ts";
 
 /** 1 Dec 2026 (Tuesday), IST hh:mm:ss -> epoch ms. */
@@ -169,4 +169,119 @@ test("validation: Dhan fills next to the paper are ok, far ones are late, missin
   assert.equal(late[0]!.verdict, "late");
   const none = checkTrades([paper], circles, book.trades, []);
   assert.equal(none[0]!.verdict, "no-live");
+});
+
+// ---------- chart-only neighbour strikes (recording only) ----------
+
+test("watch legs never change the desk replay, even a strike nearer the future", () => {
+  const legs = bankDay();
+  const base = replayDay(legs, { lot: 30, expiry: "2026-12-29", tune: DEFAULT_TUNE });
+  // A neighbour recorded for the chart, exactly at the future's price and crossing wildly.
+  const wild = series([[9, 15, 100], [10, 0, 400], [10, 5, 50], [10, 10, 500]]);
+  const calm = series([[9, 15, 300]]);
+  const withWatch = [...legs, { ...leg("ce410", "CE", 64410, wild), watch: true }, { ...leg("pe410", "PE", 64410, calm), watch: true }];
+  const next = replayDay(withWatch, { lot: 30, expiry: "2026-12-29", tune: DEFAULT_TUNE });
+  assert.deepEqual(next.book, base.book);
+  assert.deepEqual(next.steps, base.steps);
+  const circles = circlesOf(withWatch, next.steps, DEFAULT_TUNE, next.book.trades);
+  assert.deepEqual(circles, circlesOf(legs, base.steps, DEFAULT_TUNE, base.book.trades));
+});
+
+test("marketSteps follows the market's ATM all day and shifts to the neighbour strikes", () => {
+  const flatLeg = (v: number) => series([[9, 15, v]]);
+  // The future walks 64400 -> 64600 at 10:00; the 64600 and 64700 strikes were recorded as watch legs.
+  const legs: TapeLeg[] = [
+    leg("FUT", "FUT", 0, series([[9, 15, 64410], [10, 0, 64590]])),
+    leg("ce300", "CE", 64300, flatLeg(360)),
+    leg("pe300", "PE", 64300, flatLeg(260)),
+    leg("ce400", "CE", 64400, flatLeg(310)),
+    leg("pe400", "PE", 64400, flatLeg(300)),
+    leg("ce500", "CE", 64500, flatLeg(250)),
+    leg("pe500", "PE", 64500, flatLeg(360)),
+    { ...leg("ce600", "CE", 64600, flatLeg(200)), watch: true },
+    { ...leg("pe600", "PE", 64600, flatLeg(410)), watch: true },
+    { ...leg("ce700", "CE", 64700, flatLeg(150)), watch: true },
+    { ...leg("pe700", "PE", 64700, flatLeg(470)), watch: true },
+  ];
+  const at = (steps: ReturnType<typeof marketSteps>, h: number, m: number) => steps.find((s) => s.t === ist(h, m));
+  const atm = marketSteps(legs, 0);
+  assert.equal(at(atm, 9, 30)?.strike, 64400);
+  assert.equal(at(atm, 10, 30)?.strike, 64600, "the market ATM moves with the future");
+  assert.equal(at(atm, 10, 30)?.ceId, "ce600");
+  assert.equal(at(atm, 10, 30)?.ce, 200);
+  assert.equal(at(marketSteps(legs, -1), 10, 30)?.strike, 64500);
+  assert.equal(at(marketSteps(legs, 1), 10, 30)?.strike, 64700);
+  assert.equal(at(marketSteps(legs, 1), 9, 30)?.strike, 64500);
+  // The desk itself only had 64300-64500, so its replay stays on its nearest strike, 64500.
+  const desk = replayDay(legs, { lot: 30, expiry: "2026-12-29", tune: DEFAULT_TUNE });
+  assert.equal(desk.steps.find((s) => s.t === ist(10, 30))?.strike, 64500);
+});
+
+test("marketSteps leaves a gap rather than drawing a wrong strike when a neighbour has no candle", () => {
+  const legs: TapeLeg[] = [
+    leg("FUT", "FUT", 0, series([[9, 15, 64410]])),
+    leg("ce400", "CE", 64400, series([[9, 15, 310]])),
+    leg("pe400", "PE", 64400, series([[9, 15, 300]])),
+    leg("ce500", "CE", 64500, series([[9, 15, 250]], ist(9, 20))),
+    leg("pe500", "PE", 64500, series([[9, 15, 360]], ist(9, 20))),
+    leg("ce600", "CE", 64600, series([[9, 15, 200]])),
+    leg("pe600", "PE", 64600, series([[9, 15, 410]])),
+  ];
+  const up = marketSteps(legs, 1);
+  assert.equal(up.find((s) => s.t === ist(9, 16))?.strike, 64500);
+  assert.equal(up.find((s) => s.t === ist(9, 31)), undefined, "64500 is quiet after 09:20: no line, never 64600 under its name");
+});
+
+test("ATM flipping every minute draws joined lines, not gaps; real data holes stay gaps", () => {
+  const step = (h: number, m: number, strike: number, ce: number, pe: number) => ({ t: ist(h, m), strike, ceId: `c${strike}`, peId: `p${strike}`, ce, pe, anchor: 0 });
+  const steps = [
+    step(11, 40, 64500, 1188, 1190), step(11, 41, 64600, 1140, 1240), step(11, 42, 64500, 1186, 1192),
+    step(11, 43, 64600, 1138, 1242), step(11, 44, 64600, 1137, 1243),
+    step(11, 50, 64600, 1130, 1250), // 6 minutes later: a hole (app was down)
+  ];
+  const lines = atmLines(steps);
+  // Every close is drawn: points in segments add up to the number of steps.
+  assert.equal(lines.ce.flat().length, steps.length);
+  // Three strike changes are bridged; the hole is not.
+  assert.equal(lines.joins.ce.length, 3);
+  assert.equal(lines.marks.length, 3);
+  assert.equal(lines.marks.filter((mark) => mark.label).length, 1, "labels spaced out, not one per flip");
+  assert.ok(!lines.joins.ce.some(([a, b]) => b.t - a.t > 3 * 60_000));
+});
+
+// ---------- ATM follow in the replay (same rules as the desk, atm-follow.ts) ----------
+
+test("replay follows the moving ATM like the desk: no fake circle from a strike switch", () => {
+  const flatLeg = (v: number) => series([[9, 15, v]]);
+  // Future 64410 until 10:30, then 64510. 64500's own CE/PE crossed at 10:20 (before it was ATM).
+  const legs: TapeLeg[] = [
+    leg("FUT", "FUT", 0, series([[9, 15, 64410], [10, 30, 64510]])),
+    leg("ce400", "CE", 64400, flatLeg(330)),
+    leg("pe400", "PE", 64400, flatLeg(300)),
+    leg("ce500", "CE", 64500, series([[9, 15, 280], [10, 19, 290], [10, 20, 300], [10, 21, 306]])),
+    leg("pe500", "PE", 64500, series([[9, 15, 300], [10, 19, 296], [10, 20, 292], [10, 21, 288]])),
+  ];
+  const { book, steps } = replayDay(legs, { lot: 30, expiry: "2026-12-29", tune: DEFAULT_TUNE });
+  assert.equal(book.trades.length, 0);
+  assert.equal(steps.find((s) => s.t === ist(10, 0))?.strike, 64400);
+  const after = steps.find((s) => s.t === ist(10, 40))!;
+  assert.equal(after.strike, 64500);
+  assert.ok(after.since! > ist(10, 30), "64500 counts circles only from the switch");
+  const circles = circlesOf(legs, steps, DEFAULT_TUNE, book.trades);
+  assert.equal(circles.filter((c) => c.strike === 64500).length, 0, "the 10:20 cross on 64500 is not drawn as an ATM circle");
+});
+
+test("groupByCircle: trades grouped by instrument, strike and circle time, newest first", () => {
+  const base = { kind: "CE" as const, securityId: "1", exitTs: null, entry: 1, exit: null, status: "open", exitWhy: null, buyOrderId: null, sellOrderId: null };
+  const groups = groupByCircle([
+    { ...base, id: "a", symbol: "NIFTY", strike: 24000, entryTs: ist(10, 1), circleTs: ist(10, 0), pnl: 100 },
+    { ...base, id: "b", symbol: "NIFTY", strike: 24000, entryTs: ist(10, 3), circleTs: ist(10, 0), pnl: -40 },
+    { ...base, id: "c", symbol: "RELIANCE", strike: 1390, entryTs: ist(11, 0), circleTs: ist(10, 58), pnl: null },
+    { ...base, id: "d", symbol: "NIFTY", strike: 24050, entryTs: ist(9, 30), circleTs: null, pnl: 5 },
+  ]);
+  assert.deepEqual(groups.map((g) => [g.symbol, g.strike, clock(g.circleTs), g.trades.length, g.pnl]), [
+    ["RELIANCE", 1390, "10:58:00", 1, 0],
+    ["NIFTY", 24000, "10:00:00", 2, 60],
+    ["NIFTY", 24050, "09:30:00", 1, 5],
+  ]);
 });
