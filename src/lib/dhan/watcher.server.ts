@@ -8,7 +8,7 @@ import { niftyQuery } from "@/lib/nifty-db.server";
 import { loadAltBook } from "./alt-load";
 import { sendOrder } from "./board";
 import { dhan, DhanError } from "./client";
-import { crossFrame, crossPnl, EMPTY_BOOK, markTrades, reduceAtm, type BookSnap, type CrossTrade, type WaveLeg } from "./cross-math";
+import { crossFrame, crossPnl, crossTune, EMPTY_BOOK, markTrades, reduceAtm, type BookSnap, type CrossTrade, type WaveLeg } from "./cross-math";
 import { forgetAccessToken, mintAccessToken, readDhanEnv, type DhanEnv } from "./dhan-auth.server";
 import {
   deskHoldings,
@@ -171,7 +171,14 @@ export function startDesk() {
   owns = true;
   note = "Lightsail owns the book. The feed wakes at 09:08 IST. Live orders start at 09:15.";
   const frame = crossFrame();
-  console.log(`[desk] started. live orders ${liveOrdersEnabled() ? "ON (ARTHA_LIVE=1)" : "OFF"} · cross frame ${frame === "live" ? "live (LTP)" : "1m (candle close)"}`);
+  const tune = crossTune();
+  const frameLabel =
+    frame === "close"
+      ? `close (confirmed 1m candle close, gap >= max(₹${tune.minGap}, ${tune.minGapPct}%), ${tune.confirmBars} close${tune.confirmBars > 1 ? "s" : ""})`
+      : frame === "live"
+        ? "live (LTP ticks)"
+        : "1m (interpolated, legacy)";
+  console.log(`[desk] started. live orders ${liveOrdersEnabled() ? "ON (ARTHA_LIVE=1)" : "OFF"} · cross frame ${frameLabel}`);
   void main(env);
 }
 
@@ -508,7 +515,7 @@ function step(run: Run, nowPhase: DeskPhase, env: DhanEnv) {
   const marked = markTrades(run.book.trades, priceOf);
   const base = marked === run.book.trades ? run.book : { ...run.book, trades: marked };
   const frame = crossFrame();
-  let next = reduceAtm(base, [...run.legs.values()], run.lot, run.expiry, anchor, now, SERVER_CUT, frame);
+  let next = reduceAtm(base, [...run.legs.values()], run.lot, run.expiry, anchor, now, SERVER_CUT, frame, crossTune());
   if (nowPhase === "flatten") next = clampFlat(next, priceOf, now);
   const raw = orderIntents(run.book, next, run.symbol);
   const buys: OrderIntent[] = [];
@@ -517,8 +524,8 @@ function step(run: Run, nowPhase: DeskPhase, env: DhanEnv) {
     const trade = next.trades.find((row) => row.id === intent.tradeId);
     if (!trade) continue;
     const ltp = run.legs.get(trade.buy.securityId)?.ltp ?? 0;
-    // In live frame, paper time/price is the LTP at detection, which is also when this buy goes out.
-    // In 1m frame, paper is the interpolated cross of two closed minutes and can read 1–2 min early.
+    // "close": paper is the confirming candle close (time and price); this buy goes out on the first
+    // tick after it. "live": paper is the LTP at detection. "1m": interpolated, reads 1–2 min early.
     const label = `${run.symbol} ${trade.buy.type} ${trade.buy.strike} (${trade.buy.securityId}) x${intent.qty} [paper ${hms(trade.entryTs)} @ ${trade.buy.entry.toFixed(2)}, seen ${hms(now)} LTP ${ltp.toFixed(2)}]`;
     if (!ordersAllowed(nowPhase, "BUY")) {
       console.log(`[desk] paper entry ${label}: no live buy, entries are closed in phase ${nowPhase}`);
