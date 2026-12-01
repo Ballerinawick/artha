@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { changedFills, dhanTime, fillsFromOrders, megabytesPerDay, minuteColumns, MinuteRecorder } from "./tick-history.ts";
+import { changedFills, dhanTime, fillsFromOrders, megabytesPerDay, minuteColumns, MinuteRecorder, newWatchLegs, strikesAround, subscribeMessages } from "./tick-history.ts";
 
 /** 1 Dec 2026 (Tuesday), IST hh:mm:ss -> epoch ms. */
 function ist(h: number, m: number, s = 0, ms = 0): number {
@@ -128,4 +128,54 @@ test("only changed orders are written again (the desk reads the list every 5 s)"
 test("size: NIFTY + BANKNIFTY desk legs (2 x 7) stay around 2-3 MB a day", () => {
   const mb = megabytesPerDay(14);
   assert.ok(mb > 1.5 && mb < 3, `${mb.toFixed(2)} MB`);
+});
+
+// ---------- neighbour strikes for the chart ----------
+
+const CHAIN = [64100, 64200, 64300, 64400, 64500, 64600, 64700, 64800].map((strike) => ({ strike, ce: `${strike}1`, pe: `${strike}2` }));
+
+test("strikesAround: the strike nearest the future plus one either side", () => {
+  assert.deepEqual(strikesAround(CHAIN, 64449).map((r) => r.strike), [64300, 64400, 64500]);
+  assert.deepEqual(strikesAround(CHAIN, 64560).map((r) => r.strike), [64500, 64600, 64700]);
+  assert.deepEqual(strikesAround(CHAIN, 60000).map((r) => r.strike), [64100, 64200], "edge of the chain");
+  assert.deepEqual(strikesAround(CHAIN, 0), []);
+  assert.deepEqual(strikesAround([], 64400), []);
+});
+
+test("newWatchLegs: only what the desk and the watch list lack, never past the cap", () => {
+  const desk = new Set(["FUT1", "643001", "643002", "644001", "644002", "645001", "645002"]);
+  assert.deepEqual(newWatchLegs(CHAIN, 64410, desk, new Set(), 30), [], "at the session's ATM the desk already has ATM±1");
+  const moved = newWatchLegs(CHAIN, 64590, desk, new Set(), 30);
+  assert.deepEqual(moved, [
+    { securityId: "646001", kind: "CE", strike: 64600 },
+    { securityId: "646002", kind: "PE", strike: 64600 },
+    { securityId: "647001", kind: "CE", strike: 64700 },
+    { securityId: "647002", kind: "PE", strike: 64700 },
+  ]);
+  const watched = new Set(moved.map((leg) => leg.securityId));
+  assert.deepEqual(newWatchLegs(CHAIN, 64590, desk, watched, 30), [], "nothing twice");
+  assert.equal(newWatchLegs(CHAIN, 64590, desk, new Set(), 3).length, 3);
+  assert.equal(newWatchLegs(CHAIN, 64590, desk, new Set(["a", "b", "c"]), 3).length, 0);
+  assert.deepEqual(newWatchLegs([{ strike: 64600, ce: "bad id", pe: "646002" }], 64600, desk, new Set(), 30).map((l) => l.securityId), ["646002"]);
+});
+
+test("subscribeMessages: Dhan's 100-per-message limit, NSE_FNO, RequestCode 21", () => {
+  const ids = Array.from({ length: 230 }, (_, i) => String(1000 + i));
+  const msgs = subscribeMessages(ids).map((m) => JSON.parse(m));
+  assert.deepEqual(msgs.map((m) => m.InstrumentCount), [100, 100, 30]);
+  assert.equal(msgs[0].RequestCode, 21);
+  assert.deepEqual(msgs[2].InstrumentList[29], { ExchangeSegment: "NSE_FNO", SecurityId: "1229" });
+  assert.deepEqual(subscribeMessages([]), []);
+});
+
+test("recorder carries the watch flag; desk rows default to watch=false", () => {
+  const rec = new MinuteRecorder();
+  rec.add("NIFTY", "1", "CE", 23100, ist(10, 0, 5), 100);
+  rec.add("NIFTY", "2", "PE", 23200, ist(10, 0, 5), 90, true);
+  rec.roll(ist(10, 2));
+  const rows = rec.take(10);
+  assert.deepEqual(rows.map((r) => [r.securityId, r.watch]), [["1", false], ["2", true]]);
+  const cols = minuteColumns(rows);
+  assert.equal(cols.length, 9);
+  assert.deepEqual(cols[8], [false, true]);
 });

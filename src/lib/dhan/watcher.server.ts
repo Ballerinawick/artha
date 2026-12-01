@@ -8,7 +8,7 @@ import { lockQuery, niftyQuery } from "@/lib/nifty-db.server";
 import { loadAltBook } from "./alt-load";
 import { sendOrder } from "./board";
 import { dhan, DhanError } from "./client";
-import { crossFrame, crossPnl, crossTune, EMPTY_BOOK, markTrades, reduceAtm, type BookSnap, type CrossTrade, type WaveLeg } from "./cross-math";
+import { crossFrame, crossPnl, crossTune, EMPTY_BOOK, markTrades, type BookSnap, type CrossTrade, type WaveLeg } from "./cross-math";
 import { forgetAccessToken, mintAccessToken, readDhanEnv, type DhanEnv } from "./dhan-auth.server";
 import {
   deskHoldings,
@@ -34,19 +34,29 @@ import { keepTwoDays } from "./session-api";
 import { deskPhase, msUntilSession, ordersAllowed, SERVER_CUT, type DeskPhase } from "./session-clock";
 import { parseFeed, type FeedTick } from "./ticks";
 import { observeOrders, recordTick } from "./tick-history.server";
+import { feedMessages, type ChainStrike } from "./tick-history";
+import { circleTimeOf, followStep, startState, windowStrikes, type FollowState } from "./atm-follow";
+import { stockList, stockLiveRequested, stockOrdersAllowed, type StockBook } from "./stock-desk";
+import { loadStockBooks } from "./stock-desk.server";
 import { contractIsLive } from "./week";
 
 setDefaultResultOrder("ipv4first");
 
 type Leg = WaveLeg & { kind: "FUT" | "CE" | "PE"; strike: number };
 type Run = {
-  symbol: "NIFTY" | "BANKNIFTY";
+  /** NIFTY and BANKNIFTY trade (when live is on); stocks are paper only. */
+  kind: "index" | "stock";
+  symbol: string;
   lot: number;
   expiry: string;
   futureExpiry: string;
   futureId: string;
   legs: Map<string, Leg>;
   book: BookSnap;
+  /** Every strike of the expiry (ids only). ATM±2 around the future is subscribed from it as the future moves. */
+  chain: ChainStrike[];
+  /** Which strike the desk treats as ATM now, and since when (see atm-follow.ts). */
+  follow: FollowState;
 };
 type Fill = { buyOrderId?: string; sellOrderId?: string; error?: string; tries?: number; buyAt?: number; cancelAsked?: boolean };
 type Creds = { clientId: string; accessToken: string };
@@ -112,6 +122,8 @@ let niftyBook: BookSnap = freshBook();
 let bankBook: BookSnap = freshBook();
 let expiry = "";
 let bankExpiry = "";
+/** Paper-only stock runs of the current session (never in activeRuns, so never in reconcile). */
+let stockRuns: Run[] = [];
 
 function watchId(symbol: string, securityId: string) {
   if (!securityId) return;
@@ -138,6 +150,8 @@ type DeskSnap = {
   bank: BookSnap;
   bankExpiry: string;
   orders: Record<string, Fill>;
+  /** Stock option desks: paper only. */
+  stocks?: Record<string, { book: BookSnap; expiry: string; lot: number }>;
   /** What the running desk believes right now (read-only diagnostics). */
   desk?: { lock: boolean; ordersOn: boolean; brokerSynced: boolean; owner: string; lastBeatOkSec: number | null };
 };
@@ -166,6 +180,7 @@ function localSnapshot(): DeskSnap {
     bank: bankBook,
     bankExpiry,
     orders: Object.fromEntries(fills),
+    stocks: Object.fromEntries(stockRuns.map((run) => [run.symbol, { book: run.book, expiry: run.expiry, lot: run.lot }])),
     desk: {
       lock: holdsLock,
       ordersOn: acceptOrders,
@@ -282,6 +297,8 @@ async function openSession(env: DhanEnv) {
   expiry = chain.expiry;
   bankExpiry = bankChain?.expiry ?? "";
   await restore(nifty, bank);
+  // Stock options: paper only. A failure here never stops the index desk.
+  const stocks = await loadStocks();
   niftyBook = nifty.book;
   if (bank) bankBook = bank.book;
   acceptOrders = false;
@@ -305,20 +322,69 @@ async function openSession(env: DhanEnv) {
   console.log(`${stamp()} [desk] session ready: ${note} (lock ${holdsLock ? "held" : "not held"})`);
   sessionLive = true;
   const runs = [nifty, bank].filter((run): run is Run => !!run);
+  // Only the index runs may ever reach the order path (reconcile reads activeRuns).
   activeRuns = runs;
+  stockRuns = stocks;
+  if (stocks.length) {
+    console.log(`${stamp()} [desk] stock paper desk: ${stocks.map((run) => `${run.symbol} lot ${run.lot} exp ${run.expiry}`).join(", ")}`);
+    if (stockLiveRequested() && !stockOrdersAllowed()) console.warn(`${stamp()} [desk] ARTHA_LIVE_STOCKS=1 is set, but this build never sends stock orders; stocks stay paper`);
+  }
   for (const run of runs) {
     const open = run.book.trades.find((trade) => trade.status === "open");
     console.log(`${stamp()} [desk] ${run.symbol} lot ${run.lot}, expiry ${run.expiry}, paper open: ${open ? `${open.buy.type} ${open.buy.strike} (${open.buy.securityId})` : "none"}`);
   }
   // Startup reconcile: a desk position the restored paper book does not hold is closed; anything else is reported.
   if (acceptOrders) void reconcile(env, "startup");
+  const all = [...runs, ...stocks];
   try {
-    await feed(env, creds, runs);
+    await feed(env, creds, all);
   } finally {
     activeRuns = [];
+    stockRuns = [];
   }
   await flushTicks();
-  await persistBooks(runs);
+  await persistBooks(all);
+}
+
+async function loadStocks(): Promise<Run[]> {
+  const symbols = stockList();
+  if (!symbols.length) return [];
+  try {
+    note = "Reading the stock option list.";
+    const books = await within(loadStockBooks(symbols), 60_000, "Dhan's instrument list");
+    const missing = symbols.filter((sym) => !books.has(sym));
+    if (missing.length) console.warn(`${stamp()} [desk] no live monthly options found for ${missing.join(", ")}; skipped`);
+    const runs = [...books.values()].map(seedStock);
+    await restoreStocks(runs);
+    return runs;
+  } catch (err) {
+    console.warn(`${stamp()} [desk] stock desk off this session: ${err instanceof Error ? err.message : String(err)}`);
+    return [];
+  }
+}
+
+function seedStock(book: StockBook): Run {
+  const legs = new Map<string, Leg>();
+  legs.set(book.future.securityId, {
+    kind: "FUT",
+    strike: 0,
+    contract: { securityId: book.future.securityId, type: "FUT", strike: 0 },
+    ltp: 0,
+    bars: [],
+    prints: [],
+  });
+  return {
+    kind: "stock",
+    symbol: book.symbol,
+    lot: book.lot,
+    expiry: book.expiry,
+    futureExpiry: book.future.expiry,
+    futureId: book.future.securityId,
+    legs,
+    book: freshBook(),
+    chain: book.chain,
+    follow: startState(Date.now()),
+  };
 }
 
 async function trySync(env: DhanEnv): Promise<void> {
@@ -332,7 +398,7 @@ async function trySync(env: DhanEnv): Promise<void> {
   }
 }
 
-function seedRun(symbol: Run["symbol"], chain: NiftyBook): Run {
+function seedRun(symbol: "NIFTY" | "BANKNIFTY", chain: NiftyBook): Run {
   const legs = new Map<string, Leg>();
   const seed = (contract: NiftyBook["future"], kind: Leg["kind"], bars: { t: number; c: number }[]) => {
     legs.set(contract.securityId, {
@@ -346,7 +412,18 @@ function seedRun(symbol: Run["symbol"], chain: NiftyBook): Run {
   };
   seed(chain.future, "FUT", chain.history.future);
   for (const contract of chain.ladder) seed(contract, contract.type === "PE" ? "PE" : "CE", chain.history.ladder[contract.securityId] ?? []);
-  return { symbol, lot: chain.lot, expiry: chain.expiry, futureExpiry: chain.future.why, futureId: chain.future.securityId, legs, book: freshBook() };
+  return {
+    kind: "index",
+    symbol,
+    lot: chain.lot,
+    expiry: chain.expiry,
+    futureExpiry: chain.future.why,
+    futureId: chain.future.securityId,
+    legs,
+    book: freshBook(),
+    chain: Array.isArray(chain.chain) ? chain.chain : [],
+    follow: startState(Date.now()),
+  };
 }
 
 function within<T>(work: Promise<T>, ms: number, label: string): Promise<T> {
@@ -401,10 +478,15 @@ async function feed(env: DhanEnv, _creds: Creds, runs: Run[]) {
         });
     }, 2000);
     const exitSync = setInterval(() => void reconcile(env, "timer"), SYNC_MS);
+    // Follow the future: subscribe ATM±2 (CE and PE) of every run as the future moves.
+    const legTimer = setInterval(() => {
+      if (!stopped) syncLegs(runs, socket);
+    }, LEGS_MS);
     const finish = () => {
       if (stopped) return;
       stopped = true;
       clearInterval(clock);
+      clearInterval(legTimer);
       clearInterval(ticksFlush);
       clearInterval(bookFlush);
       clearInterval(exitSync);
@@ -432,13 +514,15 @@ async function feed(env: DhanEnv, _creds: Creds, runs: Run[]) {
             if (stopped || next !== socket) return;
             opening = false;
             pause = 3000;
+            syncLegs(runs, null);
             const ids = [...new Set(runs.flatMap((run) => [...run.legs.keys()]))];
             const list = [
               { ExchangeSegment: "IDX_I", SecurityId: "13" },
               { ExchangeSegment: "IDX_I", SecurityId: "25" },
               ...ids.map((id) => ({ ExchangeSegment: "NSE_FNO", SecurityId: id })),
             ];
-            next.send(JSON.stringify({ RequestCode: 21, InstrumentCount: list.length, InstrumentList: list }));
+            // Dhan takes at most 100 instruments per message; the first one is the same as before.
+            for (const message of feedMessages(list)) next.send(message);
             if (!note.startsWith("Live orders are paused") && !note.startsWith("Paper")) {
               note = acceptOrders ? "Mumbai feed is on. Market orders fire with the paper." : "Mumbai feed is on. This process is not sending orders.";
             }
@@ -479,6 +563,42 @@ async function feed(env: DhanEnv, _creds: Creds, runs: Run[]) {
   });
 }
 
+const LEGS_MS = 5000;
+/** Most option legs one run may follow in a session (ATM±2 is 10; each strike move adds 2). */
+const LEG_CAP = 40;
+
+/** Add CE and PE of ATM±2 around each run's future to the run and the feed. Never throws. */
+function syncLegs(runs: Run[], socket: WebSocket | null): void {
+  try {
+    const added: string[] = [];
+    for (const run of runs) {
+      const anchor = run.legs.get(run.futureId)?.ltp ?? 0;
+      if (!(anchor > 0) || !run.chain.length) continue;
+      let options = [...run.legs.values()].filter((leg) => leg.kind !== "FUT").length;
+      const want = new Set(windowStrikes(run.chain.map((row) => row.strike), anchor, 2));
+      for (const row of run.chain) {
+        if (!want.has(row.strike)) continue;
+        for (const [kind, id] of [["CE", row.ce], ["PE", row.pe]] as const) {
+          if (!/^\d+$/.test(id) || run.legs.has(id)) continue;
+          if (options >= LEG_CAP) {
+            warnOnce(`legcap:${run.symbol}`, `[desk] ${run.symbol} follows ${LEG_CAP} option legs already; ${row.strike} ${kind} not added`);
+            continue;
+          }
+          run.legs.set(id, { kind, strike: row.strike, contract: { securityId: id, type: kind, strike: row.strike }, ltp: 0, bars: [], prints: [] });
+          options += 1;
+          added.push(id);
+        }
+      }
+    }
+    // Not open yet: the "open" handler subscribes every leg.
+    if (added.length && socket && socket.readyState === WebSocket.OPEN) {
+      for (const message of feedMessages(added.map((id) => ({ ExchangeSegment: "NSE_FNO", SecurityId: id })))) socket.send(message);
+    }
+  } catch (err) {
+    warnOnce("legs", `[desk] strike follow skipped: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
 function onTicks(ticks: FeedTick[], runs: Run[], env: DhanEnv) {
   for (const tick of ticks) {
     if (!(tick.ltp > 0)) continue;
@@ -503,7 +623,8 @@ function onTicks(ticks: FeedTick[], runs: Run[], env: DhanEnv) {
       } else {
         lastPrint.c = tick.ltp;
       }
-      tickBuf.push({
+      // Raw ticks (nifty_tick) for the index desks only; every desk leg goes to tick_minute below.
+      if (run.kind === "index") tickBuf.push({
         day: istDateKey(),
         t: tick.ts || Date.now(),
         securityId: leg.contract.securityId,
@@ -520,6 +641,52 @@ function onTicks(ticks: FeedTick[], runs: Run[], env: DhanEnv) {
 }
 
 let stepQueued = false;
+const STOCK_STEP_MS = 500;
+const stockStepAt = new Map<string, number>();
+
+/** One desk step with the ATM following the live future (atm-follow.ts); cross-math is unchanged. */
+function followRun(run: Run, now: number) {
+  const anchor = run.legs.get(run.futureId)?.ltp || 0;
+  const priceOf = (id: string) => run.legs.get(id)?.ltp;
+  const marked = markTrades(run.book.trades, priceOf);
+  const base = marked === run.book.trades ? run.book : { ...run.book, trades: marked };
+  const before = run.follow.strike;
+  const out = followStep({
+    book: base,
+    state: run.follow,
+    legs: [...run.legs.values()],
+    anchor,
+    now,
+    lot: run.lot,
+    expiry: run.expiry,
+    cut: SERVER_CUT,
+    frame: crossFrame(),
+    tune: crossTune(),
+    ready: (leg) => leg.ltp > 0,
+  });
+  run.follow = out.state;
+  if (out.state.strike !== before) {
+    console.log(`${stamp()} [desk] ${run.symbol} ATM ${before ?? "-"} -> ${out.state.strike} (future ${anchor.toFixed(2)}); circles on ${out.state.strike} count from ${hms(out.state.since)}`);
+  }
+  return { next: out.book, priceOf };
+}
+
+/** Stocks: the same circle desk, paper only. Never creates an order intent. */
+function stepStock(run: Run, nowPhase: DeskPhase) {
+  const now = Date.now();
+  const { next: stepped, priceOf } = followRun(run, now);
+  let next = stepped;
+  if (nowPhase === "flatten") next = clampFlat(next, priceOf, now);
+  if (next !== run.book) {
+    const before = new Map(run.book.trades.map((trade) => [trade.id, trade]));
+    for (const trade of next.trades) {
+      const old = before.get(trade.id);
+      if (!old) console.log(`${stamp()} [desk] ${run.symbol} paper entry ${trade.buy.type} ${trade.buy.strike} (${trade.buy.securityId}) x${trade.lot} @ ${trade.buy.entry.toFixed(2)} ${hms(trade.entryTs)} (stock: paper only)`);
+      if (trade.status === "closed" && old?.status !== "closed") console.log(`${stamp()} [desk] ${run.symbol} paper exit ${trade.buy.type} ${trade.buy.strike} ${trade.exitWhy ?? ""} @ ${(trade.buy.exit ?? 0).toFixed(2)} ${hms(trade.exitTs ?? now)} (stock: paper only)`);
+    }
+  }
+  run.book = next;
+}
 function queueStep(runs: Run[], env: DhanEnv) {
   if (stepQueued) return;
   stepQueued = true;
@@ -527,7 +694,15 @@ function queueStep(runs: Run[], env: DhanEnv) {
     stepQueued = false;
     phase = deskPhase();
     if (phase === "shutdown" || phase === "sleep") return;
-    for (const run of runs) step(run, phase, env);
+    const now = Date.now();
+    for (const run of runs) {
+      if (run.kind === "index") step(run, phase, env);
+      else if (now - (stockStepAt.get(run.symbol) ?? 0) >= STOCK_STEP_MS) {
+        // Stocks: at most every STOCK_STEP_MS. The close frame only changes at a candle close anyway.
+        stockStepAt.set(run.symbol, now);
+        stepStock(run, phase);
+      }
+    }
     const nifty = runs.find((run) => run.symbol === "NIFTY");
     const bank = runs.find((run) => run.symbol === "BANKNIFTY");
     if (nifty) niftyBook = nifty.book;
@@ -536,15 +711,13 @@ function queueStep(runs: Run[], env: DhanEnv) {
 }
 
 function step(run: Run, nowPhase: DeskPhase, env: DhanEnv) {
+  if (run.kind !== "index" || (run.symbol !== "NIFTY" && run.symbol !== "BANKNIFTY")) return; // orders: indices only
+  const symbol: OrderIntent["symbol"] = run.symbol;
   const now = Date.now();
-  const anchor = run.legs.get(run.futureId)?.ltp || 0;
-  const priceOf = (id: string) => run.legs.get(id)?.ltp;
-  const marked = markTrades(run.book.trades, priceOf);
-  const base = marked === run.book.trades ? run.book : { ...run.book, trades: marked };
-  const frame = crossFrame();
-  let next = reduceAtm(base, [...run.legs.values()], run.lot, run.expiry, anchor, now, SERVER_CUT, frame, crossTune());
+  const { next: stepped, priceOf } = followRun(run, now);
+  let next = stepped;
   if (nowPhase === "flatten") next = clampFlat(next, priceOf, now);
-  const raw = orderIntents(run.book, next, run.symbol);
+  const raw = orderIntents(run.book, next, symbol);
   const buys: OrderIntent[] = [];
   for (const intent of raw) {
     if (intent.side !== "BUY") continue;
@@ -872,7 +1045,9 @@ async function reconcileOnce(env: DhanEnv, why: string): Promise<void> {
   const desk = deskHoldings(orders);
   const touched = new Set<string>();
   for (const run of activeRuns) {
-    const nets = netsFor(rows, run.symbol);
+    const symbol = indexSymbol(run);
+    if (!symbol) continue; // stocks never reach the order path
+    const nets = netsFor(rows, symbol);
     const held = new Set<string>();
     if (phaseNow !== "flatten") {
       for (const trade of run.book.trades) if (trade.status === "open") held.add(trade.buy.securityId);
@@ -904,12 +1079,19 @@ async function reconcileOnce(env: DhanEnv, why: string): Promise<void> {
   }
 }
 
+/** NIFTY or BANKNIFTY for an index run; null for anything else (stocks). */
+function indexSymbol(run: Run): OrderIntent["symbol"] | null {
+  return run.kind === "index" && (run.symbol === "NIFTY" || run.symbol === "BANKNIFTY") ? run.symbol : null;
+}
+
 async function exitPosition(
   creds: Creds,
   run: Run,
   sell: { securityId: string; qty: number; why: string },
   why: string,
 ): Promise<void> {
+  const symbol = indexSymbol(run);
+  if (!symbol) return;
   const id = sell.securityId;
   const now = Date.now();
   const work = exitWork.get(id);
@@ -953,7 +1135,7 @@ async function exitPosition(
       fill.sellOrderId = res.orderId;
       fills.set(closed.id, fill);
     }
-    void remember(tag, { tradeId: closed?.id ?? `exit:${id}`, side: "SELL", securityId: id, qty: sell.qty, symbol: run.symbol }, res.orderId);
+    void remember(tag, { tradeId: closed?.id ?? `exit:${id}`, side: "SELL", securityId: id, qty: sell.qty, symbol }, res.orderId);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     const status = err instanceof DhanError ? err.status : 0;
@@ -1089,6 +1271,23 @@ async function restore(nifty: Run, bank: Run | null) {
   }
 }
 
+/** Today's stock paper books (paper_book), when the option expiry still matches. */
+async function restoreStocks(runs: Run[]) {
+  if (!runs.length) return;
+  try {
+    const rows = await niftyQuery<{ symbol: string; expiry: string; book: unknown }>(
+      "select symbol, expiry, book from paper_book where day = $1",
+      [istDateKey()],
+    );
+    for (const run of runs) {
+      const row = rows.find((r) => r.symbol === run.symbol);
+      if (row && row.expiry === run.expiry) run.book = asBook(row.book);
+    }
+  } catch {
+    /* fresh paper in memory */
+  }
+}
+
 function asBook(value: unknown): BookSnap {
   let source = value;
   if (typeof source === "string") {
@@ -1144,6 +1343,8 @@ async function flushTicks() {
 }
 
 const savedMinute = new Set<string>();
+/** Circle time per trade id, worked out once from the desk's own candles. */
+const circleAt = new Map<string, number>();
 let lastTrim = 0;
 
 async function persistBooks(runs: Run[]) {
@@ -1152,7 +1353,7 @@ async function persistBooks(runs: Run[]) {
   const bank = runs.find((run) => run.symbol === "BANKNIFTY");
   if (!nifty) return;
   const dir = process.env.ARTHA_DATA_DIR?.trim() || "/var/lib/artha";
-  const rows = runs.flatMap((run) =>
+  const rows = runs.filter((run) => run.kind === "index").flatMap((run) =>
     [...run.legs.values()].flatMap((leg) =>
       leg.bars.filter((bar) => bar.c > 0).map((bar) => ({
         t: bar.t,
@@ -1182,21 +1383,41 @@ async function persistBooks(runs: Run[]) {
        updated_at = now()`,
     [day, nifty.expiry, JSON.stringify(nifty.book), bank?.expiry ?? null, JSON.stringify(bank?.book ?? EMPTY_BOOK)],
   );
-  const trades = runs.flatMap((run) => run.book.trades.map((trade) => ({ symbol: run.symbol, expiry: run.expiry, trade })));
+  const stocks = runs.filter((run) => run.kind === "stock");
+  if (stocks.length) {
+    await niftyQuery(
+      `insert into paper_book (day, symbol, expiry, book)
+       select $1, symbol, expiry, book::jsonb from unnest($2::text[], $3::text[], $4::text[]) as u(symbol, expiry, book)
+       on conflict (day, symbol) do update set expiry = excluded.expiry, book = excluded.book, updated_at = now()`,
+      [day, stocks.map((run) => run.symbol), stocks.map((run) => run.expiry), stocks.map((run) => JSON.stringify(run.book))],
+    );
+  }
+  const trades = runs.flatMap((run) =>
+    run.book.trades.map((trade) => {
+      if (circleAt.size > 5000) circleAt.clear();
+      let circle = circleAt.get(trade.id);
+      if (circle == null) {
+        circle = circleTimeOf(trade, [...run.legs.values()]);
+        circleAt.set(trade.id, circle);
+      }
+      return { symbol: run.symbol, expiry: run.expiry, trade, circle };
+    }),
+  );
   if (trades.length) {
     await niftyQuery(
       `insert into nifty_trade
-         (id, day, expiry, security_id, kind, strike, entry_ts, exit_ts, entry, exit, status, reason, exit_why, lots, lot, pnl, symbol, buy_order_id, sell_order_id)
+         (id, day, expiry, security_id, kind, strike, entry_ts, exit_ts, entry, exit, status, reason, exit_why, lots, lot, pnl, symbol, buy_order_id, sell_order_id, circle_ts)
        select * from unnest(
          $1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::float8[],
          $7::bigint[], $8::bigint[], $9::float8[], $10::float8[], $11::text[], $12::text[],
-         $13::text[], $14::int[], $15::int[], $16::float8[], $17::text[], $18::text[], $19::text[]
+         $13::text[], $14::int[], $15::int[], $16::float8[], $17::text[], $18::text[], $19::text[], $20::bigint[]
        )
        on conflict (id) do update set
          exit_ts = excluded.exit_ts, exit = excluded.exit, status = excluded.status,
          exit_why = excluded.exit_why, pnl = excluded.pnl, symbol = excluded.symbol,
          buy_order_id = coalesce(excluded.buy_order_id, nifty_trade.buy_order_id),
          sell_order_id = coalesce(excluded.sell_order_id, nifty_trade.sell_order_id),
+         circle_ts = coalesce(nifty_trade.circle_ts, excluded.circle_ts),
          updated_at = now()`,
       [
         trades.map((row) => row.trade.id),
@@ -1222,6 +1443,7 @@ async function persistBooks(runs: Run[]) {
         trades.map((row) => row.symbol),
         trades.map((row) => fills.get(row.trade.id)?.buyOrderId ?? null),
         trades.map((row) => fills.get(row.trade.id)?.sellOrderId ?? null),
+        trades.map((row) => row.circle),
       ],
     );
   }

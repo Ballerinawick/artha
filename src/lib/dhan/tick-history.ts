@@ -24,9 +24,11 @@ export type MinuteRow = {
   close: number;
   /** 60 slots, last price in each second, null when none. */
   px: (number | null)[];
+  /** Recorded for the chart only (a neighbour strike the desk does not trade). */
+  watch: boolean;
 };
 
-type Open = { symbol: string; securityId: string; kind: LegKind; strike: number; t: number; px: Float64Array };
+type Open = { symbol: string; securityId: string; kind: LegKind; strike: number; t: number; px: Float64Array; watch: boolean };
 
 /** Two decimals is the tick size of an option premium; keeps rows and the page payload small. */
 function round2(value: number): number {
@@ -44,7 +46,7 @@ function finish(open: Open): MinuteRow | null {
     } else px[i] = null;
   }
   if (!(close > 0)) return null;
-  return { day: istDateKey(new Date(open.t)), symbol: open.symbol, securityId: open.securityId, kind: open.kind, strike: open.strike, t: open.t, close, px };
+  return { day: istDateKey(new Date(open.t)), symbol: open.symbol, securityId: open.securityId, kind: open.kind, strike: open.strike, t: open.t, close, px, watch: open.watch };
 }
 
 /**
@@ -57,11 +59,12 @@ export class MinuteRecorder {
   private dropped = 0;
   private readonly maxQueue: number;
 
-  constructor(maxQueue = 14 * 240) {
+  // About 4 h of closed minutes for ~40 contracts (desk legs plus neighbour strikes) if Postgres is away.
+  constructor(maxQueue = 40 * 240) {
     this.maxQueue = maxQueue;
   }
 
-  add(symbol: string, securityId: string, kind: LegKind, strike: number, ts: number, ltp: number): void {
+  add(symbol: string, securityId: string, kind: LegKind, strike: number, ts: number, ltp: number, watch = false): void {
     if (!(ltp > 0) || !(ts > 0) || !securityId) return;
     const t = Math.floor(ts / MINUTE_MS) * MINUTE_MS;
     let cur = this.open.get(securityId);
@@ -71,7 +74,7 @@ export class MinuteRecorder {
       cur = undefined;
     }
     if (!cur) {
-      cur = { symbol, securityId, kind, strike, t, px: new Float64Array(60).fill(Number.NaN) };
+      cur = { symbol, securityId, kind, strike, t, px: new Float64Array(60).fill(Number.NaN), watch };
       this.open.set(securityId, cur);
     }
     cur.px[Math.floor((ts - t) / 1000)] = ltp;
@@ -144,7 +147,70 @@ export function minuteColumns(rows: MinuteRow[]) {
     rows.map((row) => row.t),
     rows.map((row) => row.close),
     rows.map((row) => `{${row.px.map((value) => (value == null ? "NULL" : String(value))).join(",")}}`),
+    rows.map((row) => row.watch === true),
   ];
+}
+
+// ---------- neighbour strikes for the chart (recording only) ----------
+
+export type ChainStrike = { strike: number; ce: string; pe: string };
+export type WatchLeg = { securityId: string; kind: "CE" | "PE"; strike: number };
+
+/** CE and PE of the strike nearest `anchor` and `wing` strikes either side (ITM and OTM). */
+export function strikesAround(chain: ChainStrike[], anchor: number, wing = 1): ChainStrike[] {
+  if (!(anchor > 0) || !chain.length) return [];
+  const rows = [...chain].filter((row) => row.ce && row.pe && Number.isFinite(row.strike)).sort((a, b) => a.strike - b.strike);
+  if (!rows.length) return [];
+  let at = 0;
+  for (let i = 1; i < rows.length; i++) if (Math.abs(rows[i]!.strike - anchor) < Math.abs(rows[at]!.strike - anchor)) at = i;
+  return rows.slice(Math.max(0, at - wing), at + wing + 1);
+}
+
+/**
+ * Contracts to add to the feed for the chart: ATM±wing around the future's price, minus what the desk
+ * already follows and what is already watched. Never more than `cap` watched in total.
+ */
+export function newWatchLegs(
+  chain: ChainStrike[],
+  anchor: number,
+  deskIds: ReadonlySet<string>,
+  watched: ReadonlySet<string>,
+  cap: number,
+  wing = 1,
+): WatchLeg[] {
+  const out: WatchLeg[] = [];
+  let room = cap - watched.size;
+  for (const row of strikesAround(chain, anchor, wing)) {
+    for (const [kind, id] of [["CE", row.ce], ["PE", row.pe]] as const) {
+      if (room <= 0) return out;
+      if (!/^\d+$/.test(id) || deskIds.has(id) || watched.has(id)) continue;
+      out.push({ securityId: id, kind, strike: row.strike });
+      room -= 1;
+    }
+  }
+  return out;
+}
+
+export type FeedInstrument = { ExchangeSegment: string; SecurityId: string };
+
+/** Any mix of segments, at most 100 per message (Dhan's limit), in the given order. */
+export function feedMessages(list: FeedInstrument[], requestCode = 21, perMessage = 100): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < list.length; i += perMessage) {
+    const part = list.slice(i, i + perMessage);
+    out.push(JSON.stringify({ RequestCode: requestCode, InstrumentCount: part.length, InstrumentList: part }));
+  }
+  return out;
+}
+
+/** Dhan's feed takes at most 100 instruments per subscribe message. */
+export function subscribeMessages(ids: string[], requestCode = 21, perMessage = 100): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < ids.length; i += perMessage) {
+    const list = ids.slice(i, i + perMessage).map((id) => ({ ExchangeSegment: "NSE_FNO", SecurityId: id }));
+    out.push(JSON.stringify({ RequestCode: requestCode, InstrumentCount: list.length, InstrumentList: list }));
+  }
+  return out;
 }
 
 // ---------- Dhan order book -> fill events ----------
@@ -241,7 +307,7 @@ export function changedFills(rows: FillRow[], seen: Map<string, string>): FillRo
 
 /** Bytes per stored minute row in Postgres: tuple header + columns + 60-slot real[] (+ null bitmap),
  *  plus its primary-key entry. Measured shape, rounded up. */
-export const ROW_BYTES = 24 + 4 + 11 + 10 + 4 + 4 + 4 + 8 + 4 + (24 + 60 * 4 + 8) + 4 + 48;
+export const ROW_BYTES = 24 + 4 + 11 + 10 + 4 + 4 + 4 + 8 + 4 + (24 + 60 * 4 + 8) + 4 + 48 + 1;
 
 /** Estimated MB per trading day: legs x 375 minutes x ROW_BYTES. */
 export function megabytesPerDay(legs: number, minutes = 375): number {

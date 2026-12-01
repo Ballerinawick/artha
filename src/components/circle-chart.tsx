@@ -1,12 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { loadCircleDay, type CircleDay } from "@/lib/dhan/circle-api";
-import { checkTrades, circlesOf, clock, replayDay, type Check, type Circle, type Step, type TapeLeg } from "@/lib/dhan/circle-chart";
+import { nextDelay, shortError, SingleFlight } from "@/lib/dhan/circle-poll";
+import { atmLines, checkTrades, circlesOf, clock, groupByCircle, marketSteps, replayDay, type Check, type Circle, type Step, type TapeLeg } from "@/lib/dhan/circle-chart";
 import { cn } from "@/lib/utils";
 
 /** Read-only chart: ATM CE and PE as the desk sees them (1-minute closes, plus 1-second prices when
  *  zoomed in), every circle, the paper trades and the real Dhan fills. It never sends anything. */
 
-type Symbol = "NIFTY" | "BANKNIFTY";
 type Win = { t0: number; t1: number };
 type Pt = { t: number; v: number };
 
@@ -59,7 +59,8 @@ function mergeLegs(have: TapeLeg[], next: TapeLeg[], keepPx: boolean): TapeLeg[]
 }
 
 export function CircleChart() {
-  const [symbol, setSymbol] = useState<Symbol>("BANKNIFTY");
+  const [symbol, setSymbol] = useState<string>("BANKNIFTY");
+  const [tradeFilter, setTradeFilter] = useState<string>("ALL");
   const [day, setDay] = useState(istDay());
   const [data, setData] = useState<CircleDay | null>(null);
   const [legs, setLegs] = useState<TapeLeg[]>([]);
@@ -67,6 +68,7 @@ export function CircleChart() {
   const [error, setError] = useState("");
   const [hover, setHover] = useState<number | null>(null);
   const [showReplay, setShowReplay] = useState(true);
+  const [strikeView, setStrikeView] = useState<StrikeView>("desk");
   const [width, setWidth] = useState(900);
   const box = useRef<HTMLDivElement>(null);
   const legsRef = useRef<TapeLeg[]>([]);
@@ -83,47 +85,68 @@ export function CircleChart() {
     return () => ro.disconnect();
   }, []);
 
-  // Day load (closes only), then live polling for today.
+  // Day load (closes only), then live polling for today. One request at a time: a poll is skipped
+  // while another is in flight, and the next one is scheduled only after the answer (no stacking).
+  // A failed request shows one short line and is retried with backoff; the last good chart stays.
   useEffect(() => {
     let stop = false;
+    let timer = 0;
+    let failures = 0;
+    let loaded = false;
+    const flight = new SingleFlight();
     setLegs([]);
     setData(null);
     setWin(null);
     setError("");
-    const first = () =>
-      loadCircleDay({ data: { symbol, day, since: 0, from: 0, to: 0 } })
-        .then((res) => {
-          if (stop) return;
-          setData(res);
-          setLegs(res.legs);
-        })
-        .catch((err: unknown) => !stop && setError(err instanceof Error ? err.message : "Could not load the day."));
-    void first();
-    if (!today) return () => void (stop = true);
-    const id = window.setInterval(() => {
+    const tick = async () => {
+      if (stop) return;
       const last = Math.max(0, ...legsRef.current.flatMap((leg) => leg.minutes.map((row) => row.t)));
-      void loadCircleDay({ data: { symbol, day, since: Math.max(0, last - MINUTE), from: last - MINUTE, to: last + 10 * MINUTE } })
-        .then((res) => {
-          if (stop) return;
-          setData(res);
-          setLegs((cur) => mergeLegs(cur, res.legs, true));
-        })
-        .catch(() => undefined);
-    }, 5000);
+      const input = loaded
+        ? { symbol, day, since: Math.max(0, last - MINUTE), from: last - MINUTE, to: last + 10 * MINUTE, days: false }
+        : { symbol, day, since: 0, from: 0, to: 0, days: true };
+      try {
+        const out = await flight.run(() => loadCircleDay({ data: input }));
+        if (stop || !out.ran) return;
+        const res = out.value;
+        failures = 0;
+        setError("");
+        setData((prev) => (res.days.length || !prev ? res : { ...res, days: prev.days }));
+        setLegs((cur) => (loaded ? mergeLegs(cur, res.legs, true) : res.legs));
+        loaded = true;
+      } catch (err) {
+        if (stop) return;
+        failures += 1;
+        setError(shortError(err));
+      } finally {
+        // Past days need no polling once loaded; a failed first load is retried until it works.
+        if (!stop && (today || !loaded)) timer = window.setTimeout(() => void tick(), nextDelay(failures));
+      }
+    };
+    void tick();
     return () => {
       stop = true;
-      window.clearInterval(id);
+      window.clearTimeout(timer);
     };
   }, [symbol, day, today]);
 
-  // 1-second prices for a zoomed window.
+  // 1-second prices for a zoomed window (one request at a time; errors keep the closes view).
+  const secFlight = useRef(new SingleFlight());
   useEffect(() => {
     if (!win || win.t1 - win.t0 > SECONDS_SPAN) return;
     let stop = false;
-    void loadCircleDay({ data: { symbol, day, since: win.t0 - MINUTE, from: win.t0 - MINUTE, to: win.t1 } })
-      .then((res) => !stop && setLegs((cur) => mergeLegs(cur, res.legs, true)))
-      .catch(() => undefined);
-    return () => void (stop = true);
+    const input = { symbol, day, since: win.t0 - MINUTE, from: win.t0 - MINUTE, to: win.t1, days: false };
+    const timer = window.setTimeout(() => {
+      void secFlight.current
+        .run(() => loadCircleDay({ data: input }))
+        .then((out) => {
+          if (!stop && out.ran) setLegs((cur) => mergeLegs(cur, out.value.legs, true));
+        })
+        .catch(() => undefined);
+    }, 250);
+    return () => {
+      stop = true;
+      window.clearTimeout(timer);
+    };
   }, [win?.t0, win?.t1, symbol, day]);
 
   const closesKey = legs.map((leg) => `${leg.securityId}:${leg.minutes.length}:${leg.minutes[leg.minutes.length - 1]?.close ?? 0}`).join("|");
@@ -139,15 +162,37 @@ export function CircleChart() {
   }, [closesKey, data]);
 
   const steps = model?.steps ?? [];
-  const full: Win = steps.length
-    ? { t0: steps[0]!.t - 2 * MINUTE, t1: steps[steps.length - 1]!.t + 2 * MINUTE }
-    : { t0: dayStart(day) + (9 * 60 + 15) * MINUTE, t1: dayStart(day) + (15 * 60 + 30) * MINUTE };
+  // Fixed time axis: the whole session, 09:15 to 15:30 IST. Today's future stays empty.
+  const full: Win = { t0: dayStart(day) + (9 * 60 + 15) * MINUTE, t1: dayStart(day) + (15 * 60 + 30) * MINUTE };
   const view = win ?? full;
+  const symbols = data?.symbols?.length ? data.symbols : ["NIFTY", "BANKNIFTY"];
 
   const byId = useMemo(() => new Map(legs.map((leg) => [leg.securityId, leg])), [legs]);
-  const lines = useMemo(() => buildLines(steps, byId, view), [steps, byId, view.t0, view.t1]);
+  // Lines only: circles, trades and checks always come from the desk replay above.
+  const drawSteps = useMemo(() => {
+    if (strikeView === "desk" || !data) return steps;
+    const closes = legs.map((leg) => ({ ...leg, minutes: leg.minutes.map((row) => ({ t: row.t, close: row.close })) }));
+    return marketSteps(closes, STRIKE_OFFSET[strikeView], today ? data.serverNow : undefined);
+  }, [strikeView, steps, closesKey, data]);
+  const lines = useMemo(() => buildLines(drawSteps, byId, view), [drawSteps, byId, view.t0, view.t1]);
+  // Live tail: the forming minute's last price of the pair on screen, drawn at the server's "now".
+  const tail = useMemo(() => {
+    const lastStep = drawSteps[drawSteps.length - 1];
+    if (!today || !data || !lastStep) return null;
+    const at = (id: string) => {
+      const leg = byId.get(id);
+      const row = leg?.minutes[leg.minutes.length - 1];
+      return row && row.t >= lastStep.t - MINUTE ? row.close : null;
+    };
+    const ce = at(lastStep.ceId);
+    const pe = at(lastStep.peId);
+    if (ce == null && pe == null) return null;
+    return { t: Math.max(lastStep.t, data.serverNow), ce, pe, from: lastStep };
+  }, [drawSteps, byId, today, data]);
+  const markLabel = strikeView === "desk" ? "ATM" : strikeView === "atm" ? "Market ATM" : strikeView === "lower" ? "ATM−1" : "ATM+1";
 
-  const visible = [...lines.ce, ...lines.pe, ...lines.ceSec, ...lines.peSec].flat().filter((p) => p.t >= view.t0 && p.t <= view.t1);
+  const tailPts: Pt[] = tail ? [...(tail.ce != null ? [{ t: tail.t, v: tail.ce }] : []), ...(tail.pe != null ? [{ t: tail.t, v: tail.pe }] : [])] : [];
+  const visible = [...lines.ce, ...lines.pe, ...lines.ceSec, ...lines.peSec, tailPts].flat().filter((p) => p.t >= view.t0 && p.t <= view.t1);
   const fills = (data?.fills ?? []).filter((f) => f.avgPrice != null && (f.fillTs ?? f.seenTs) != null);
   const paper = data?.paper ?? [];
   const yVals = [
@@ -165,7 +210,7 @@ export function CircleChart() {
   const y = (v: number) => PAD.t + (1 - (v - y0) / (y1 - y0)) * plotH;
   const path = (seg: Pt[]) => seg.filter((p) => p.t >= view.t0 - 5 * MINUTE && p.t <= view.t1 + 5 * MINUTE).map((p, i) => `${i ? "L" : "M"}${x(p.t).toFixed(1)},${y(p.v).toFixed(1)}`).join("");
 
-  const circles = (model?.circles ?? []).filter((c) => c.t >= view.t0 && c.t <= view.t1);
+  const circles = strikeView === "desk" ? (model?.circles ?? []).filter((c) => c.t >= view.t0 && c.t <= view.t1) : [];
   const replay = model?.book.trades ?? [];
   const hoverStep = hover == null ? null : nearestStep(steps, hover);
 
@@ -187,9 +232,9 @@ export function CircleChart() {
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center gap-2">
-        {(["NIFTY", "BANKNIFTY"] as const).map((s) => (
+        {symbols.map((s) => (
           <button key={s} type="button" onClick={() => setSymbol(s)} className={cn("h-9 rounded-full px-4 text-sm", s === symbol ? "bg-accent text-accent-fg" : "text-muted shadow-[var(--shadow-border)] hover:text-fg")}>
-            {s === "NIFTY" ? "Nifty" : "Bank Nifty"}
+            {symbolLabel(s)}
           </button>
         ))}
         <select value={day} onChange={(e) => setDay(e.target.value)} className="h-9 rounded-full bg-surface px-3 text-sm shadow-[var(--shadow-border)]">
@@ -211,15 +256,27 @@ export function CircleChart() {
           <input type="checkbox" checked={showReplay} onChange={(e) => setShowReplay(e.target.checked)} />
           Desk replay
         </label>
+        <select
+          value={strikeView}
+          onChange={(e) => setStrikeView(e.target.value as StrikeView)}
+          title="Which strike's CE and PE lines to draw. Circles are marked on the desk's ATM only."
+          className="h-9 rounded-full bg-surface px-3 text-sm shadow-[var(--shadow-border)]"
+        >
+          <option value="desk">Desk ATM (traded)</option>
+          <option value="atm">Market ATM (nearest the future)</option>
+          <option value="lower">One strike lower (CE ITM / PE OTM)</option>
+          <option value="higher">One strike higher (CE OTM / PE ITM)</option>
+        </select>
         {today ? <span className="rounded-full bg-surface-2 px-2.5 py-1 text-xs text-up">Live · every 5 s</span> : null}
       </div>
 
       <div ref={box} className="relative rounded-lg bg-surface shadow-[var(--shadow-border)]">
-        {error ? <p className="p-4 text-sm text-down">{error}</p> : null}
-        {!error && !steps.length ? (
-          <p className="p-4 text-sm text-muted">{data ? "No stored candles for this day yet. Recording starts with the desk's feed at 09:08 IST." : "Loading…"}</p>
+        {error ? <p className="px-4 pt-3 text-xs text-warn" role="status">{error}</p> : null}
+        {!data ? <p className="p-4 text-sm text-muted">Loading…</p> : null}
+        {data && !steps.length ? (
+          <p className="px-4 pt-3 text-xs text-muted">No stored candles for this instrument and day yet. Recording starts with the desk's feed at 09:08 IST.</p>
         ) : null}
-        {steps.length ? (
+        {data ? (
           <svg
             width={width}
             height={H}
@@ -255,17 +312,32 @@ export function CircleChart() {
                 : null}
               {lines.strikeMarks.map((m) => (
                 <g key={`s${m.t}`}>
-                  <line x1={x(m.t)} x2={x(m.t)} y1={PAD.t} y2={PAD.t + plotH} stroke="var(--color-border-strong)" strokeDasharray="2 4" />
-                  <text x={x(m.t) + 4} y={PAD.t + 10} fontSize="10" fill="var(--color-muted)">ATM {m.strike}</text>
+                  {m.label ? <line x1={x(m.t)} x2={x(m.t)} y1={PAD.t} y2={PAD.t + plotH} stroke="var(--color-border-strong)" strokeDasharray="2 4" /> : null}
+                  {m.label ? <text x={x(m.t) + 4} y={PAD.t + 10} fontSize="10" fill="var(--color-muted)">{markLabel} {m.strike}</text> : null}
+                  {!m.label ? <line x1={x(m.t)} x2={x(m.t)} y1={PAD.t + plotH - 6} y2={PAD.t + plotH} stroke="var(--color-border-strong)" /> : null}
                 </g>
               ))}
               {lines.ceSec.map((seg, i) => <path key={`cs${i}`} d={path(seg)} stroke="var(--color-up)" strokeOpacity="0.45" strokeWidth="1" fill="none" />)}
               {lines.peSec.map((seg, i) => <path key={`ps${i}`} d={path(seg)} stroke="var(--color-down)" strokeOpacity="0.45" strokeWidth="1" fill="none" />)}
-              {lines.ce.map((seg, i) => <path key={`c${i}`} d={path(seg)} stroke="var(--color-up)" strokeWidth="1.8" fill="none" />)}
-              {lines.pe.map((seg, i) => <path key={`p${i}`} d={path(seg)} stroke="var(--color-down)" strokeWidth="1.8" fill="none" />)}
+              {lines.joins.ce.map(([a, b], i) => <line key={`cj${i}`} x1={x(a.t)} y1={y(a.v)} x2={x(b.t)} y2={y(b.v)} stroke="var(--color-up)" strokeOpacity="0.6" strokeWidth="1.2" strokeDasharray="3 2" />)}
+              {lines.joins.pe.map(([a, b], i) => <line key={`pj${i}`} x1={x(a.t)} y1={y(a.v)} x2={x(b.t)} y2={y(b.v)} stroke="var(--color-down)" strokeOpacity="0.6" strokeWidth="1.2" strokeDasharray="3 2" />)}
+              {lines.ce.map((seg, i) => (seg.length > 1 ? <path key={`c${i}`} d={path(seg)} stroke="var(--color-up)" strokeWidth="1.8" fill="none" /> : <circle key={`c${i}`} cx={x(seg[0]!.t)} cy={y(seg[0]!.v)} r="2" fill="var(--color-up)" />))}
+              {lines.pe.map((seg, i) => (seg.length > 1 ? <path key={`p${i}`} d={path(seg)} stroke="var(--color-down)" strokeWidth="1.8" fill="none" /> : <circle key={`p${i}`} cx={x(seg[0]!.t)} cy={y(seg[0]!.v)} r="2" fill="var(--color-down)" />))}
+              {tail ? (
+                <g>
+                  {tail.ce != null && tail.from.ce != null ? <line x1={x(tail.from.t)} y1={y(tail.from.ce)} x2={x(tail.t)} y2={y(tail.ce)} stroke="var(--color-up)" strokeWidth="1.8" /> : null}
+                  {tail.pe != null && tail.from.pe != null ? <line x1={x(tail.from.t)} y1={y(tail.from.pe)} x2={x(tail.t)} y2={y(tail.pe)} stroke="var(--color-down)" strokeWidth="1.8" /> : null}
+                  {tail.ce != null ? <circle cx={x(tail.t)} cy={y(tail.ce)} r="3" fill="var(--color-up)" /> : null}
+                  {tail.pe != null ? <circle cx={x(tail.t)} cy={y(tail.pe)} r="3" fill="var(--color-down)" /> : null}
+                  {tail.ce != null ? <text x={x(tail.t) + 5} y={y(tail.ce) - 4} fontSize="10" fill="var(--color-up)">{tail.ce.toFixed(2)}</text> : null}
+                  {tail.pe != null ? <text x={x(tail.t) + 5} y={y(tail.pe) + 11} fontSize="10" fill="var(--color-down)">{tail.pe.toFixed(2)}</text> : null}
+                  <line x1={x(tail.t)} x2={x(tail.t)} y1={PAD.t} y2={PAD.t + plotH} stroke="var(--color-border-strong)" strokeDasharray="1 3" />
+                </g>
+              ) : null}
               {circles.map((c) => <CircleMark key={c.id} c={c} x={x(c.t)} y={y(c.price)} right={width - PAD.r} />)}
               {paper.map((t) => (
                 <g key={`pt${t.id}`}>
+                  <title>{`${t.kind} ${t.strike} · circle ${t.circleTs ? clock(t.circleTs) : "?"} · buy ${clock(t.entryTs)} @ ${money(t.entry)}${t.exitTs ? ` · sell ${clock(t.exitTs)} @ ${money(t.exit)}` : ""}`}</title>
                   <path d={tri(x(t.entryTs), y(t.entry), true)} fill="var(--color-fg)" />
                   {t.exitTs != null && t.exit != null ? (
                     <>
@@ -295,6 +367,17 @@ export function CircleChart() {
       </div>
 
       <Legend tune={data?.tune} frame={data?.frame} history={data?.history} />
+
+      <TradesByCircle
+        trades={data?.allTrades ?? []}
+        symbols={symbols}
+        filter={tradeFilter}
+        setFilter={setTradeFilter}
+        onPick={(sym, from, to) => {
+          if (sym !== symbol) setSymbol(sym);
+          else zoomTo(from, to);
+        }}
+      />
 
       <section className="space-y-2">
         <h2 className="text-sm font-medium">Paper vs Dhan, trade by trade</h2>
@@ -343,25 +426,80 @@ export function CircleChart() {
   );
 }
 
+function symbolLabel(s: string): string {
+  return s === "NIFTY" ? "Nifty" : s === "BANKNIFTY" ? "Bank Nifty" : s;
+}
+
+/** Paper trades of the day, grouped by the circle (instrument, strike, circle time) that triggered them. */
+function TradesByCircle(props: {
+  trades: NonNullable<CircleDay["allTrades"]>;
+  symbols: string[];
+  filter: string;
+  setFilter: (v: string) => void;
+  onPick: (symbol: string, from: number, to: number) => void;
+}) {
+  const shown = props.filter === "ALL" ? props.trades : props.trades.filter((t) => t.symbol === props.filter);
+  const groups = groupByCircle(shown);
+  const total = groups.reduce((sum, g) => sum + g.pnl, 0);
+  return (
+    <section className="space-y-2">
+      <div className="flex flex-wrap items-center gap-2">
+        <h2 className="text-sm font-medium">Paper trades by circle ({groups.length})</h2>
+        <select value={props.filter} onChange={(e) => props.setFilter(e.target.value)} className="h-8 rounded-full bg-surface px-3 text-xs shadow-[var(--shadow-border)]">
+          <option value="ALL">All instruments</option>
+          {props.symbols.map((s) => (
+            <option key={s} value={s}>{symbolLabel(s)}</option>
+          ))}
+        </select>
+        <span className={cn("text-xs tabular-nums", total >= 0 ? "text-up" : "text-down")}>Closed P&L {signed(total, 0)}</span>
+        <span className="text-xs text-muted">Stocks are paper only.</span>
+      </div>
+      {groups.length ? (
+        <ul className="divide-y divide-border rounded-lg text-xs shadow-[var(--shadow-border)]">
+          {groups.map((g) => (
+            <li key={g.key}>
+              <button
+                type="button"
+                className="flex w-full flex-wrap items-start gap-x-3 gap-y-0.5 p-2 text-left hover:bg-surface-2"
+                onClick={() => props.onPick(g.symbol, g.circleTs - 15 * MINUTE, Math.max(...g.trades.map((t) => t.exitTs ?? t.entryTs)) + 15 * MINUTE)}
+              >
+                <span className="w-20 shrink-0 tabular-nums">◯ {clock(g.circleTs)}</span>
+                <span className="w-32 shrink-0">{symbolLabel(g.symbol)} {g.strike}</span>
+                <span className="grow">
+                  {g.trades.map((t) => (
+                    <span key={t.id} className="mr-3 inline-block tabular-nums">
+                      {t.kind} buy {clock(t.entryTs)} @ {money(t.entry)}
+                      {t.exitTs ? ` → sell ${clock(t.exitTs)} @ ${money(t.exit)} (${t.exitWhy ?? ""})` : " · open"}
+                      {t.pnl != null ? <span className={t.pnl >= 0 ? "text-up" : "text-down"}> {signed(t.pnl, 0)}</span> : null}
+                    </span>
+                  ))}
+                </span>
+              </button>
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p className="text-xs text-muted">No paper trades for this day{props.filter === "ALL" ? "" : ` on ${symbolLabel(props.filter)}`}.</p>
+      )}
+    </section>
+  );
+}
+
+type StrikeView = "desk" | "atm" | "lower" | "higher";
+const STRIKE_OFFSET: Record<Exclude<StrikeView, "desk">, number> = { atm: 0, lower: -1, higher: 1 };
+
 function buildLines(steps: Step[], byId: Map<string, TapeLeg>, view: Win) {
-  const ce: Pt[][] = [];
-  const pe: Pt[][] = [];
+  const { ce, pe, joins, marks } = atmLines(steps);
   const ceSec: Pt[][] = [];
   const peSec: Pt[][] = [];
-  const strikeMarks: { t: number; strike: number }[] = [];
   let last = "";
   for (const step of steps) {
     const key = `${step.ceId}|${step.peId}`;
     if (key !== last) {
-      ce.push([]);
-      pe.push([]);
       ceSec.push([]);
       peSec.push([]);
-      if (last) strikeMarks.push({ t: step.t, strike: step.strike });
       last = key;
     }
-    if (step.ce != null) ce[ce.length - 1]!.push({ t: step.t, v: step.ce });
-    if (step.pe != null) pe[pe.length - 1]!.push({ t: step.t, v: step.pe });
     const m = step.t - MINUTE;
     if (m < view.t0 - MINUTE || m > view.t1) continue;
     for (const [id, out] of [[step.ceId, ceSec], [step.peId, peSec]] as const) {
@@ -372,7 +510,7 @@ function buildLines(steps: Step[], byId: Map<string, TapeLeg>, view: Win) {
       });
     }
   }
-  return { ce, pe, ceSec, peSec, strikeMarks };
+  return { ce, pe, ceSec, peSec, joins, strikeMarks: marks };
 }
 
 function nearestStep(steps: Step[], t: number): Step | null {

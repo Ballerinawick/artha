@@ -113,6 +113,11 @@ async function nearestFuture(): Promise<OptContract & { lot: number }> {
 
 /** Walk Dhan's scrip file a piece at a time so the page can keep answering. */
 export async function readScrip(onLine: (col: string[], header: string[]) => void): Promise<void> {
+  return readScripWhere((line) => line.includes("-FUT"), onLine);
+}
+
+/** Same walk, with the caller's own cheap line filter (the stock desk needs option rows too). */
+export async function readScripWhere(keep: (line: string) => boolean, onLine: (col: string[], header: string[]) => void): Promise<void> {
   const res = await fetch("https://images.dhan.co/api-data/api-scrip-master.csv", { signal: AbortSignal.timeout(30000) });
   if (!res.ok || !res.body) throw new Error("Could not read Dhan's scrip list.");
   const reader = res.body.getReader();
@@ -126,7 +131,7 @@ export async function readScrip(onLine: (col: string[], header: string[]) => voi
       header = line.split(",");
       return;
     }
-    if (!line.includes("-FUT")) return;
+    if (!keep(line)) return;
     onLine(line.split(","), header);
   };
   for (;;) {
