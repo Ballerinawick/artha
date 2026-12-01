@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { nextDayFile } from "./day-tape.ts";
-import { EMPTY_BOOK, LIVE_COOLDOWN_MS, LIVE_HOLD_MS, crossFrame, crossPnl, reduceAtm, type CrossTrade, type WaveLeg } from "./cross-math.ts";
+import { DEFAULT_TUNE, EMPTY_BOOK, LIVE_COOLDOWN_MS, LIVE_HOLD_MS, crossFrame, crossPnl, crossTune, reduceAtm, type BookSnap, type CrossTrade, type WaveLeg } from "./cross-math.ts";
 import { contractIsLive, niftyWeekday, pickExpiry } from "./week.ts";
 
 /** Wednesday 21 Oct 2026, minute offset from 09:15 IST. */
@@ -289,9 +289,11 @@ function walk(ce: [number, number][], pe: [number, number][], now: number) {
   return reduceAtm(EMPTY_BOOK, [liveLeg("c", "CE", 63300, ce), liveLeg("p", "PE", 63300, pe)], 30, "2026-12-29", 63300, now, undefined, "live");
 }
 
-test("ARTHA_CROSS_FRAME=1m selects candle-close mode; anything else is live", () => {
+test("the desk defaults to confirmed candle closes; live and 1m are opt-in", () => {
+  assert.equal(crossFrame({}), "close");
+  assert.equal(crossFrame({ ARTHA_CROSS_FRAME: "close" }), "close");
+  assert.equal(crossFrame({ ARTHA_CROSS_FRAME: "junk" }), "close");
   assert.equal(crossFrame({ ARTHA_CROSS_FRAME: "1m" }), "1m");
-  assert.equal(crossFrame({}), "live");
   assert.equal(crossFrame({ ARTHA_CROSS_FRAME: "live" }), "live");
 });
 
@@ -417,4 +419,232 @@ test("live frame does not exit in the first 3 s, and does not re-enter until the
   const again = reduceAtm(flipped, [liveLeg("c", "CE", 63300, ceGo), liveLeg("p", "PE", 63300, peGo)], 30, "2026-12-29", 63300, afterCool, undefined, "live");
   assert.equal(again.total, 2);
   assert.equal(again.trades.find((trade) => trade.status === "open")?.buy.type, "PE");
+});
+
+
+// ---------- "close" frame: confirmed 1-minute candle closes, acted on at the close ----------
+
+/** 1 Dec 2026 (Tuesday), IST hh:mm:ss. */
+function ist(h: number, m: number, sec = 0): number {
+  return Date.UTC(2026, 11, 1, h - 5, m - 30, sec);
+}
+
+/** Feed prints into legs the way watcher onTicks does (minute bars keyed by minute start holding the
+ *  last price, plus 1 s prints), and call reduceAtm once per `every` ms, as the desk does per tick. */
+function replay(frame: "close" | "live", ce: [number, number][], pe: [number, number][], from: number, to: number, every = 1000): BookSnap {
+  const mk = (id: string, type: "CE" | "PE"): WaveLeg => ({ contract: { securityId: id, type, strike: 64400 }, ltp: 0, bars: [], prints: [] });
+  const legs = [mk("c", "CE"), mk("p", "PE")];
+  const feeds = [ce, pe];
+  const at = [0, 0];
+  let book: BookSnap = EMPTY_BOOK;
+  for (let now = from; now <= to; now += every) {
+    for (let k = 0; k < 2; k++) {
+      const leg = legs[k]!;
+      const feed = feeds[k]!;
+      while (at[k]! < feed.length && feed[at[k]!]![0] <= now) {
+        const [t, c] = feed[at[k]!]!;
+        at[k] = at[k]! + 1;
+        leg.ltp = c;
+        const bucket = Math.floor(t / 60_000) * 60_000;
+        const last = leg.bars[leg.bars.length - 1];
+        if (!last || last.t !== bucket) leg.bars.push({ t: bucket, c });
+        else last.c = c;
+        leg.prints.push({ t, c });
+      }
+    }
+    book = reduceAtm(book, legs, 30, "2026-12-30", 64400, now, undefined, frame);
+  }
+  return book;
+}
+
+/** Closes per minute (stamped at minute start), for small hand-written cases. */
+function closes(id: string, type: "CE" | "PE", values: [number, number][]): WaveLeg {
+  return { contract: { securityId: id, type, strike: 64400 }, ltp: values[values.length - 1]?.[1] ?? 0, bars: values.map(([t, c]) => ({ t, c })), prints: [] };
+}
+
+test("tunables come from env with safe fallbacks", () => {
+  assert.deepEqual(crossTune({}), DEFAULT_TUNE);
+  const t = crossTune({ ARTHA_CROSS_MIN_GAP: "3", ARTHA_CROSS_MIN_GAP_PCT: "0.25", ARTHA_CROSS_CONFIRM_BARS: "2" });
+  assert.equal(t.minGap, 3);
+  assert.equal(t.minGapPct, 0.25);
+  assert.equal(t.confirmBars, 2);
+  assert.equal(t.maxWaitBars, 3);
+  const bad = crossTune({ ARTHA_CROSS_MIN_GAP: "-1", ARTHA_CROSS_CONFIRM_BARS: "abc" });
+  assert.equal(bad.minGap, DEFAULT_TUNE.minGap);
+  assert.equal(bad.confirmBars, DEFAULT_TUNE.confirmBars);
+});
+
+test("replay of 1 Dec 09:15–09:55: tick crosses every few seconds; close frame takes only the real cross", () => {
+  // PE − CE = trend + noise. Noise swings ±11 on ticks (periods 10 s and 6 s), so the legs cross on
+  // ticks every few seconds, but every candle closes at the same phase (−7.3), as on the chart where
+  // the closes do not cross. The trend moves from −6 to +12 between 09:35 and 09:39: one real cross.
+  const ce: [number, number][] = [];
+  const pe: [number, number][] = [];
+  const start = ist(9, 15);
+  for (let k = 0; k < 40 * 60; k++) {
+    const t = start + k * 1000;
+    const min = k / 60;
+    const trend = min < 20 ? -6 : min < 24 ? -6 + ((min - 20) / 4) * 18 : 12;
+    const noise = 8 * Math.sin((2 * Math.PI * k) / 10) + 3 * Math.sin((2 * Math.PI * k) / 6);
+    const d = trend + noise;
+    ce.push([t, 700 - d / 2]);
+    pe.push([t, 700 + d / 2]);
+  }
+  const end = ist(9, 55);
+  const live = replay("live", ce, pe, start, end, 1000);
+  const close = replay("close", ce, pe, start, end, 1000);
+  assert.ok(live.total >= 8, `live took ${live.total} trades`);
+  const short = live.trades.filter((t) => t.exitTs && t.exitTs - t.entryTs < 10_000).length;
+  assert.ok(short >= 5, `live had ${short} trades shorter than 10 s`);
+  assert.equal(close.total, 1);
+  const trade = close.trades[0]!;
+  assert.equal(trade.frame, "close");
+  assert.equal(trade.buy.type, "PE");
+  assert.equal(trade.status, "open");
+  // Entry stamped exactly at a candle close (a minute boundary), between 09:36 and 09:40.
+  assert.equal(trade.entryTs % 60_000, 0);
+  assert.ok(trade.entryTs > ist(9, 35) && trade.entryTs <= ist(9, 40));
+  // Paper price is that candle's close: the last print of the minute before entryTs.
+  const closePx = pe.filter(([t]) => t < trade.entryTs).at(-1)![1];
+  assert.equal(trade.buy.entry, closePx);
+});
+
+test("close frame: the entry exists from the first tick after the confirming close, not a candle later", () => {
+  // Closes: 09:20 CE 710 / PE 700; 09:21 CE 698 / PE 706 (crossed, PE ahead ₹8).
+  const ce = closes("c", "CE", [[ist(9, 19), 712], [ist(9, 20), 710], [ist(9, 21), 698]]);
+  const pe = closes("p", "PE", [[ist(9, 19), 698], [ist(9, 20), 700], [ist(9, 21), 706]]);
+  const before = reduceAtm(EMPTY_BOOK, [ce, pe], 30, "2026-12-30", 64400, ist(9, 21, 59), undefined, "close");
+  assert.equal(before.total, 0); // 09:21 candle still forming
+  const after = reduceAtm(EMPTY_BOOK, [ce, pe], 30, "2026-12-30", 64400, ist(9, 22, 0) + 300, undefined, "close");
+  assert.equal(after.total, 1);
+  assert.equal(after.trades[0]?.entryTs, ist(9, 22)); // close of the 09:21 candle
+  assert.equal(after.trades[0]?.buy.entry, 706);
+  assert.equal(after.trades[0]?.reason, "Put rising");
+});
+
+test("close frame: a cross smaller than the gap waits a candle; one that never widens is skipped", () => {
+  // PE premium ~700: need max(₹1, 0.7) = ₹1. 09:21 lead is ₹0.40, 09:22 lead ₹3 → enter at 09:23:00.
+  const ce = closes("c", "CE", [[ist(9, 20), 702], [ist(9, 21), 699.8], [ist(9, 22), 698.5]]);
+  const pe = closes("p", "PE", [[ist(9, 20), 698], [ist(9, 21), 700.2], [ist(9, 22), 701.5]]);
+  const book = reduceAtm(EMPTY_BOOK, [ce, pe], 30, "2026-12-30", 64400, ist(9, 23, 1), undefined, "close");
+  assert.equal(book.total, 1);
+  assert.equal(book.trades[0]?.entryTs, ist(9, 23));
+  // Never widens past ₹1 in 2 candles, then drifts back: no trade.
+  const ce2 = closes("c", "CE", [[ist(9, 20), 702], [ist(9, 21), 699.8], [ist(9, 22), 699.7], [ist(9, 23), 699.6]]);
+  const pe2 = closes("p", "PE", [[ist(9, 20), 698], [ist(9, 21), 700.2], [ist(9, 22), 700.3], [ist(9, 23), 700.4]]);
+  const none = reduceAtm(EMPTY_BOOK, [ce2, pe2], 30, "2026-12-30", 64400, ist(9, 24, 1), undefined, "close");
+  assert.equal(none.total, 0);
+});
+
+test("close frame: ARTHA_CROSS_CONFIRM_BARS=2 waits for a second close on the new side", () => {
+  const ce = closes("c", "CE", [[ist(9, 20), 710], [ist(9, 21), 698], [ist(9, 22), 695]]);
+  const pe = closes("p", "PE", [[ist(9, 20), 700], [ist(9, 21), 706], [ist(9, 22), 709]]);
+  const tune = { ...DEFAULT_TUNE, confirmBars: 2, maxWaitBars: 3 };
+  const one = reduceAtm(EMPTY_BOOK, [ce, pe], 30, "2026-12-30", 64400, ist(9, 22, 30), undefined, "close", tune);
+  assert.equal(one.total, 0);
+  const two = reduceAtm(EMPTY_BOOK, [ce, pe], 30, "2026-12-30", 64400, ist(9, 23, 0) + 200, undefined, "close", tune);
+  assert.equal(two.total, 1);
+  assert.equal(two.trades[0]?.entryTs, ist(9, 23));
+});
+
+test("close frame: a turn exits at the close that confirms it (one candle after the peak), stamped there", () => {
+  const ce = closes("c", "CE", [[ist(9, 20), 710], [ist(9, 21), 698], [ist(9, 22), 690], [ist(9, 23), 694]]);
+  const pe = closes("p", "PE", [[ist(9, 20), 700], [ist(9, 21), 706], [ist(9, 22), 714], [ist(9, 23), 711]]);
+  // lead: 09:21 → 8, 09:22 → 24 (peak), 09:23 → 17 (gave back 7)
+  const open = reduceAtm(EMPTY_BOOK, [ce, pe], 30, "2026-12-30", 64400, ist(9, 23, 30), undefined, "close");
+  assert.equal(open.trades[0]?.status, "open");
+  const closed = reduceAtm(open, [ce, pe], 30, "2026-12-30", 64400, ist(9, 24, 0) + 200, undefined, "close");
+  assert.equal(closed.trades[0]?.status, "closed");
+  assert.equal(closed.trades[0]?.exitWhy, "turned");
+  assert.equal(closed.trades[0]?.exitTs, ist(9, 24)); // close of 09:23, not the 09:22 peak
+  assert.equal(closed.trades[0]?.buy.exit, 711);
+});
+
+test("close frame: a flip exit does not switch into the other leg on the same close", () => {
+  const ce = closes("c", "CE", [[ist(9, 20), 710], [ist(9, 21), 698], [ist(9, 22), 712]]);
+  const pe = closes("p", "PE", [[ist(9, 20), 700], [ist(9, 21), 706], [ist(9, 22), 696]]);
+  const book = reduceAtm(EMPTY_BOOK, [ce, pe], 30, "2026-12-30", 64400, ist(9, 23, 1), undefined, "close");
+  assert.equal(book.total, 1);
+  assert.equal(book.trades[0]?.exitWhy, "flipped");
+  assert.equal(book.trades[0]?.exitTs, ist(9, 23));
+});
+
+test("close frame: a flip whose cross confirms a candle after the exit is still not bought", () => {
+  // 09:21 close: PE bought. 09:22 close: CE back ahead by ₹2, which is both the flip exit and the
+  // CE circle. 09:23 widens to ₹10, confirming that circle, but it formed at the exit close, so it is
+  // not a new circle and the desk does not switch into the CE.
+  const ce = closes("c", "CE", [[ist(9, 20), 710], [ist(9, 21), 698], [ist(9, 22), 702.5], [ist(9, 23), 707]]);
+  const pe = closes("p", "PE", [[ist(9, 20), 700], [ist(9, 21), 706], [ist(9, 22), 700.5], [ist(9, 23), 697]]);
+  const book = reduceAtm(EMPTY_BOOK, [ce, pe], 30, "2026-12-30", 64400, ist(9, 24, 1), undefined, "close");
+  assert.equal(book.total, 1);
+  assert.equal(book.trades[0]?.exitWhy, "flipped");
+});
+
+/** 23100 CE/PE, 1-second prints with ±amp tick noise per leg (gap noise ±2·amp). CE takes the lead
+ *  after the 09:30:39 circle, the gap expands to ~₹22 by 09:38 and gives back, PE takes the lead after
+ *  the 09:44:51 circle. */
+function chartDay(amp: number): { ce: [number, number][]; pe: [number, number][]; start: number; peak: number } {
+  const ce: [number, number][] = [];
+  const pe: [number, number][] = [];
+  const start = ist(9, 25);
+  const circle1 = ist(9, 30, 39);
+  const peak = ist(9, 38);
+  const circle2 = ist(9, 44, 51);
+  for (let t = start; t <= ist(9, 52); t += 1000) {
+    let gap: number; // CE − PE
+    if (t < circle1) gap = -6 * ((circle1 - t) / (circle1 - start)) - 0.01;
+    else if (t < peak) gap = 22 * ((t - circle1) / (peak - circle1));
+    else if (t < circle2) gap = 22 * ((circle2 - t) / (circle2 - peak));
+    else gap = -12 * ((t - circle2) / (ist(9, 52) - circle2));
+    const k = (t - start) / 1000;
+    const noise = amp * Math.sin((2 * Math.PI * k) / 7);
+    ce.push([t, 168.96 + gap / 2 + noise]);
+    pe.push([t, 168.96 - gap / 2 - noise]);
+  }
+  return { ce, pe, start, peak };
+}
+
+test("user's 1 Dec chart: circle 09:30:39, expansion, next circle 09:44:51 → one trade per circle", () => {
+  const { ce, pe, start, peak } = chartDay(0.6);
+  const close = replay("close", ce, pe, start, ist(9, 52), 1000);
+  const trades = [...close.trades].sort((a, b) => a.entryTs - b.entryTs);
+  assert.equal(close.total, 2, `close took ${close.total}`);
+  // First: CE, entered at the 09:30 candle close (21 s after the circle), exited on the turn after the high.
+  assert.equal(trades[0]?.buy.type, "CE");
+  assert.equal(trades[0]?.entryTs, ist(9, 31));
+  assert.equal(trades[0]?.exitWhy, "turned");
+  assert.ok((trades[0]?.exitTs ?? 0) > peak && (trades[0]?.exitTs ?? 0) <= peak + 3 * 60_000);
+  // No re-entry until the new circle. At the 09:44 close (09:45:00) PE leads by only ~₹0.25, under the
+  // ₹1 gap, so the entry confirms at the next close, 09:46:00.
+  assert.equal(trades[1]?.buy.type, "PE");
+  assert.equal(trades[1]?.entryTs, ist(9, 46));
+});
+
+test("choppy closes around the circle: ARTHA_CROSS_CONFIRM_BARS=2 still gives one trade per circle", () => {
+  // Gap noise ±₹3 makes candle closes cross back and forth right at each circle.
+  const { ce, pe } = chartDay(1.5);
+  const tune = { ...DEFAULT_TUNE, confirmBars: 2, maxWaitBars: 3 };
+  let book: BookSnap = EMPTY_BOOK;
+  const legs: WaveLeg[] = [
+    { contract: { securityId: "c", type: "CE", strike: 64400 }, ltp: 0, bars: [], prints: [] },
+    { contract: { securityId: "p", type: "PE", strike: 64400 }, ltp: 0, bars: [], prints: [] },
+  ];
+  for (let i = 0; i < ce.length; i++) {
+    const now = ce[i]![0];
+    for (const [k, feed] of [ce, pe].entries()) {
+      const leg = legs[k]!;
+      const c = feed[i]![1];
+      leg.ltp = c;
+      const bucket = Math.floor(now / 60_000) * 60_000;
+      const last = leg.bars[leg.bars.length - 1];
+      if (!last || last.t !== bucket) leg.bars.push({ t: bucket, c });
+      else last.c = c;
+    }
+    book = reduceAtm(book, legs, 30, "2026-12-30", 64400, now, undefined, "close", tune);
+  }
+  const trades = [...book.trades].sort((a, b) => a.entryTs - b.entryTs);
+  assert.equal(book.total, 2);
+  assert.deepEqual(trades.map((t) => t.buy.type), ["CE", "PE"]);
+  assert.equal(trades[0]?.entryTs, ist(9, 32));
+  assert.equal(trades[0]?.exitWhy, "turned");
 });

@@ -3,18 +3,20 @@
  *  If the other leg is ahead by ₹2 after entry, the idea is dead: get out, do not switch.
  *  Default flat is 15:29. The Lightsail desk passes its own cut; the circle rules do not change.
  *
- *  Two frames:
+ *  Three frames:
  *  - "1m" (default here, used by backtests): detect on closed 1-minute bars. The paper time is
- *    interpolated, and a "turned" exit is stamped at the peak, so both can read 1–2 minutes earlier
+ *    interpolated, and a "turned" exit is stamped at the peak, so both read 1–2 minutes earlier
  *    than the moment the desk can actually fire a live order.
- *  - "live": detect on 1-second LTP prints (plus the current quote). Paper time and price are the
- *    quote at detection, which is when the live order goes out. A ₹1 lead is required after a cross,
- *    exits wait 3 s after entry, and a new entry waits 15 s after an exit, to limit tick whipsaw.
- *  The desk uses "live" unless ARTHA_CROSS_FRAME=1m.
+ *  - "close" (the desk default): the same closed 1-minute candles you see on the chart, but every
+ *    entry and exit is stamped at the candle close that confirms it, at that close's price. The desk
+ *    acts on the first tick after that close, so paper, live and chart agree. An entry also needs the
+ *    rising leg ahead by max(₹1, 0.1% of premium) at a close (ARTHA_CROSS_MIN_GAP / _PCT), within
+ *    2 candles of the cross; ARTHA_CROSS_CONFIRM_BARS asks for more consecutive closes.
+ *  - "live": detect on 1-second LTP prints. Fast, but it trades tick noise (scalping on fake crosses);
+ *    kept behind ARTHA_CROSS_FRAME=live.
  */
 
 import { istClock } from "../market/hours.ts";
-import { inCashSession } from "./day-tape.ts";
 
 export const CROSS_BROKERAGE = 60;
 const GAP_MS = 6 * 60 * 1000;
@@ -27,11 +29,43 @@ export type SessionCut = { lastEntry: number; flat: number };
 
 export const CASH_CUT: SessionCut = { lastEntry: CASH_LAST, flat: CASH_FLAT };
 
-export type CrossFrame = "1m" | "live";
+export type CrossFrame = "1m" | "live" | "close";
 
-/** The live desk detects on the LTP feed unless this is set to "1m" (closed candles only). */
+/** The desk uses confirmed candle closes unless ARTHA_CROSS_FRAME is "live" or "1m". */
 export function crossFrame(env: NodeJS.Dict<string> = process.env): CrossFrame {
-  return env.ARTHA_CROSS_FRAME === "1m" ? "1m" : "live";
+  const raw = env.ARTHA_CROSS_FRAME?.trim();
+  if (raw === "live" || raw === "1m") return raw;
+  return "close";
+}
+
+/** Confirmation for the "close" frame. */
+export type CrossTune = {
+  /** The rising leg must lead by at least this many rupees at a confirming close. */
+  minGap: number;
+  /** ...and by at least this percent of the average premium of the two legs. */
+  minGapPct: number;
+  /** Consecutive closes on the new side, counting the crossing close itself. */
+  confirmBars: number;
+  /** Give up on a cross that has not confirmed within this many closes. */
+  maxWaitBars: number;
+};
+
+export const DEFAULT_TUNE: CrossTune = { minGap: 1, minGapPct: 0.1, confirmBars: 1, maxWaitBars: 2 };
+
+export function crossTune(env: NodeJS.Dict<string> = process.env): CrossTune {
+  const num = (key: string, fallback: number, min: number, max: number) => {
+    const raw = env[key]?.trim();
+    if (!raw) return fallback;
+    const value = Number(raw);
+    return Number.isFinite(value) && value >= min && value <= max ? value : fallback;
+  };
+  const confirmBars = Math.round(num("ARTHA_CROSS_CONFIRM_BARS", DEFAULT_TUNE.confirmBars, 1, 5));
+  return {
+    minGap: num("ARTHA_CROSS_MIN_GAP", DEFAULT_TUNE.minGap, 0, 100),
+    minGapPct: num("ARTHA_CROSS_MIN_GAP_PCT", DEFAULT_TUNE.minGapPct, 0, 10),
+    confirmBars,
+    maxWaitBars: Math.max(confirmBars + 1, DEFAULT_TUNE.maxWaitBars),
+  };
 }
 
 /** After a live cross, the rising leg must be at least this far ahead before we buy. */
@@ -69,6 +103,8 @@ export type Hit = {
   pe: number;
   ceDelta: number;
   peDelta: number;
+  /** "close": the candle close where the legs changed sides (the circle); `t` is the confirming close. */
+  crossT?: number;
 };
 
 export type CrossSide = {
@@ -134,6 +170,7 @@ export function reduceAtm(
   now = Date.now(),
   cut: SessionCut = CASH_CUT,
   frame: CrossFrame = "1m",
+  tune: CrossTune = DEFAULT_TUNE,
 ): BookSnap {
   const seen = new Set(book.seen);
   let trades = book.trades;
@@ -144,7 +181,13 @@ export function reduceAtm(
   const pair = atmPair(legs, anchor);
   const cePts = pair ? samplesOf(pair.ce, now, frame) : [];
   const pePts = pair ? samplesOf(pair.pe, now, frame) : [];
-  const hits = pair ? (frame === "live" ? liveHits(pair.ce, cePts, pair.pe, pePts) : pairHits(pair.ce, cePts, pair.pe, pePts)) : [];
+  const hits = !pair
+    ? []
+    : frame === "live"
+      ? liveHits(pair.ce, cePts, pair.pe, pePts)
+      : frame === "close"
+        ? closeHits(pair.ce, cePts, pair.pe, pePts, tune)
+        : pairHits(pair.ce, cePts, pair.pe, pePts);
 
   const closeOpen = (at: Quote, why: ExitWhy) => {
     if (!open) return;
@@ -164,7 +207,12 @@ export function reduceAtm(
     if (open) continue;
     seen.add(hit.id);
     changed = true;
-    if (!canEnter(hit.t, cut) || hit.t < latestTs(trades) + (frame === "live" ? LIVE_COOLDOWN_MS : 0)) continue;
+    const last = latestTs(trades);
+    // "close": never on the same close as the last exit (a flip exit must not switch into the other leg).
+    // "close": the circle itself must form after the last exit. A cross that happened while a trade was
+    // open (or the flip that closed it) is never bought later, even if it confirms after the exit.
+    const tooSoon = frame === "close" ? (hit.crossT ?? hit.t) <= last : hit.t < last + (frame === "live" ? LIVE_COOLDOWN_MS : 0);
+    if (!canEnter(hit.t, cut) || tooSoon) continue;
     const opened = openFrom(hit, lot, expiry, frame);
     if (!opened) continue;
     total += 1;
@@ -274,16 +322,16 @@ function turnOf(trade: CrossTrade, path: Quote[], until: number, frame: CrossFra
     if (point.t <= trade.entryTs || point.t >= until) continue;
     if (frame === "live") {
       if (point.t < holdUntil) continue;
-    } else if (Math.floor(point.t / MINUTE) <= entryMinute) continue;
+    } else if (frame === "1m" && Math.floor(point.t / MINUTE) <= entryMinute) continue;
     const lead = leadOf(trade, point);
     if (lead > peak) {
       peak = lead;
       at = point;
       continue;
     }
-    // 1m books the exit at the peak (known only after the next close). Live books it at the
-    // confirming quote, which is the price a market sell can actually get.
-    if (at && peak >= REAL_EXPAND && peak - lead >= REAL_GIVE) return { at: frame === "live" ? point : at, why: "turned" };
+    // 1m books the exit at the peak (known only after the next close). "close" and "live" book it
+    // at the confirming quote, which is when and roughly where a market sell actually goes out.
+    if (at && peak >= REAL_EXPAND && peak - lead >= REAL_GIVE) return { at: frame === "1m" ? at : point, why: "turned" };
     if (lead <= -FLIP) return { at: point, why: "flipped" };
   }
   return null;
@@ -301,29 +349,38 @@ function mustFlat(now: number, cut: SessionCut): boolean {
   return clock.minutes >= cut.flat;
 }
 
+/** Both series on the union of their times (exact value or linear interpolation; nothing outside a
+ *  series' range). Inputs are sorted by time, so this is one merge pass: O(n), not O(n²). */
 function align(ce: Point[], pe: Point[]): Quote[] {
   if (!ce.length || !pe.length) return [];
-  const times = [...new Set([...ce.map((point) => point.t), ...pe.map((point) => point.t)])].sort((a, b) => a - b);
   const out: Quote[] = [];
-  for (const t of times) {
-    const call = valueAt(ce, t);
-    const put = valueAt(pe, t);
+  let i = 0;
+  let j = 0;
+  let a = 0;
+  let b = 0;
+  while (i < ce.length || j < pe.length) {
+    const ti = i < ce.length ? ce[i]!.t : Number.POSITIVE_INFINITY;
+    const tj = j < pe.length ? pe[j]!.t : Number.POSITIVE_INFINITY;
+    const t = Math.min(ti, tj);
+    if (ti === t) i += 1;
+    if (tj === t) j += 1;
+    while (a + 1 < ce.length && ce[a + 1]!.t <= t) a += 1;
+    while (b + 1 < pe.length && pe[b + 1]!.t <= t) b += 1;
+    const call = interp(ce, a, t);
+    const put = interp(pe, b, t);
     if (call == null || put == null) continue;
     out.push({ t, ce: call, pe: put });
   }
   return out;
 }
 
-function valueAt(points: Point[], t: number): number | null {
-  const first = points[0];
-  const last = points[points.length - 1];
-  if (!first || !last || t < first.t || t > last.t) return null;
-  for (let i = 0; i < points.length; i++) {
-    const point = points[i]!;
-    if (point.t === t) return point.price;
-    const next = points[i + 1];
-    if (next && point.t < t && t < next.t) return lerp(point.t, point.price, next.t, next.price, t);
-  }
+/** Value of a sorted series at t, given k = last index with points[k].t <= t (or 0). */
+function interp(points: Point[], k: number, t: number): number | null {
+  const point = points[k]!;
+  if (t < points[0]!.t || t > points[points.length - 1]!.t) return null;
+  if (point.t === t) return point.price;
+  const next = points[k + 1];
+  if (next && point.t < t && t < next.t) return lerp(point.t, point.price, next.t, next.price, t);
   return null;
 }
 
@@ -390,20 +447,19 @@ function segmentHit(call: WaveLeg, a0: Point, a1: Point, put: WaveLeg, b0: Point
  *  close, so the fallback point is placed at the last second of that minute. */
 function liveSamples(leg: WaveLeg, now: number): Point[] {
   const forming = Math.floor(now / 60_000) * 60_000;
-  const day = istDay(now);
+  const inDay = todaySession(now);
   const map = new Map<number, number>();
   for (const bar of leg.bars) {
-    if (!(bar.c > 0) || !inCashSession(bar.t) || istDay(bar.t) !== day) continue;
+    if (!(bar.c > 0) || !inDay(bar.t)) continue;
     const closeT = bar.t + 59_000;
     if (closeT >= forming || closeT > now) continue;
     map.set(closeT, bar.c);
   }
   for (const print of leg.prints ?? []) {
-    if (!(print.c > 0) || print.t > now || !inCashSession(print.t)) continue;
-    if (istDay(print.t) !== day) continue;
+    if (!(print.c > 0) || print.t > now || !inDay(print.t)) continue;
     map.set(print.t, print.c);
   }
-  if (leg.ltp > 0 && inCashSession(now) && istDay(now) === day) {
+  if (leg.ltp > 0 && inDay(now)) {
     map.set(Math.floor(now / 1000) * 1000, leg.ltp);
   }
   const points = despike(
@@ -463,15 +519,71 @@ function liveHits(call: WaveLeg, cePts: Point[], put: WaveLeg, pePts: Point[]): 
   return hits;
 }
 
+/** "close": a cross is two candle closes on opposite sides (what the chart shows). The entry is the
+ *  first close, within maxWaitBars of the crossing close, where the new leg has stayed ahead for
+ *  confirmBars closes and leads by max(minGap, minGapPct% of premium). Stamped at that close. */
+function closeHits(call: WaveLeg, cePts: Point[], put: WaveLeg, pePts: Point[], tune: CrossTune): Hit[] {
+  if (call.contract.strike !== put.contract.strike) return [];
+  const quotes = align(cePts, pePts);
+  const hits: Hit[] = [];
+  let pending: { side: "CE" | "PE"; ceDelta: number; peDelta: number; index: number } | null = null;
+  for (let i = 1; i < quotes.length; i++) {
+    const prev = quotes[i - 1]!;
+    const cur = quotes[i]!;
+    if (cur.t - prev.t > GAP_MS) {
+      pending = null;
+      continue;
+    }
+    const dPrev = prev.ce - prev.pe;
+    const dCur = cur.ce - cur.pe;
+    if (dPrev * dCur < 0) {
+      const ceDelta = cur.ce - prev.ce;
+      const peDelta = cur.pe - prev.pe;
+      const buyPut = ceDelta < 0 && peDelta > 0;
+      const buyCall = ceDelta > 0 && peDelta < 0;
+      pending = buyPut ? { side: "PE", ceDelta, peDelta, index: i } : buyCall ? { side: "CE", ceDelta, peDelta, index: i } : null;
+    }
+    if (!pending) continue;
+    const lead = pending.side === "CE" ? dCur : -dCur;
+    if (lead <= 0) {
+      pending = null;
+      continue;
+    }
+    const bars = i - pending.index + 1;
+    const need = Math.max(tune.minGap, (tune.minGapPct / 100) * ((cur.ce + cur.pe) / 2));
+    if (bars >= tune.confirmBars && lead >= need) {
+      hits.push({
+        id: `close|${call.contract.securityId}|${put.contract.securityId}|${cur.t}`,
+        t: cur.t,
+        ceId: call.contract.securityId,
+        peId: put.contract.securityId,
+        ceStrike: call.contract.strike,
+        peStrike: put.contract.strike,
+        ce: cur.ce,
+        pe: cur.pe,
+        ceDelta: pending.ceDelta,
+        peDelta: pending.peDelta,
+        crossT: quotes[pending.index]!.t,
+      });
+      pending = null;
+    } else if (bars >= tune.maxWaitBars) {
+      pending = null;
+    }
+  }
+  return hits;
+}
+
 function samplesOf(leg: WaveLeg, now: number, frame: CrossFrame = "1m"): Point[] {
   if (frame === "live") return liveSamples(leg, now);
+  // Bars are keyed by minute start but hold the minute's last price. "close" stamps them at the close
+  // (start + 60 s), which is the first moment the desk can know them.
+  const shift = frame === "close" ? MINUTE : 0;
   const forming = Math.floor(now / 60_000) * 60_000;
-  const day = istDay(now);
+  const inDay = todaySession(now);
   const map = new Map<number, number>();
   for (const bar of leg.bars) {
-    if (!(bar.c > 0) || bar.t >= forming || !inCashSession(bar.t)) continue;
-    if (istDay(bar.t) !== day) continue;
-    map.set(bar.t, bar.c);
+    if (!(bar.c > 0) || bar.t >= forming || !inDay(bar.t)) continue;
+    map.set(bar.t + shift, bar.c);
   }
   const points = despike(
     [...map.entries()]
@@ -483,12 +595,19 @@ function samplesOf(leg: WaveLeg, now: number, frame: CrossFrame = "1m"): Point[]
   return points.filter((point) => point.t >= end - 7 * 60 * 60 * 1000);
 }
 
-function istDay(ts: number): string {
-  const d = new Date(ts + (5 * 60 + 30) * 60 * 1000);
-  const y = d.getUTCFullYear();
-  const m = String(d.getUTCMonth() + 1).padStart(2, "0");
-  const day = String(d.getUTCDate()).padStart(2, "0");
-  return `${y}-${m}-${day}`;
+/** Same as day-tape inCashSession(t) plus "t is on now's IST date", without a Date per point. */
+function todaySession(now: number): (t: number) => boolean {
+  if (!inCashSessionDay(now)) return () => false;
+  const IST = (5 * 60 + 30) * 60_000;
+  const dayStart = Math.floor((now + IST) / 86_400_000) * 86_400_000 - IST;
+  const lo = dayStart + (9 * 60 + 15) * 60_000;
+  const hi = dayStart + (15 * 60 + 31) * 60_000;
+  return (t) => t >= lo && t < hi;
+}
+
+function inCashSessionDay(now: number): boolean {
+  const weekday = istClock(new Date(now)).weekday;
+  return weekday !== 0 && weekday !== 6;
 }
 
 /** A print that leaves and comes straight back is not a price. The vertical line at 11:20 was one of these. */
