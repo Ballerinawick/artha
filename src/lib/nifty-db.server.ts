@@ -105,3 +105,28 @@ export async function niftyQuery<T>(text: string, params: unknown[] = []): Promi
   const result = await pool().query(text, params);
   return result.rows as T[];
 }
+
+const lockRef = globalThis as typeof globalThis & { __niftyLockPool__?: Pool };
+
+/** Desk-lock heartbeats get their own single connection, so they never wait behind tick inserts,
+ *  book saves or page reads on the shared 3-connection pool (a queued heartbeat that waited more than
+ *  connectionTimeoutMillis failed, and the desk paused live orders although nobody else held the lock). */
+export async function lockQuery<T>(text: string, params: unknown[] = []): Promise<T[]> {
+  await niftyReady();
+  if (!lockRef.__niftyLockPool__) {
+    const next = new Pool({
+      connectionString: databaseUrl(),
+      ssl: { rejectUnauthorized: false },
+      max: 1,
+      connectionTimeoutMillis: 5000,
+      query_timeout: 5000,
+      idleTimeoutMillis: 60_000,
+    });
+    next.on("error", () => {
+      // The next heartbeat opens a new connection.
+    });
+    lockRef.__niftyLockPool__ = next;
+  }
+  const result = await lockRef.__niftyLockPool__.query(text, params);
+  return result.rows as T[];
+}

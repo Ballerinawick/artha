@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { EMPTY_BOOK, type BookSnap, type CrossTrade } from "./cross-math.ts";
 import {
+  lockAfterBeat,
+  pauseReason,
   deskHoldings,
   exitTag,
   gateOrder,
@@ -182,4 +184,23 @@ test("intents carry the paper time of their side", () => {
   const closed = { ...open, status: "closed" as const, exitTs: 5000 };
   assert.equal(orderIntents(EMPTY_BOOK, book([open]), "NIFTY")[0]?.ts, 1000);
   assert.equal(orderIntents(book([open]), book([closed]), "NIFTY")[0]?.ts, 5000);
+});
+
+test("desk lock: a held beat holds, a busy beat (another owner) drops at once", () => {
+  assert.equal(lockAfterBeat(false, "held", 1000, 1000, 12_000), true);
+  assert.equal(lockAfterBeat(true, "busy", 1000, 900, 12_000), false);
+});
+
+test("desk lock: a failed beat keeps a lock we had, only inside the grace window", () => {
+  // Last good beat at t=0. The row lapses for others at 20 s, so a 12 s grace is always safe.
+  assert.equal(lockAfterBeat(true, "error", 5_000, 0, 12_000), true);
+  assert.equal(lockAfterBeat(true, "error", 12_000, 0, 12_000), false);
+  assert.equal(lockAfterBeat(false, "error", 1_000, 0, 12_000), false);
+});
+
+test("pause reason names the real cause, not always the lock", () => {
+  assert.equal(pauseReason({ lock: true, synced: false, live: true }), "Dhan order list not read yet");
+  assert.equal(pauseReason({ lock: false, synced: true, live: true, state: "busy" }), "desk lock held by another process");
+  assert.equal(pauseReason({ lock: false, synced: true, live: true, state: "error" }), "desk lock heartbeat failing");
+  assert.equal(pauseReason({ lock: true, synced: true, live: false }), "ARTHA_LIVE is not 1");
 });
