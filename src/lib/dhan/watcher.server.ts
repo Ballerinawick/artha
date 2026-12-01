@@ -33,6 +33,7 @@ import { loadNiftyBook, type NiftyBook } from "./nifty";
 import { keepTwoDays } from "./session-api";
 import { deskPhase, msUntilSession, ordersAllowed, SERVER_CUT, type DeskPhase } from "./session-clock";
 import { parseFeed, type FeedTick } from "./ticks";
+import { observeOrders, recordTick } from "./tick-history.server";
 import { contractIsLive } from "./week";
 
 setDefaultResultOrder("ipv4first");
@@ -510,6 +511,8 @@ function onTicks(ticks: FeedTick[], runs: Run[], env: DhanEnv) {
         strike: leg.strike,
         ltp: tick.ltp,
       });
+      // Chart history: memory only, never throws, written later on its own connection.
+      recordTick(run.symbol, leg.contract.securityId, leg.kind, leg.strike, ts, tick.ltp);
     }
   }
   if (tickBuf.length > 5000) tickBuf.splice(0, tickBuf.length - 5000);
@@ -865,6 +868,7 @@ async function reconcileOnce(env: DhanEnv, why: string): Promise<void> {
   const token = await mintAccessToken(env);
   const creds = { clientId: env.clientId, accessToken: token };
   const [orders, rows] = await Promise.all([brokerOrders(creds), brokerPositions(creds)]);
+  observeOrders(orders); // chart history of fills: memory only, never throws
   const desk = deskHoldings(orders);
   const touched = new Set<string>();
   for (const run of activeRuns) {

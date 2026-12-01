@@ -1,5 +1,5 @@
 import { Link, useNavigate, useRouterState } from "@tanstack/react-router";
-import { ArrowLeftRight, ChartNoAxesCombined, Landmark, LineChart, Wallet } from "lucide-react";
+import { ArrowLeftRight, ChartNoAxesCombined, CircleDot, Landmark, LineChart, Wallet } from "lucide-react";
 import type { ReactNode } from "react";
 import { useAltEngine } from "@/lib/dhan/use-alt-engine";
 import { useDhanSession } from "@/lib/dhan/session";
@@ -11,6 +11,7 @@ const LINKS = [
   { to: "/stocks", label: "Stocks", icon: LineChart },
   { to: "/desk", label: "Desk", icon: Wallet },
   { to: "/position", label: "Position", icon: ArrowLeftRight },
+  { to: "/circles", label: "Circles", icon: CircleDot },
 ] as const;
 
 export function ChartNeedsBrowser() {
@@ -71,7 +72,7 @@ export function DeskShell({ children }: { children: ReactNode }) {
         className="fixed inset-x-0 bottom-0 z-40 border-t border-border bg-bg pb-safe sm:hidden"
         aria-label="Sections"
       >
-        <div className="grid grid-cols-5">
+        <div className="grid grid-cols-6">
           {LINKS.map((l) => {
             const Icon = l.icon;
             const on = path === l.to;

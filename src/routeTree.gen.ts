@@ -11,6 +11,7 @@
 import { Route as rootRouteImport } from './routes/__root'
 import { Route as IndexRouteImport } from './routes/index'
 import { Route as BankRouteImport } from './routes/bank'
+import { Route as CirclesRouteImport } from './routes/circles'
 import { Route as DeskRouteImport } from './routes/desk'
 import { Route as PositionRouteImport } from './routes/position'
 import { Route as SignalsRouteImport } from './routes/signals'
@@ -25,6 +26,11 @@ const IndexRoute = IndexRouteImport.update({
 const BankRoute = BankRouteImport.update({
   id: '/bank',
   path: '/bank',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const CirclesRoute = CirclesRouteImport.update({
+  id: '/circles',
+  path: '/circles',
   getParentRoute: () => rootRouteImport,
 } as any)
 const DeskRoute = DeskRouteImport.update({
@@ -56,6 +62,7 @@ const StockSymbolRoute = StockSymbolRouteImport.update({
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
   '/bank': typeof BankRoute
+  '/circles': typeof CirclesRoute
   '/desk': typeof DeskRoute
   '/position': typeof PositionRoute
   '/signals': typeof SignalsRoute
@@ -65,6 +72,7 @@ export interface FileRoutesByFullPath {
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
   '/bank': typeof BankRoute
+  '/circles': typeof CirclesRoute
   '/desk': typeof DeskRoute
   '/position': typeof PositionRoute
   '/signals': typeof SignalsRoute
@@ -75,6 +83,7 @@ export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/': typeof IndexRoute
   '/bank': typeof BankRoute
+  '/circles': typeof CirclesRoute
   '/desk': typeof DeskRoute
   '/position': typeof PositionRoute
   '/signals': typeof SignalsRoute
@@ -86,6 +95,7 @@ export interface FileRouteTypes {
   fullPaths:
     | '/'
     | '/bank'
+    | '/circles'
     | '/desk'
     | '/position'
     | '/signals'
@@ -95,6 +105,7 @@ export interface FileRouteTypes {
   to:
     | '/'
     | '/bank'
+    | '/circles'
     | '/desk'
     | '/position'
     | '/signals'
@@ -104,6 +115,7 @@ export interface FileRouteTypes {
     | '__root__'
     | '/'
     | '/bank'
+    | '/circles'
     | '/desk'
     | '/position'
     | '/signals'
@@ -114,6 +126,7 @@ export interface FileRouteTypes {
 export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
   BankRoute: typeof BankRoute
+  CirclesRoute: typeof CirclesRoute
   DeskRoute: typeof DeskRoute
   PositionRoute: typeof PositionRoute
   SignalsRoute: typeof SignalsRoute
@@ -135,6 +148,13 @@ declare module '@tanstack/react-router' {
       path: '/bank'
       fullPath: '/bank'
       preLoaderRoute: typeof BankRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/circles': {
+      id: '/circles'
+      path: '/circles'
+      fullPath: '/circles'
+      preLoaderRoute: typeof CirclesRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/desk': {
@@ -178,6 +198,7 @@ declare module '@tanstack/react-router' {
 const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
   BankRoute: BankRoute,
+  CirclesRoute: CirclesRoute,
   DeskRoute: DeskRoute,
   PositionRoute: PositionRoute,
   SignalsRoute: SignalsRoute,
