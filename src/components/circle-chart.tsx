@@ -8,7 +8,14 @@ import { cn } from "@/lib/utils";
  *  zoomed in), every circle, the paper trades and the real Dhan fills. It never sends anything. */
 
 type Win = { t0: number; t1: number };
+type YWin = { lo: number; hi: number };
 type Pt = { t: number; v: number };
+type Tf = "1s" | "1m" | "5m" | "15m";
+const TFS: Tf[] = ["1s", "1m", "5m", "15m"];
+/** Bid/ask waves: two greens for the CE, two reds for the PE, apart from the close lines. */
+const WAVE = { ceBid: "#8fe3b0", ceAsk: "#1f7a4a", peBid: "#f3a59b", peAsk: "#a3271c" } as const;
+/** Smallest time window the zoom allows. */
+const MIN_SPAN = 2 * 60_000;
 
 const MINUTE = 60_000;
 const SECONDS_SPAN = 2 * 60 * 60_000;
@@ -51,7 +58,10 @@ function mergeLegs(have: TapeLeg[], next: TapeLeg[], keepPx: boolean): TapeLeg[]
     for (const row of leg.minutes) {
       const i = at.get(row.t);
       if (i == null) cur.minutes.push(row);
-      else cur.minutes[i] = { ...row, px: row.px ?? (keepPx ? cur.minutes[i]!.px : null) };
+      else {
+        const old = cur.minutes[i]!;
+        cur.minutes[i] = { ...row, px: row.px ?? (keepPx ? old.px : null), bid: row.bid ?? (keepPx ? old.bid : null), ask: row.ask ?? (keepPx ? old.ask : null) };
+      }
     }
     cur.minutes.sort((a, b) => a.t - b.t);
   }
@@ -59,12 +69,14 @@ function mergeLegs(have: TapeLeg[], next: TapeLeg[], keepPx: boolean): TapeLeg[]
 }
 
 export function CircleChart() {
-  const [symbol, setSymbol] = useState<string>("BANKNIFTY");
+  const [symbol, setSymbol] = useState<string>("NIFTY");
   const [tradeFilter, setTradeFilter] = useState<string>("ALL");
   const [day, setDay] = useState(istDay());
   const [data, setData] = useState<CircleDay | null>(null);
   const [legs, setLegs] = useState<TapeLeg[]>([]);
   const [win, setWin] = useState<Win | null>(null);
+  const [yWin, setYWin] = useState<YWin | null>(null);
+  const [tf, setTf] = useState<Tf>("1m");
   const [error, setError] = useState("");
   const [hover, setHover] = useState<number | null>(null);
   const [showReplay, setShowReplay] = useState(true);
@@ -97,6 +109,7 @@ export function CircleChart() {
     setLegs([]);
     setData(null);
     setWin(null);
+    setYWin(null);
     setError("");
     const tick = async () => {
       if (stop) return;
@@ -155,17 +168,21 @@ export function CircleChart() {
     // The replay sees closes only, so it never depends on what is zoomed in.
     const closes = legs.map((leg) => ({ ...leg, minutes: leg.minutes.map((row) => ({ t: row.t, close: row.close })) }));
     const until = today ? data.serverNow : undefined;
-    const { book, steps } = replayDay(closes, { lot: data.lot || 1, expiry: data.expiry, tune: data.tune, until });
-    const circles = circlesOf(closes, steps, data.tune, book.trades);
+    const local = replayDay(closes, { lot: data.lot || 1, expiry: data.expiry, tune: data.tune, until, cut: data.cut });
+    const steps = local.steps;
+    // Trades: the server's replay (every stored 1 s price, so the exit watcher sees what it saw live);
+    // the closes-only replay here is the fallback.
+    const book = data.replay ? { ...local.book, trades: data.replay.trades } : local.book;
+    const circles = circlesOf(closes, steps, data.tune, book.trades, data.cut);
     const checks = checkTrades(data.paper, circles, book.trades, data.fills);
-    return { book, steps, circles, checks };
+    return { book, steps, circles, checks, server: !!data.replay };
   }, [closesKey, data]);
 
   const steps = model?.steps ?? [];
   // Fixed time axis: the whole session, 09:15 to 15:30 IST. Today's future stays empty.
   const full: Win = { t0: dayStart(day) + (9 * 60 + 15) * MINUTE, t1: dayStart(day) + (15 * 60 + 30) * MINUTE };
   const view = win ?? full;
-  const symbols = data?.symbols?.length ? data.symbols : ["NIFTY", "BANKNIFTY"];
+  const symbols = data?.symbols?.length ? data.symbols : ["NIFTY"];
 
   const byId = useMemo(() => new Map(legs.map((leg) => [leg.securityId, leg])), [legs]);
   // Lines only: circles, trades and checks always come from the desk replay above.
@@ -174,7 +191,17 @@ export function CircleChart() {
     const closes = legs.map((leg) => ({ ...leg, minutes: leg.minutes.map((row) => ({ t: row.t, close: row.close })) }));
     return marketSteps(closes, STRIKE_OFFSET[strikeView], today ? data.serverNow : undefined);
   }, [strikeView, steps, closesKey, data]);
-  const lines = useMemo(() => buildLines(drawSteps, byId, view), [drawSteps, byId, view.t0, view.t1]);
+  const lines = useMemo(() => {
+    const out = buildLines(drawSteps, byId, view);
+    if (tf === "5m" || tf === "15m") {
+      const ms = (tf === "5m" ? 5 : 15) * MINUTE;
+      const open = dayStart(day) + (9 * 60 + 15) * MINUTE;
+      return { ...out, ce: resample(out.ce, ms, open), pe: resample(out.pe, ms, open), ceSec: [], peSec: [], waves: emptyWaves() };
+    }
+    return out;
+  }, [drawSteps, byId, view.t0, view.t1, tf, day]);
+  const secOn = tf === "1s" || tf === "1m";
+  const secMissing = tf === "1s" && view.t1 - view.t0 > SECONDS_SPAN;
   // Live tail: the forming minute's last price of the pair on screen, drawn at the server's "now".
   const tail = useMemo(() => {
     const lastStep = drawSteps[drawSteps.length - 1];
@@ -192,7 +219,8 @@ export function CircleChart() {
   const markLabel = strikeView === "desk" ? "ATM" : strikeView === "atm" ? "Market ATM" : strikeView === "lower" ? "ATM−1" : "ATM+1";
 
   const tailPts: Pt[] = tail ? [...(tail.ce != null ? [{ t: tail.t, v: tail.ce }] : []), ...(tail.pe != null ? [{ t: tail.t, v: tail.pe }] : [])] : [];
-  const visible = [...lines.ce, ...lines.pe, ...lines.ceSec, ...lines.peSec, tailPts].flat().filter((p) => p.t >= view.t0 && p.t <= view.t1);
+  const wavePts = [...lines.waves.ceBid, ...lines.waves.ceAsk, ...lines.waves.peBid, ...lines.waves.peAsk];
+  const visible = [...lines.ce, ...lines.pe, ...(secOn ? [...lines.ceSec, ...lines.peSec] : []), ...wavePts, tailPts].flat().filter((p) => p.t >= view.t0 && p.t <= view.t1);
   const fills = (data?.fills ?? []).filter((f) => f.avgPrice != null && (f.fillTs ?? f.seenTs) != null);
   const paper = data?.paper ?? [];
   const yVals = [
@@ -202,8 +230,9 @@ export function CircleChart() {
   const lo = yVals.length ? Math.min(...yVals) : 0;
   const hi = yVals.length ? Math.max(...yVals) : 1;
   const padY = Math.max(1, (hi - lo) * 0.08);
-  const y0 = lo - padY;
-  const y1 = hi + padY;
+  // Manual y range (axis drag / vertical pan) wins over the automatic one until Reset.
+  const y0 = yWin ? yWin.lo : lo - padY;
+  const y1 = yWin ? yWin.hi : hi + padY;
   const plotW = width - PAD.l - PAD.r;
   const plotH = H - PAD.t - PAD.b;
   const x = (t: number) => PAD.l + ((t - view.t0) / (view.t1 - view.t0)) * plotW;
@@ -211,11 +240,135 @@ export function CircleChart() {
   const path = (seg: Pt[]) => seg.filter((p) => p.t >= view.t0 - 5 * MINUTE && p.t <= view.t1 + 5 * MINUTE).map((p, i) => `${i ? "L" : "M"}${x(p.t).toFixed(1)},${y(p.v).toFixed(1)}`).join("");
 
   const circles = strikeView === "desk" ? (model?.circles ?? []).filter((c) => c.t >= view.t0 && c.t <= view.t1) : [];
+  const right = width - PAD.r;
+  const markText = new Set(
+    [...placeLabels(lines.strikeMarks.filter((m) => m.label), (m) => ({ x: x(m.t) + 4, y: 0, w: `${markLabel} ${m.strike}`.length * 6 + 8, h: 12 }))].map((m) => m.t),
+  );
+  const circleText = new Set(
+    [...placeLabels(
+      [...circles].sort((a, b) => a.t - b.t).filter((c) => c.status === "entered" || c.status === "confirmed"),
+      (c) => {
+        // Phone width: marks only (tap a circle for its details); the text would cover the lines.
+        if (width < 640) return null;
+        const w = `${clock(c.t)} ${c.strike} CE/PE ${c.price.toFixed(2)}`.length * 5.8;
+        const cx = x(c.t);
+        return { x: cx + 150 > right ? cx - 9 - w : cx + 9, y: y(c.price) - 19, w, h: 12 };
+      },
+    )].map((c) => c.id),
+  );
   const replay = model?.book.trades ?? [];
   const hoverStep = hover == null ? null : nearestStep(steps, hover);
 
   function zoomTo(t0: number, t1: number) {
-    setWin({ t0: Math.max(full.t0, t0), t1: Math.min(full.t1 + 30 * MINUTE, t1) });
+    const lo = full.t0;
+    const hiT = full.t1 + 30 * MINUTE;
+    let span = Math.min(hiT - lo, Math.max(MIN_SPAN, t1 - t0));
+    let a = t0 + (t1 - t0 - span) / 2;
+    if (a < lo) a = lo;
+    if (a + span > hiT) a = hiT - span;
+    span = Math.min(span, hiT - a);
+    setWin({ t0: a, t1: a + span });
+  }
+  function resetView() {
+    setWin(null);
+    setYWin(null);
+  }
+
+  // Gestures: wheel / pinch zoom time, drag pans (time and price), drag on the price axis stretches
+  // prices, drag on the time axis stretches time. Reset puts both back.
+  const svgRef = useRef<SVGSVGElement>(null);
+  const hasData = data != null;
+  const geo = useRef({ view, y0, y1, plotW, plotH, zoomTo, setYWin });
+  geo.current = { view, y0, y1, plotW, plotH, zoomTo, setYWin };
+  const pointers = useRef(new Map<number, { x: number; y: number }>());
+  const gesture = useRef<null | { mode: "pan" | "x" | "y" | "pinch"; x: number; y: number; view: Win; y0: number; y1: number; dist: number; mid: number; moved: boolean }>(null);
+  useEffect(() => {
+    const node = svgRef.current;
+    if (!node) return;
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const g = geo.current;
+      const rect = node.getBoundingClientRect();
+      const px = e.clientX - rect.left;
+      const factor = Math.exp(Math.max(-0.5, Math.min(0.5, e.deltaY * 0.0015)));
+      if (px < PAD.l) {
+        const mid = (g.y0 + g.y1) / 2;
+        const half = ((g.y1 - g.y0) / 2) * factor;
+        g.setYWin({ lo: mid - half, hi: mid + half });
+        return;
+      }
+      const at = g.view.t0 + ((px - PAD.l) / g.plotW) * (g.view.t1 - g.view.t0);
+      g.zoomTo(at - (at - g.view.t0) * factor, at + (g.view.t1 - at) * factor);
+    };
+    node.addEventListener("wheel", onWheel, { passive: false });
+    return () => node.removeEventListener("wheel", onWheel);
+  }, [hasData]);
+
+  function local(e: React.PointerEvent<SVGSVGElement>) {
+    const rect = e.currentTarget.getBoundingClientRect();
+    return { x: e.clientX - rect.left, y: e.clientY - rect.top };
+  }
+  function timeAt(px: number, v: Win = view) {
+    return v.t0 + ((px - PAD.l) / plotW) * (v.t1 - v.t0);
+  }
+  function onDown(e: React.PointerEvent<SVGSVGElement>) {
+    const p = local(e);
+    e.currentTarget.setPointerCapture(e.pointerId);
+    pointers.current.set(e.pointerId, p);
+    if (pointers.current.size === 2) {
+      const [a, b] = [...pointers.current.values()] as [{ x: number; y: number }, { x: number; y: number }];
+      gesture.current = { mode: "pinch", x: p.x, y: p.y, view, y0, y1, dist: Math.max(10, Math.abs(a.x - b.x)), mid: timeAt((a.x + b.x) / 2), moved: true };
+      return;
+    }
+    const mode = p.x < PAD.l ? "y" : p.y > PAD.t + plotH ? "x" : "pan";
+    gesture.current = { mode, x: p.x, y: p.y, view, y0, y1, dist: 0, mid: 0, moved: false };
+  }
+  function onMove(e: React.PointerEvent<SVGSVGElement>) {
+    const p = local(e);
+    if (pointers.current.has(e.pointerId)) pointers.current.set(e.pointerId, p);
+    const g = gesture.current;
+    if (!g) {
+      if (p.x < PAD.l || p.x > width - PAD.r) return setHover(null);
+      return setHover(timeAt(p.x));
+    }
+    const dx = p.x - g.x;
+    const dy = p.y - g.y;
+    if (Math.abs(dx) + Math.abs(dy) > 4) g.moved = true;
+    if (!g.moved) return;
+    const span = g.view.t1 - g.view.t0;
+    if (g.mode === "pinch" && pointers.current.size >= 2) {
+      const [a, b] = [...pointers.current.values()] as [{ x: number; y: number }, { x: number; y: number }];
+      const ratio = g.dist / Math.max(10, Math.abs(a.x - b.x));
+      const next = span * ratio;
+      const frac = (g.mid - g.view.t0) / span;
+      zoomTo(g.mid - next * frac, g.mid + next * (1 - frac));
+    } else if (g.mode === "pan") {
+      const dt = (-dx / plotW) * span;
+      zoomTo(g.view.t0 + dt, g.view.t1 + dt);
+      if (Math.abs(dy) > 6 || yWin) {
+        const dv = (dy / plotH) * (g.y1 - g.y0);
+        setYWin({ lo: g.y0 + dv, hi: g.y1 + dv });
+      }
+    } else if (g.mode === "x") {
+      const next = span * Math.exp(-dx / 160);
+      const mid = (g.view.t0 + g.view.t1) / 2;
+      zoomTo(mid - next / 2, mid + next / 2);
+    } else if (g.mode === "y") {
+      const mid = (g.y0 + g.y1) / 2;
+      const half = ((g.y1 - g.y0) / 2) * Math.exp(dy / 160);
+      setYWin({ lo: mid - half, hi: mid + half });
+    }
+  }
+  function onUp(e: React.PointerEvent<SVGSVGElement>) {
+    const p = local(e);
+    pointers.current.delete(e.pointerId);
+    const g = gesture.current;
+    if (g && !g.moved && g.mode === "pan" && p.x >= PAD.l && p.x <= width - PAD.r) setHover(timeAt(p.x)); // a tap shows the values
+    if (pointers.current.size === 0) gesture.current = null;
+    else if (g?.mode === "pinch") {
+      const [rest] = [...pointers.current.values()] as [{ x: number; y: number }];
+      gesture.current = { mode: "pan", x: rest.x, y: rest.y, view, y0, y1, dist: 0, mid: 0, moved: true };
+    }
   }
   function zoomSpan(span: number) {
     const end = today ? full.t1 : view.t1;
@@ -235,7 +388,6 @@ export function CircleChart() {
         {symbols.map((s) => (
           <button key={s} type="button" onClick={() => setSymbol(s)} className={cn("h-9 rounded-full px-4 text-sm", s === symbol ? "bg-accent text-accent-fg" : "text-muted shadow-[var(--shadow-border)] hover:text-fg")}>
             {symbolLabel(s)}
-            {data?.notTraded?.includes(s) ? <span className="ml-1 text-[10px] opacity-70">not traded</span> : null}
           </button>
         ))}
         <select value={day} onChange={(e) => setDay(e.target.value)} className="h-9 rounded-full bg-surface px-3 text-sm shadow-[var(--shadow-border)]">
@@ -247,11 +399,19 @@ export function CircleChart() {
           ))}
         </select>
         <div className="flex items-center gap-1">
-          <ZoomButton onClick={() => setWin(null)} on={!win}>Day</ZoomButton>
+          <ZoomButton onClick={resetView} on={!win && !yWin}>Day</ZoomButton>
           <ZoomButton onClick={() => zoomSpan(60 * MINUTE)}>1h</ZoomButton>
           <ZoomButton onClick={() => zoomSpan(30 * MINUTE)}>30m</ZoomButton>
           <ZoomButton onClick={() => shift(-1)}>◀</ZoomButton>
           <ZoomButton onClick={() => shift(1)}>▶</ZoomButton>
+          <ZoomButton onClick={resetView}>Reset</ZoomButton>
+        </div>
+        <div className="flex items-center gap-1" role="group" aria-label="Timeframe">
+          {TFS.map((t) => (
+            <ZoomButton key={t} onClick={() => setTf(t)} on={tf === t}>
+              {t === "1s" ? "1s/tick" : t}
+            </ZoomButton>
+          ))}
         </div>
         <label className="flex items-center gap-1.5 text-xs text-muted">
           <input type="checkbox" checked={showReplay} onChange={(e) => setShowReplay(e.target.checked)} />
@@ -269,9 +429,7 @@ export function CircleChart() {
           <option value="higher">One strike higher (CE OTM / PE ITM)</option>
         </select>
         {today ? <span className="rounded-full bg-surface-2 px-2.5 py-1 text-xs text-up">Live · every 5 s</span> : null}
-        {data?.notTraded?.includes(symbol) ? (
-          <span className="rounded-full bg-surface-2 px-2.5 py-1 text-xs text-warn">{symbolLabel(symbol)} not traded (ARTHA_BANKNIFTY=1 to enable): chart and replay only</span>
-        ) : null}
+        {secMissing ? <span className="rounded-full bg-surface-2 px-2.5 py-1 text-xs text-warn">1 s needs a window of 2 h or less: zoom in</span> : null}
       </div>
 
       <div ref={box} className="relative rounded-lg bg-surface shadow-[var(--shadow-border)]">
@@ -282,17 +440,25 @@ export function CircleChart() {
         ) : null}
         {data ? (
           <svg
+            ref={svgRef}
             width={width}
             height={H}
-            className="block touch-none select-none"
-            onPointerMove={(e) => {
-              const rect = e.currentTarget.getBoundingClientRect();
-              const px = e.clientX - rect.left;
-              if (px < PAD.l || px > width - PAD.r) return setHover(null);
-              setHover(view.t0 + ((px - PAD.l) / plotW) * (view.t1 - view.t0));
+            className="block cursor-grab touch-none select-none active:cursor-grabbing"
+            data-testid="circle-svg"
+            onPointerDown={onDown}
+            onPointerMove={onMove}
+            onPointerUp={onUp}
+            onPointerCancel={onUp}
+            onPointerLeave={(e) => {
+              // Touch: the values of a tap stay up after the finger lifts.
+              if (e.pointerType !== "mouse") return;
+              if (gesture.current) onUp(e);
+              else setHover(null);
             }}
-            onPointerLeave={() => setHover(null)}
           >
+            {/* Axis gutters: drag to stretch (price on the left, time at the bottom). */}
+            <rect x={0} y={PAD.t} width={PAD.l} height={plotH} fill="transparent" style={{ cursor: "ns-resize" }} />
+            <rect x={PAD.l} y={PAD.t + plotH} width={plotW} height={PAD.b} fill="transparent" style={{ cursor: "ew-resize" }} />
             <defs>
               <clipPath id="circle-plot">
                 <rect x={PAD.l} y={PAD.t} width={plotW} height={plotH} />
@@ -310,23 +476,24 @@ export function CircleChart() {
             <g clipPath="url(#circle-plot)">
               {showReplay
                 ? replay.map((t) => (
-                    <rect key={`r${t.id}`} x={x(t.entryTs)} y={PAD.t} width={Math.max(1, x(t.exitTs ?? view.t1) - x(t.entryTs))} height={plotH}
+                    <rect key={`r${t.id}`} x={x(t.entryTs)} y={PAD.t} width={Math.max(1, x(t.exitTs ?? (today && data ? Math.min(view.t1, data.serverNow) : view.t1)) - x(t.entryTs))} height={plotH}
                       fill={t.buy.type === "CE" ? "var(--color-up)" : "var(--color-down)"} fillOpacity="0.08" />
                   ))
                 : null}
               {lines.strikeMarks.map((m) => (
                 <g key={`s${m.t}`}>
                   {m.label ? <line x1={x(m.t)} x2={x(m.t)} y1={PAD.t} y2={PAD.t + plotH} stroke="var(--color-border-strong)" strokeDasharray="2 4" /> : null}
-                  {m.label ? <text x={x(m.t) + 4} y={PAD.t + 10} fontSize="10" fill="var(--color-muted)">{markLabel} {m.strike}</text> : null}
+                  {m.label && markText.has(m.t) ? <text x={x(m.t) + 4} y={PAD.t + 10} fontSize="10" fill="var(--color-muted)">{markLabel} {m.strike}</text> : null}
                   {!m.label ? <line x1={x(m.t)} x2={x(m.t)} y1={PAD.t + plotH - 6} y2={PAD.t + plotH} stroke="var(--color-border-strong)" /> : null}
                 </g>
               ))}
-              {lines.ceSec.map((seg, i) => <path key={`cs${i}`} d={path(seg)} stroke="var(--color-up)" strokeOpacity="0.45" strokeWidth="1" fill="none" />)}
-              {lines.peSec.map((seg, i) => <path key={`ps${i}`} d={path(seg)} stroke="var(--color-down)" strokeOpacity="0.45" strokeWidth="1" fill="none" />)}
+              {secOn ? lines.ceSec.map((seg, i) => <path key={`cs${i}`} d={path(seg)} stroke="var(--color-up)" strokeOpacity={tf === "1s" ? 1 : 0.45} strokeWidth={tf === "1s" ? 1.6 : 1} fill="none" />) : null}
+              {secOn ? lines.peSec.map((seg, i) => <path key={`ps${i}`} d={path(seg)} stroke="var(--color-down)" strokeOpacity={tf === "1s" ? 1 : 0.45} strokeWidth={tf === "1s" ? 1.6 : 1} fill="none" />) : null}
+              {(["ceBid", "ceAsk", "peBid", "peAsk"] as const).map((k) => lines.waves[k].map((seg, i) => <path key={`${k}${i}`} d={path(seg)} stroke={WAVE[k]} strokeWidth="1" strokeOpacity="0.9" fill="none" data-wave={k} />))}
               {lines.joins.ce.map(([a, b], i) => <line key={`cj${i}`} x1={x(a.t)} y1={y(a.v)} x2={x(b.t)} y2={y(b.v)} stroke="var(--color-up)" strokeOpacity="0.6" strokeWidth="1.2" strokeDasharray="3 2" />)}
               {lines.joins.pe.map(([a, b], i) => <line key={`pj${i}`} x1={x(a.t)} y1={y(a.v)} x2={x(b.t)} y2={y(b.v)} stroke="var(--color-down)" strokeOpacity="0.6" strokeWidth="1.2" strokeDasharray="3 2" />)}
-              {lines.ce.map((seg, i) => (seg.length > 1 ? <path key={`c${i}`} d={path(seg)} stroke="var(--color-up)" strokeWidth="1.8" fill="none" /> : <circle key={`c${i}`} cx={x(seg[0]!.t)} cy={y(seg[0]!.v)} r="2" fill="var(--color-up)" />))}
-              {lines.pe.map((seg, i) => (seg.length > 1 ? <path key={`p${i}`} d={path(seg)} stroke="var(--color-down)" strokeWidth="1.8" fill="none" /> : <circle key={`p${i}`} cx={x(seg[0]!.t)} cy={y(seg[0]!.v)} r="2" fill="var(--color-down)" />))}
+              {lines.ce.map((seg, i) => (seg.length > 1 ? <path key={`c${i}`} d={path(seg)} stroke="var(--color-up)" strokeWidth={tf === "1s" ? 0.8 : 1.8} strokeOpacity={tf === "1s" ? 0.5 : 1} fill="none" /> : <circle key={`c${i}`} cx={x(seg[0]!.t)} cy={y(seg[0]!.v)} r="2" fill="var(--color-up)" />))}
+              {lines.pe.map((seg, i) => (seg.length > 1 ? <path key={`p${i}`} d={path(seg)} stroke="var(--color-down)" strokeWidth={tf === "1s" ? 0.8 : 1.8} strokeOpacity={tf === "1s" ? 0.5 : 1} fill="none" /> : <circle key={`p${i}`} cx={x(seg[0]!.t)} cy={y(seg[0]!.v)} r="2" fill="var(--color-down)" />))}
               {tail ? (
                 <g>
                   {tail.ce != null && tail.from.ce != null ? <line x1={x(tail.from.t)} y1={y(tail.from.ce)} x2={x(tail.t)} y2={y(tail.ce)} stroke="var(--color-up)" strokeWidth="1.8" /> : null}
@@ -338,7 +505,7 @@ export function CircleChart() {
                   <line x1={x(tail.t)} x2={x(tail.t)} y1={PAD.t} y2={PAD.t + plotH} stroke="var(--color-border-strong)" strokeDasharray="1 3" />
                 </g>
               ) : null}
-              {circles.map((c) => <CircleMark key={c.id} c={c} x={x(c.t)} y={y(c.price)} right={width - PAD.r} />)}
+              {circles.map((c) => <CircleMark key={c.id} c={c} x={x(c.t)} y={y(c.price)} right={width - PAD.r} label={circleText.has(c.id)} />)}
               {paper.map((t) => (
                 <g key={`pt${t.id}`}>
                   <title>{`${t.kind} ${t.strike} · circle ${t.circleTs ? clock(t.circleTs) : "?"} · buy ${clock(t.entryTs)} @ ${money(t.entry)}${t.exitTs ? ` · sell ${clock(t.exitTs)} @ ${money(t.exit)}` : ""}`}</title>
@@ -370,7 +537,7 @@ export function CircleChart() {
         ) : null}
       </div>
 
-      <Legend tune={data?.tune} frame={data?.frame} history={data?.history} />
+      <Legend tune={data?.tune} frame={data?.frame} history={data?.history} cut={data?.cut} server={!!model?.server} />
 
       <TradesByCircle
         trades={data?.allTrades ?? []}
@@ -431,7 +598,27 @@ export function CircleChart() {
 }
 
 function symbolLabel(s: string): string {
-  return s === "NIFTY" ? "Nifty" : s === "BANKNIFTY" ? "Bank Nifty" : s;
+  return s === "NIFTY" ? "Nifty" : s === "BANKNIFTY" ? "Bank Nifty" : s === "BHARTIARTL" ? "Airtel" : s;
+}
+
+/** 5m / 15m: keep the last close of each bucket (buckets counted from 09:15). */
+function resample(segs: Pt[][], ms: number, open: number): Pt[][] {
+  return segs.map((seg) => {
+    const out: Pt[] = [];
+    let key = Number.NaN;
+    for (const p of seg) {
+      const k = Math.floor((p.t - open - 1) / ms);
+      if (k === key) out[out.length - 1] = p;
+      else out.push(p);
+      key = k;
+    }
+    return out;
+  });
+}
+
+type Waves = { ceBid: Pt[][]; ceAsk: Pt[][]; peBid: Pt[][]; peAsk: Pt[][] };
+function emptyWaves(): Waves {
+  return { ceBid: [], ceAsk: [], peBid: [], peAsk: [] };
 }
 
 /** Paper trades of the day, grouped by the circle (instrument, strike, circle time) that triggered them. */
@@ -456,7 +643,7 @@ function TradesByCircle(props: {
           ))}
         </select>
         <span className={cn("text-xs tabular-nums", total >= 0 ? "text-up" : "text-down")}>Closed P&L {signed(total, 0)}</span>
-        <span className="text-xs text-muted">Stocks are paper only.</span>
+        <span className="text-xs text-muted">Real orders only for instruments switched ON in Settings.</span>
       </div>
       {groups.length ? (
         <ul className="divide-y divide-border rounded-lg text-xs shadow-[var(--shadow-border)]">
@@ -496,25 +683,36 @@ function buildLines(steps: Step[], byId: Map<string, TapeLeg>, view: Win) {
   const { ce, pe, joins, marks } = atmLines(steps);
   const ceSec: Pt[][] = [];
   const peSec: Pt[][] = [];
+  const waves = emptyWaves();
   let last = "";
   for (const step of steps) {
     const key = `${step.ceId}|${step.peId}`;
     if (key !== last) {
-      ceSec.push([]);
-      peSec.push([]);
+      for (const out of [ceSec, peSec, waves.ceBid, waves.ceAsk, waves.peBid, waves.peAsk]) out.push([]);
       last = key;
     }
     const m = step.t - MINUTE;
     if (m < view.t0 - MINUTE || m > view.t1) continue;
-    for (const [id, out] of [[step.ceId, ceSec], [step.peId, peSec]] as const) {
-      const row = byId.get(id)?.minutes.find((r) => r.t === m);
-      if (!row?.px) continue;
-      row.px.forEach((v, i) => {
+    const put = (slots: (number | null)[] | null | undefined, out: Pt[][]) => {
+      if (!slots) return;
+      slots.forEach((v, i) => {
         if (v != null) out[out.length - 1]!.push({ t: m + (i + 1) * 1000, v });
       });
-    }
+    };
+    const ce = byId.get(step.ceId)?.minutes.find((r) => r.t === m);
+    const pe = byId.get(step.peId)?.minutes.find((r) => r.t === m);
+    put(ce?.px, ceSec);
+    put(pe?.px, peSec);
+    put(ce?.bid, waves.ceBid);
+    put(ce?.ask, waves.ceAsk);
+    put(pe?.bid, waves.peBid);
+    put(pe?.ask, waves.peAsk);
   }
-  return { ce, pe, ceSec, peSec, joins, strikeMarks: marks };
+  const keep = (segs: Pt[][]) => segs.filter((seg) => seg.length > 1);
+  return {
+    ce, pe, ceSec, peSec, joins, strikeMarks: marks,
+    waves: { ceBid: keep(waves.ceBid), ceAsk: keep(waves.ceAsk), peBid: keep(waves.peBid), peAsk: keep(waves.peAsk) },
+  };
 }
 
 function nearestStep(steps: Step[], t: number): Step | null {
@@ -550,13 +748,27 @@ function diamond(cx: number, cy: number): string {
   return `M${cx},${cy - s} L${cx + s},${cy} L${cx},${cy + s} L${cx - s},${cy} Z`;
 }
 
-function CircleMark({ c, x, y, right }: { c: Circle; x: number; y: number; right: number }) {
+/** Labels that would overlap an earlier one are left out (the mark stays; hover/tap still zooms). */
+function placeLabels<T>(items: T[], box: (item: T) => { x: number; y: number; w: number; h: number } | null): Set<T> {
+  const placed: { x: number; y: number; w: number; h: number }[] = [];
+  const shown = new Set<T>();
+  for (const item of items) {
+    const b = box(item);
+    if (!b) continue;
+    if (placed.some((p) => b.x < p.x + p.w && p.x < b.x + b.w && b.y < p.y + p.h && p.y < b.y + b.h)) continue;
+    placed.push(b);
+    shown.add(item);
+  }
+  return shown;
+}
+
+function CircleMark({ c, x, y, right, label = true }: { c: Circle; x: number; y: number; right: number; label?: boolean }) {
   const color = c.status === "entered" ? "var(--color-accent)" : c.status === "confirmed" ? "var(--color-warn)" : "var(--color-subtle)";
   const big = c.status === "entered" || c.status === "confirmed";
   return (
     <g>
       <circle cx={x} cy={y} r={big ? 7 : 4.5} fill="none" stroke={color} strokeWidth={big ? 2.2 : 1.4} />
-      {big ? (
+      {big && label ? (
         <text x={x + 150 > right ? x - 9 : x + 9} y={y - 9} textAnchor={x + 150 > right ? "end" : "start"} fontSize="10" fill="var(--color-fg)">
           {clock(c.t)} {c.strike} CE/PE {c.price.toFixed(2)}
         </text>
@@ -617,16 +829,26 @@ function CheckRow({ row, onPick }: { row: Check; onPick: () => void }) {
   );
 }
 
-function Legend({ tune, frame, history }: { tune?: CircleDay["tune"]; frame?: CircleDay["frame"]; history?: CircleDay["history"] }) {
+function Legend({ tune, frame, history, cut, server }: { tune?: CircleDay["tune"]; frame?: CircleDay["frame"]; history?: CircleDay["history"]; cut?: CircleDay["cut"]; server?: boolean }) {
+  const hhmm = (m: number) => `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
+  const exit = tune?.exit;
   return (
     <div className="flex flex-wrap gap-x-5 gap-y-1 text-xs text-muted">
       <span><span className="text-up">━</span> ATM CE close · <span className="text-down">━</span> ATM PE close (thin: 1 s, when zoomed to 2 h or less)</span>
+      <span>
+        Bid/ask (zoomed to 2 h or less): <span style={{ color: WAVE.ceBid }}>━</span> CE bid · <span style={{ color: WAVE.ceAsk }}>━</span> CE ask · <span style={{ color: WAVE.peBid }}>━</span> PE bid ·{" "}
+        <span style={{ color: WAVE.peAsk }}>━</span> PE ask (recorded from the ten1 deploy on; older minutes have none)
+      </span>
+      <span>Wheel or pinch: zoom · drag: pan · drag the price or time axis: stretch · Reset</span>
       <span>◯ circle: <span className="text-fg">bright</span> entered · <span className="text-warn">amber</span> confirmed, not taken · grey no entry</span>
       <span>▲▼ paper buy / sell · <span className="text-warn">◆</span> Dhan fill (price, exchange time)</span>
       <span>Shaded: desk replay of these candles</span>
       {tune ? (
         <span>
           Rule: {frame === "close" ? "confirmed 1m close" : `frame ${frame}`}, gap ≥ max(₹{tune.minGap}, {tune.minGapPct}%), {tune.confirmBars} close{tune.confirmBars > 1 ? "s" : ""}
+          {exit ? (exit.mode === "watch" ? ` · exit: lead gives back max(₹${exit.giveMin}${exit.giveMinPct ? `, ${exit.giveMinPct}% of premium` : ""}, ${exit.givePct}% of gain) from its peak` : " · exit: turned (old rule)") : ""}
+          {cut ? ` · entries ${hhmm(cut.firstEntry ?? 555)}–${hhmm(cut.lastEntry)}, square-off ${hhmm(cut.flat)}` : ""}
+          {server ? " · replay with 1 s prices (server)" : " · replay on closes"}
         </span>
       ) : null}
       {history ? (

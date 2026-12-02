@@ -3,8 +3,8 @@
  *  Pure: used by the page (live) and by tests. Nothing here places or changes an order. */
 
 import { followStep, type FollowState } from "./atm-follow.ts";
-import { crossPnl, EMPTY_BOOK, type BookSnap, type CrossTrade, type CrossTune, type WaveLeg } from "./cross-math.ts";
-import { FLAT_MINUTE, SERVER_CUT } from "./session-clock.ts";
+import { crossPnl, EMPTY_BOOK, type BookSnap, type CrossTrade, type CrossTune, type SessionCut, type WaveLeg } from "./cross-math.ts";
+import { SERVER_CUT } from "./session-clock.ts";
 import { istClock } from "../market/hours.ts";
 import type { LegKind } from "./tick-history.ts";
 
@@ -12,7 +12,8 @@ const MINUTE = 60_000;
 const GAP_MS = 6 * 60 * 1000;
 const OPEN = 9 * 60 + 15;
 
-export type TapeMinute = { t: number; close: number; px?: (number | null)[] | null };
+/** px: last price per second; bid/ask: best bid/ask per second (recorded from ten1 on, null before). */
+export type TapeMinute = { t: number; close: number; px?: (number | null)[] | null; bid?: (number | null)[] | null; ask?: (number | null)[] | null };
 /** `watch`: a neighbour strike recorded for the chart only; the desk never had it, so the replay skips it. */
 export type TapeLeg = { securityId: string; kind: LegKind; strike: number; minutes: TapeMinute[]; watch?: boolean };
 
@@ -79,23 +80,37 @@ function sorted(legs: TapeLeg[]): TapeLeg[] {
   return legs.map((leg) => ({ ...leg, minutes: [...leg.minutes].sort((a, b) => a.t - b.t) }));
 }
 
+/** Minute closes as bars, and the stored 1 s prices (when loaded) as prints for the exit watcher.
+ *  reduceAtm only reads bars and prints up to its `now`, so later minutes never leak into a step. */
 function waveLegs(legs: TapeLeg[]): WaveLeg[] {
-  return legs.map((leg) => ({
-    contract: { securityId: leg.securityId, type: leg.kind, strike: leg.strike },
-    ltp: leg.minutes[leg.minutes.length - 1]?.close ?? 0,
-    bars: leg.minutes.map((row) => ({ t: row.t, c: row.close })),
-    prints: [],
-  }));
+  return legs.map((leg) => {
+    const prints: { t: number; c: number }[] = [];
+    for (const row of leg.minutes) {
+      if (!row.px) continue;
+      for (let i = 0; i < row.px.length; i++) {
+        const value = row.px[i];
+        if (value != null && value > 0) prints.push({ t: row.t + i * 1000, c: value });
+      }
+    }
+    return {
+      contract: { securityId: leg.securityId, type: leg.kind, strike: leg.strike },
+      ltp: leg.minutes[leg.minutes.length - 1]?.close ?? 0,
+      bars: leg.minutes.map((row) => ({ t: row.t, c: row.close })),
+      prints,
+    };
+  });
 }
 
 /**
  * Step the desk's reduceAtm once per candle close (1 s after it, when the desk first acts), with the
  * future's price at that moment as the ATM anchor, exactly like watcher step() in the "close" frame.
- * From 15:20 an open trade is squared at the current price ("flat"), like the desk's clampFlat().
+ * Entries only happen at closes. With 1 s prices in the legs (px), the exit watcher finds the first
+ * second the lead gave back enough, as the live desk does tick by tick; without them it sees closes only.
+ * From cut.flat (15:15) an open trade is squared at the current price ("flat"), like clampFlat().
  */
 export function replayDay(
   input: TapeLeg[],
-  opts: { lot: number; expiry: string; tune: CrossTune; until?: number },
+  opts: { lot: number; expiry: string; tune: CrossTune; until?: number; cut?: SessionCut },
 ): { book: BookSnap; steps: Step[] } {
   // Only what the desk itself followed: chart-only neighbour strikes must not change the replay.
   const legs = sorted(input.filter((leg) => !leg.watch));
@@ -107,6 +122,7 @@ export function replayDay(
   const firstAt = new Map(options.map((leg) => [leg.securityId, leg.minutes[0]?.t ?? Number.POSITIVE_INFINITY]));
   const minutes = [...new Set(options.flatMap((leg) => leg.minutes.map((row) => row.t)))].sort((a, b) => a - b);
   const until = opts.until ?? Number.POSITIVE_INFINITY;
+  const cut = opts.cut ?? SERVER_CUT;
   let book: BookSnap = EMPTY_BOOK;
   let state: FollowState | null = null;
   const steps: Step[] = [];
@@ -123,7 +139,7 @@ export function replayDay(
       now,
       lot: opts.lot,
       expiry: opts.expiry,
-      cut: SERVER_CUT,
+      cut,
       frame: "close",
       tune: opts.tune,
       ready: (leg) => (firstAt.get(leg.contract.securityId) ?? Number.POSITIVE_INFINITY) <= m,
@@ -146,7 +162,7 @@ export function replayDay(
         });
       }
     }
-    if (istClock(new Date(now)).minutes >= FLAT_MINUTE) book = flat(book, byId, now);
+    if (istClock(new Date(now)).minutes >= cut.flat) book = flat(book, byId, now);
   }
   return { book, steps };
 }
@@ -229,7 +245,7 @@ function quotesOf(ce: TapeLeg, pe: TapeLeg): Quote[] {
  * confirmation rule: the new leg stays ahead for confirmBars closes and leads by
  * max(minGap, minGapPct% of premium) within maxWaitBars closes of the crossing close.
  */
-export function circlesOf(input: TapeLeg[], steps: Step[], tune: CrossTune, trades: CrossTrade[]): Circle[] {
+export function circlesOf(input: TapeLeg[], steps: Step[], tune: CrossTune, trades: CrossTrade[], cut: SessionCut = SERVER_CUT): Circle[] {
   const legs = new Map(sorted(input).map((leg) => [leg.securityId, leg]));
   const atmAt = new Map(steps.map((step) => [step.t, step]));
   const pairs = [...new Set(steps.map((step) => `${step.ceId}|${step.peId}`))];
@@ -271,7 +287,7 @@ export function circlesOf(input: TapeLeg[], steps: Step[], tune: CrossTune, trad
     }
   }
   circles.sort((a, b) => a.crossT - b.crossT);
-  linkTrades(circles, trades);
+  linkTrades(circles, trades, cut);
   return circles;
 }
 
@@ -306,7 +322,11 @@ function classify(circle: Circle, quotes: Quote[], index: number, tune: CrossTun
   circle.note = "Waiting for the next close to confirm.";
 }
 
-function linkTrades(circles: Circle[], trades: CrossTrade[]) {
+function hhmm(minute: number): string {
+  return `${String(Math.floor(minute / 60)).padStart(2, "0")}:${String(minute % 60).padStart(2, "0")}`;
+}
+
+function linkTrades(circles: Circle[], trades: CrossTrade[], cut: SessionCut) {
   const ordered = [...trades].sort((a, b) => a.entryTs - b.entryTs);
   for (const circle of circles) {
     if (circle.status !== "confirmed" || circle.confirmT == null) continue;
@@ -329,8 +349,8 @@ function linkTrades(circles: Circle[], trades: CrossTrade[]) {
         ? `Confirmed at ${clock(at)}, not bought: this circle is the cross that closed the ${ended.buy.type} trade at ${clock(ended.exitTs!)} (${ended.exitWhy ?? "exit"}); stop-and-reverse is off (ARTHA_CROSS_REVERSE=0) or it was on another pair.`
       : circle.crossT <= lastExit
         ? `Confirmed at ${clock(at)}, not bought: the circle formed before the last exit (${clock(lastExit)}). No re-entry on the same cross.`
-        : minute < OPEN || minute >= SERVER_CUT.lastEntry
-          ? `Confirmed at ${clock(at)}, not bought: outside 09:15–15:20.`
+        : minute < (cut.firstEntry ?? OPEN) || minute >= cut.lastEntry
+          ? `Confirmed at ${clock(at)}, not bought: outside the entry window ${hhmm(cut.firstEntry ?? OPEN)}–${hhmm(cut.lastEntry)}.`
           : `Confirmed at ${clock(at)}, not bought.`;
   }
 }

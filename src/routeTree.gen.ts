@@ -10,22 +10,12 @@
 
 import { Route as rootRouteImport } from './routes/__root'
 import { Route as IndexRouteImport } from './routes/index'
-import { Route as BankRouteImport } from './routes/bank'
 import { Route as CirclesRouteImport } from './routes/circles'
-import { Route as DeskRouteImport } from './routes/desk'
-import { Route as PositionRouteImport } from './routes/position'
-import { Route as SignalsRouteImport } from './routes/signals'
-import { Route as StocksRouteImport } from './routes/stocks'
-import { Route as StockSymbolRouteImport } from './routes/stock.$symbol'
+import { Route as SettingsRouteImport } from './routes/settings'
 
 const IndexRoute = IndexRouteImport.update({
   id: '/',
   path: '/',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const BankRoute = BankRouteImport.update({
-  id: '/bank',
-  path: '/bank',
   getParentRoute: () => rootRouteImport,
 } as any)
 const CirclesRoute = CirclesRouteImport.update({
@@ -33,105 +23,40 @@ const CirclesRoute = CirclesRouteImport.update({
   path: '/circles',
   getParentRoute: () => rootRouteImport,
 } as any)
-const DeskRoute = DeskRouteImport.update({
-  id: '/desk',
-  path: '/desk',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const PositionRoute = PositionRouteImport.update({
-  id: '/position',
-  path: '/position',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const SignalsRoute = SignalsRouteImport.update({
-  id: '/signals',
-  path: '/signals',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const StocksRoute = StocksRouteImport.update({
-  id: '/stocks',
-  path: '/stocks',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const StockSymbolRoute = StockSymbolRouteImport.update({
-  id: '/stock/$symbol',
-  path: '/stock/$symbol',
+const SettingsRoute = SettingsRouteImport.update({
+  id: '/settings',
+  path: '/settings',
   getParentRoute: () => rootRouteImport,
 } as any)
 
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
-  '/bank': typeof BankRoute
   '/circles': typeof CirclesRoute
-  '/desk': typeof DeskRoute
-  '/position': typeof PositionRoute
-  '/signals': typeof SignalsRoute
-  '/stocks': typeof StocksRoute
-  '/stock/$symbol': typeof StockSymbolRoute
+  '/settings': typeof SettingsRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
-  '/bank': typeof BankRoute
   '/circles': typeof CirclesRoute
-  '/desk': typeof DeskRoute
-  '/position': typeof PositionRoute
-  '/signals': typeof SignalsRoute
-  '/stocks': typeof StocksRoute
-  '/stock/$symbol': typeof StockSymbolRoute
+  '/settings': typeof SettingsRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/': typeof IndexRoute
-  '/bank': typeof BankRoute
   '/circles': typeof CirclesRoute
-  '/desk': typeof DeskRoute
-  '/position': typeof PositionRoute
-  '/signals': typeof SignalsRoute
-  '/stocks': typeof StocksRoute
-  '/stock/$symbol': typeof StockSymbolRoute
+  '/settings': typeof SettingsRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
-  fullPaths:
-    | '/'
-    | '/bank'
-    | '/circles'
-    | '/desk'
-    | '/position'
-    | '/signals'
-    | '/stocks'
-    | '/stock/$symbol'
+  fullPaths: '/' | '/circles' | '/settings'
   fileRoutesByTo: FileRoutesByTo
-  to:
-    | '/'
-    | '/bank'
-    | '/circles'
-    | '/desk'
-    | '/position'
-    | '/signals'
-    | '/stocks'
-    | '/stock/$symbol'
-  id:
-    | '__root__'
-    | '/'
-    | '/bank'
-    | '/circles'
-    | '/desk'
-    | '/position'
-    | '/signals'
-    | '/stocks'
-    | '/stock/$symbol'
+  to: '/' | '/circles' | '/settings'
+  id: '__root__' | '/' | '/circles' | '/settings'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
-  BankRoute: typeof BankRoute
   CirclesRoute: typeof CirclesRoute
-  DeskRoute: typeof DeskRoute
-  PositionRoute: typeof PositionRoute
-  SignalsRoute: typeof SignalsRoute
-  StocksRoute: typeof StocksRoute
-  StockSymbolRoute: typeof StockSymbolRoute
+  SettingsRoute: typeof SettingsRoute
 }
 
 declare module '@tanstack/react-router' {
@@ -143,13 +68,6 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof IndexRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/bank': {
-      id: '/bank'
-      path: '/bank'
-      fullPath: '/bank'
-      preLoaderRoute: typeof BankRouteImport
-      parentRoute: typeof rootRouteImport
-    }
     '/circles': {
       id: '/circles'
       path: '/circles'
@@ -157,39 +75,11 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof CirclesRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/desk': {
-      id: '/desk'
-      path: '/desk'
-      fullPath: '/desk'
-      preLoaderRoute: typeof DeskRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/position': {
-      id: '/position'
-      path: '/position'
-      fullPath: '/position'
-      preLoaderRoute: typeof PositionRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/signals': {
-      id: '/signals'
-      path: '/signals'
-      fullPath: '/signals'
-      preLoaderRoute: typeof SignalsRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/stocks': {
-      id: '/stocks'
-      path: '/stocks'
-      fullPath: '/stocks'
-      preLoaderRoute: typeof StocksRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/stock/$symbol': {
-      id: '/stock/$symbol'
-      path: '/stock/$symbol'
-      fullPath: '/stock/$symbol'
-      preLoaderRoute: typeof StockSymbolRouteImport
+    '/settings': {
+      id: '/settings'
+      path: '/settings'
+      fullPath: '/settings'
+      preLoaderRoute: typeof SettingsRouteImport
       parentRoute: typeof rootRouteImport
     }
   }
@@ -197,13 +87,8 @@ declare module '@tanstack/react-router' {
 
 const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
-  BankRoute: BankRoute,
   CirclesRoute: CirclesRoute,
-  DeskRoute: DeskRoute,
-  PositionRoute: PositionRoute,
-  SignalsRoute: SignalsRoute,
-  StocksRoute: StocksRoute,
-  StockSymbolRoute: StockSymbolRoute,
+  SettingsRoute: SettingsRoute,
 }
 export const routeTree = rootRouteImport
   ._addFileChildren(rootRouteChildren)

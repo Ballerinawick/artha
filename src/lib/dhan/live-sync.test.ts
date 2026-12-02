@@ -205,15 +205,12 @@ test("pause reason names the real cause, not always the lock", () => {
   assert.equal(pauseReason({ lock: true, synced: true, live: false }), "ARTHA_LIVE is not 1");
 });
 
-test("BANKNIFTY is traded only with ARTHA_BANKNIFTY=1; NIFTY always; stocks never on this path", async () => {
-  const { bankNiftyEnabled, indexTraded } = await import("./live-sync.ts");
-  assert.equal(bankNiftyEnabled({}), false);
-  assert.equal(bankNiftyEnabled({ ARTHA_BANKNIFTY: "0" }), false);
-  assert.equal(bankNiftyEnabled({ ARTHA_BANKNIFTY: "true" }), false);
-  assert.equal(bankNiftyEnabled({ ARTHA_BANKNIFTY: " 1 " }), true);
-  // Even with live on, BANKNIFTY stays off unless its own switch is set.
-  assert.equal(indexTraded("BANKNIFTY", { ARTHA_LIVE: "1" }), false);
-  assert.equal(indexTraded("BANKNIFTY", { ARTHA_LIVE: "1", ARTHA_BANKNIFTY: "1" }), true);
-  assert.equal(indexTraded("NIFTY", {}), true);
-  assert.equal(indexTraded("RELIANCE", { ARTHA_BANKNIFTY: "1" }), false);
+test("stock names match exactly too: LT is not LTIM/LTF, SBIN is not SBICARD", () => {
+  assert.equal(symbolOfIndex("LT", "LT-Dec2026-3950-PE"), true);
+  assert.equal(symbolOfIndex("LT", "LTIM-Dec2026-5000-CE"), false);
+  assert.equal(symbolOfIndex("LT", "LTF-Dec2026-200-CE"), false);
+  assert.equal(symbolOfIndex("SBIN", "SBICARD-Dec2026-800-CE"), false);
+  assert.equal(symbolOfIndex("SBIN", "SBIN-Dec2026-1050-PE"), true);
+  assert.equal(symbolOfIndex("AXISBANK", "AXISBANK-Dec2026-1080-CE"), true);
+  assert.equal(symbolOfIndex("NIFTY", "NIFTY-Dec2026-24000-CE"), true);
 });

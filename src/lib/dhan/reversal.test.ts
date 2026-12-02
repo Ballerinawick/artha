@@ -43,6 +43,24 @@ test("full packet exposes ltp, bid, and ask", () => {
   assert.equal(Math.round(tick?.ltp ?? 0), 136);
 });
 
+test("full packets: bid/ask read for every packet of a frame, not only the first", () => {
+  const size = 162;
+  const buffer = new ArrayBuffer(size * 2);
+  const view = new DataView(buffer);
+  for (const [k, id, ltp] of [[0, 1001, 50], [1, 1002, 70]] as const) {
+    const o = k * size;
+    view.setUint8(o, 8);
+    view.setUint16(o + 1, size, true);
+    view.setUint8(o + 3, 2);
+    view.setInt32(o + 4, id, true);
+    view.setFloat32(o + 8, ltp, true);
+    view.setFloat32(o + 62 + 12, ltp - 0.5, true);
+    view.setFloat32(o + 62 + 16, ltp + 0.5, true);
+  }
+  const ticks = parseFeed(buffer);
+  assert.deepEqual(ticks.map((t) => [t.securityId, t.bid, t.ask]), [["1001", 49.5, 50.5], ["1002", 69.5, 70.5]]);
+});
+
 test("one minute of ticks stays one bar", () => {
   let bars = applyTick([], { ts: 60_000, ltp: 100, bid: 99.8, ask: 100.2 });
   bars = applyTick(bars, { ts: 75_000, ltp: 101, bid: 100.8, ask: 101.2 });

@@ -1,14 +1,15 @@
 /**
  * Stock options on the circle desk: configuration, the instrument master, and the order switch.
- * Paper only unless BOTH ARTHA_LIVE=1 and ARTHA_LIVE_STOCKS=1 (and in this build stock orders are
- * not wired at all; see stockOrdersAllowed).
+ * Real orders only through order-gate.ts: ARTHA_LIVE=1 AND the stock's /settings switch ON (default OFF)
+ * AND inside the entry window.
  */
+import { settingFor, type DeskSettings } from "./order-gate.ts";
 import type { ChainStrike } from "./tick-history.ts";
 
-export const DEFAULT_STOCKS = ["RELIANCE", "HDFCBANK", "ICICIBANK", "INFY", "SBIN"];
+export const DEFAULT_STOCKS = ["RELIANCE", "HDFCBANK", "ICICIBANK", "INFY", "SBIN", "TCS", "AXISBANK", "BHARTIARTL", "LT", "KOTAKBANK"];
 const MAX_STOCKS = 10;
 
-/** ARTHA_STOCKS=SYM1,SYM2 (default: the five above). "0", "off" or "none" turns the stock desk off. */
+/** ARTHA_STOCKS=SYM1,SYM2 (default: the ten above). "0", "off" or "none" turns the stock desk off. */
 export function stockList(env: NodeJS.Dict<string> = process.env): string[] {
   const raw = env.ARTHA_STOCKS;
   if (raw == null || raw.trim() === "") return [...DEFAULT_STOCKS];
@@ -24,18 +25,13 @@ export function stockList(env: NodeJS.Dict<string> = process.env): string[] {
   return out;
 }
 
-/** Both switches, on purpose: ARTHA_LIVE=1 alone never sends a stock order. */
-export function stockLiveRequested(env: NodeJS.Dict<string> = process.env): boolean {
-  return env.ARTHA_LIVE === "1" && env.ARTHA_LIVE_STOCKS === "1";
-}
-
 /**
- * Whether the desk may send a real stock order. Always false in this build: the stock desk is paper
- * only until its paper has been checked; the order path (broker nets, exits, reconcile) is index-only.
- * Kept as one function so a later build can wire it behind stockLiveRequested().
+ * May a real order for this stock be considered at all: ARTHA_LIVE=1 and its /settings switch ON.
+ * (The entry window and lot cap are checked by realOrderGate in order-gate.ts, which the desk uses.)
+ * ARTHA_LIVE_STOCKS is no longer read: the per-stock switch replaces it.
  */
-export function stockOrdersAllowed(_env: NodeJS.Dict<string> = process.env): boolean {
-  return false;
+export function stockOrdersAllowed(symbol: string, settings: DeskSettings, env: NodeJS.Dict<string> = process.env): boolean {
+  return env.ARTHA_LIVE === "1" && settingFor(settings, symbol).live;
 }
 
 export type StockBook = {

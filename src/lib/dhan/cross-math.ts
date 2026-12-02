@@ -26,7 +26,7 @@ const OPEN = 9 * 60 + 15;
 const CASH_LAST = 15 * 60 + 20;
 const CASH_FLAT = 15 * 60 + 29;
 
-export type SessionCut = { lastEntry: number; flat: number };
+export type SessionCut = { firstEntry?: number; lastEntry: number; flat: number };
 
 export const CASH_CUT: SessionCut = { lastEntry: CASH_LAST, flat: CASH_FLAT };
 
@@ -52,11 +52,35 @@ export type CrossTune = {
   /** Stop-and-reverse: when a trade is closed by the opposite circle (the legs swap at the exit close),
    *  that circle is bought in the new rising leg once it confirms, instead of waiting for another one. */
   reverse: boolean;
+  /** How an open trade is closed in the "close" frame (entries are unchanged). */
+  exit?: ExitTune;
 };
+
+/**
+ * Exit watcher ("watch", the default): from the moment of entry, on every 1-second print (and every
+ * close), track the peak lead of the held leg over the other leg. Exit as soon as the lead has fallen
+ * from that peak by
+ *   giveback = max(giveMin ₹, giveMinPct % of the held leg's entry price, givePct % of the gain),
+ * where gain = peak lead − lead at entry. No ₹5 arming. The flipped exit (other leg ahead by ₹2 at a
+ * close) stays. giveMinPct scales the floor down for cheap stock options.
+ * "turned" is the old rule: on 1-minute closes, a ₹5 lead that gives back ₹2.
+ */
+export type ExitTune = {
+  mode: "watch" | "turned";
+  giveMin: number;
+  giveMinPct: number;
+  givePct: number;
+  /** "flipped" at a close when the other leg leads by min(₹2, max(₹0.5, flipPct% of the entry price)); 0 = always ₹2. */
+  flipPct?: number;
+};
+
+// Tuned on 30 Nov + 1 Dec real ticks (ten1): ₹1.5 / 10% lost more than the old "turned" rule after costs;
+// a ₹3 floor with 30% of the gain was the simplest setting ahead of it with both ATM anchors.
+export const DEFAULT_EXIT: ExitTune = { mode: "watch", giveMin: 3, giveMinPct: 0, givePct: 30, flipPct: 5 };
 
 // minGapPct 0.5: a BANKNIFTY ATM near ₹1,180 needs ~₹5.9, NIFTY near ₹100 still ₹1 (the floor).
 // 0.1% (₹1.18 on BANKNIFTY) let one-minute noise confirm, then flip out a minute later.
-export const DEFAULT_TUNE: CrossTune = { minGap: 1, minGapPct: 0.5, confirmBars: 1, maxWaitBars: 2, reverse: true };
+export const DEFAULT_TUNE: CrossTune = { minGap: 1, minGapPct: 0.5, confirmBars: 1, maxWaitBars: 2, reverse: true, exit: DEFAULT_EXIT };
 
 export function crossTune(env: NodeJS.Dict<string> = process.env): CrossTune {
   const num = (key: string, fallback: number, min: number, max: number) => {
@@ -72,6 +96,13 @@ export function crossTune(env: NodeJS.Dict<string> = process.env): CrossTune {
     confirmBars,
     maxWaitBars: Math.max(confirmBars + 1, DEFAULT_TUNE.maxWaitBars),
     reverse: !["0", "off", "false", "no"].includes(env.ARTHA_CROSS_REVERSE?.trim().toLowerCase() ?? ""),
+    exit: {
+      mode: env.ARTHA_EXIT_MODE?.trim().toLowerCase() === "turned" ? "turned" : "watch",
+      giveMin: num("ARTHA_EXIT_GIVE_MIN", DEFAULT_EXIT.giveMin, 0.05, 100),
+      giveMinPct: num("ARTHA_EXIT_GIVE_MIN_PCT", DEFAULT_EXIT.giveMinPct, 0, 50),
+      givePct: num("ARTHA_EXIT_GIVE_PCT", DEFAULT_EXIT.givePct, 0, 90),
+      flipPct: num("ARTHA_EXIT_FLIP_PCT", DEFAULT_EXIT.flipPct ?? 0, 0, 50),
+    },
   };
 }
 
@@ -89,7 +120,7 @@ const REAL_GIVE = 2;
 /** The other leg this far ahead, on a minute after the entry, means the circle failed. */
 const FLIP = 2;
 
-export type ExitWhy = "turned" | "flipped" | "flat";
+export type ExitWhy = "turned" | "flipped" | "flat" | "shrank";
 
 export type WaveLeg = {
   contract: { securityId: string; type: string; strike: number };
@@ -196,6 +227,8 @@ export function reduceAtm(
         ? closeHits(pair.ce, cePts, pair.pe, pePts, tune)
         : pairHits(pair.ce, cePts, pair.pe, pePts);
 
+  const exitTune = tune.exit ?? DEFAULT_EXIT;
+  const watching = frame === "close" && exitTune.mode === "watch";
   const closeOpen = (at: Quote, why: ExitWhy) => {
     if (!open) return;
     const closed = closeAt(open, at, why);
@@ -209,7 +242,9 @@ export function reduceAtm(
     if (open && hit.ceId === open.ceId && hit.peId === open.peId) {
       // "close": the exit close itself counts, so a circle that confirms on the close that ends the
       // trade is seen right after that exit (stop-and-reverse below), not one step later.
-      const turn = turnOf(open, quotesOf(open, legs, now, frame), frame === "close" ? hit.t + 1 : hit.t, frame);
+      const turn = watching
+        ? watchOf(open, legs, now, hit.t + 1, exitTune)
+        : turnOf(open, quotesOf(open, legs, now, frame), frame === "close" ? hit.t + 1 : hit.t, frame);
       if (turn) closeOpen(turn.at, turn.why);
     }
     if (seen.has(hit.id)) continue;
@@ -222,7 +257,13 @@ export function reduceAtm(
     // open (or the flip that closed it) is never bought later, even if it confirms after the exit.
     // Stop-and-reverse ("close" only): the circle that formed on the very close that ended the last
     // trade, on the same pair, in the other leg, is that trade's opposite circle: buy it once confirmed.
-    const reversal = frame === "close" && tune.reverse !== false && hit.crossT === last && reversesLast(trades, hit, last);
+    // With the exit watcher the exit is a 1 s print, not a close, so the opposite circle's crossing close
+    // can be just before or just after it: any circle of the same pair, in the other leg, that crossed
+    // while that trade was held and confirms after it ended, is its reversal.
+    const reversal =
+      frame === "close" &&
+      tune.reverse !== false &&
+      (watching ? hit.crossT != null && hit.crossT <= last && reversesHeld(trades, hit, last) : hit.crossT === last && reversesLast(trades, hit, last));
     const tooSoon = frame === "close" ? (hit.crossT ?? hit.t) <= last && !reversal : hit.t < last + (frame === "live" ? LIVE_COOLDOWN_MS : 0);
     if (!canEnter(hit.t, cut) || tooSoon) continue;
     const opened = openFrom(hit, lot, expiry, frame);
@@ -234,7 +275,7 @@ export function reduceAtm(
 
   if (open) {
     const path = quotesOf(open, legs, now, frame);
-    const turn = turnOf(open, path, Number.POSITIVE_INFINITY, frame);
+    const turn = watching ? watchOf(open, legs, now, Number.POSITIVE_INFINITY, exitTune) : turnOf(open, path, Number.POSITIVE_INFINITY, frame);
     if (turn) closeOpen(turn.at, turn.why);
     else if (mustFlat(now, cut)) {
       const last = [...path].reverse().find((point) => istClock(new Date(point.t)).minutes <= cut.flat);
@@ -317,6 +358,22 @@ function reversesLast(trades: CrossTrade[], hit: Hit, at: number): boolean {
   );
 }
 
+/** The trade that ended at `at` was on this hit's pair, in the other leg, and the hit's circle formed while it was held. */
+function reversesHeld(trades: CrossTrade[], hit: Hit, at: number): boolean {
+  const side = hit.ceDelta > 0 && hit.peDelta < 0 ? "CE" : hit.ceDelta < 0 && hit.peDelta > 0 ? "PE" : null;
+  if (!side || hit.crossT == null) return false;
+  return trades.some(
+    (trade) =>
+      trade.status === "closed" &&
+      trade.exitTs === at &&
+      trade.ceId === hit.ceId &&
+      trade.peId === hit.peId &&
+      trade.buy.type !== side &&
+      hit.crossT! > trade.entryTs &&
+      hit.t >= at,
+  );
+}
+
 function latestTs(trades: CrossTrade[]): number {
   let last = 0;
   for (const trade of trades) last = Math.max(last, trade.exitTs ?? trade.entryTs);
@@ -358,10 +415,98 @@ function turnOf(trade: CrossTrade, path: Quote[], until: number, frame: CrossFra
   return null;
 }
 
+/** The "flipped" distance for one trade: FLIP (₹2), scaled down for cheap premiums when flipPct > 0 (never under ₹0.5). */
+export function flipOf(tune: ExitTune, entryPrice: number): number {
+  const pct = tune.flipPct ?? 0;
+  return pct > 0 ? Math.min(FLIP, Math.max(0.5, (pct / 100) * entryPrice)) : FLIP;
+}
+
+/** Giveback for one trade at a given gain (see ExitTune). */
+export function givebackOf(tune: ExitTune, entryPrice: number, gain: number): number {
+  return Math.max(tune.giveMin, (tune.giveMinPct / 100) * entryPrice, (tune.givePct / 100) * Math.max(0, gain));
+}
+
+/**
+ * The exit watcher. Path: every 1-second print of either leg (the other leg at its last known price,
+ * never interpolated, so nothing is read before it printed), plus every 1-minute close. Returns the
+ * first point after entry where the lead fell from its peak by the giveback ("shrank"), or a close
+ * where the other leg leads by FLIP ("flipped").
+ */
+function watchOf(trade: CrossTrade, legs: WaveLeg[], now: number, until: number, tune: ExitTune): { at: Quote; why: ExitWhy } | null {
+  const ce = legs.find((leg) => leg.contract.securityId === trade.ceId);
+  const pe = legs.find((leg) => leg.contract.securityId === trade.peId);
+  if (!ce || !pe) return null;
+  const closes = holdAlign(samplesOf(ce, now, "close"), samplesOf(pe, now, "close"));
+  const ticks = holdAlign(printsOf(ce, now, trade.entryTs), printsOf(pe, now, trade.entryTs));
+  const closeAtT = new Set(closes.map((q) => q.t));
+  const path = [...ticks.map((q) => ({ q, close: false })), ...closes.map((q) => ({ q, close: true }))].sort((a, b) => a.q.t - b.q.t || Number(a.close) - Number(b.close));
+  // Lead at entry: held leg's entry price minus the other leg then. Unknown (restored book, no quote) ->
+  // the first point after entry is the reference.
+  let start = trade.buy.entry - otherAt(trade, closes, ticks);
+  const flip = flipOf(tune, trade.buy.entry);
+  let peak = start;
+  for (const { q, close } of path) {
+    if (q.t <= trade.entryTs || q.t >= until) continue;
+    const lead = leadOf(trade, q);
+    if (!Number.isFinite(start)) start = peak = lead;
+    if (lead > peak) peak = lead;
+    if (peak - lead >= givebackOf(tune, trade.buy.entry, peak - start) - 1e-9) return { at: q, why: "shrank" };
+    if (close && closeAtT.has(q.t) && lead <= -flip) return { at: q, why: "flipped" };
+  }
+  return null;
+}
+
+/** The other leg's price at the entry (from the entry close, else the last print at or before it). */
+function otherAt(trade: CrossTrade, closes: Quote[], ticks: Quote[]): number {
+  const pick = (q: Quote) => (trade.buy.type === "CE" ? q.pe : q.ce);
+  const atClose = closes.find((q) => q.t === trade.entryTs);
+  if (atClose) return pick(atClose);
+  let best: Quote | null = null;
+  for (const q of ticks) {
+    if (q.t > trade.entryTs) break;
+    best = q;
+  }
+  return best ? pick(best) : Number.NaN;
+}
+
+/** Today's 1 s prints of a leg up to now, from shortly before `from` (despiked). */
+function printsOf(leg: WaveLeg, now: number, from: number): Point[] {
+  const inDay = todaySession(now);
+  const map = new Map<number, number>();
+  const prints = leg.prints ?? [];
+  // Prints arrive in time order (a late one can be a few seconds out): walk back from the newest and
+  // stop well before `from`, so a long day does not cost a full scan on every tick.
+  for (let i = prints.length - 1; i >= 0; i--) {
+    const print = prints[i]!;
+    if (print.t < from - 600_000) break;
+    if (!(print.c > 0) || print.t > now || print.t < from - 120_000 || !inDay(print.t)) continue;
+    if (!map.has(print.t)) map.set(print.t, print.c);
+  }
+  return despike([...map.entries()].sort((a, b) => a[0] - b[0]).map(([t, price]) => ({ t, price })));
+}
+
+/** Both series on the union of their print times, each at its last known price (no interpolation). */
+function holdAlign(ce: Point[], pe: Point[]): Quote[] {
+  const out: Quote[] = [];
+  let i = 0;
+  let j = 0;
+  let c = Number.NaN;
+  let p = Number.NaN;
+  while (i < ce.length || j < pe.length) {
+    const ti = i < ce.length ? ce[i]!.t : Number.POSITIVE_INFINITY;
+    const tj = j < pe.length ? pe[j]!.t : Number.POSITIVE_INFINITY;
+    const t = Math.min(ti, tj);
+    if (ti === t) c = ce[i++]!.price;
+    if (tj === t) p = pe[j++]!.price;
+    if (Number.isFinite(c) && Number.isFinite(p)) out.push({ t, ce: c, pe: p });
+  }
+  return out;
+}
+
 function canEnter(ts: number, cut: SessionCut): boolean {
   const clock = istClock(new Date(ts));
   if (clock.weekday === 0 || clock.weekday === 6) return false;
-  return clock.minutes >= OPEN && clock.minutes < cut.lastEntry;
+  return clock.minutes >= (cut.firstEntry ?? OPEN) && clock.minutes < cut.lastEntry;
 }
 
 function mustFlat(now: number, cut: SessionCut): boolean {

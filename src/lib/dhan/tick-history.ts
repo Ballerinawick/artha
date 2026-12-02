@@ -26,9 +26,26 @@ export type MinuteRow = {
   px: (number | null)[];
   /** Recorded for the chart only (a neighbour strike the desk does not trade). */
   watch: boolean;
+  /** Best bid / best ask in each second (Dhan Full packet), null slots when none; null when the minute
+   *  had no quote at all. Recorded from ten1 on; older rows have no bid/ask. */
+  bid?: (number | null)[] | null;
+  ask?: (number | null)[] | null;
 };
 
-type Open = { symbol: string; securityId: string; kind: LegKind; strike: number; t: number; px: Float64Array; watch: boolean };
+type Open = { symbol: string; securityId: string; kind: LegKind; strike: number; t: number; px: Float64Array; bid: Float64Array; ask: Float64Array; watch: boolean };
+
+function slots(values: Float64Array): (number | null)[] | null {
+  const out: (number | null)[] = new Array(60);
+  let any = false;
+  for (let i = 0; i < 60; i++) {
+    const value = values[i]!;
+    if (Number.isFinite(value) && value > 0) {
+      out[i] = round2(value);
+      any = true;
+    } else out[i] = null;
+  }
+  return any ? out : null;
+}
 
 /** Two decimals is the tick size of an option premium; keeps rows and the page payload small. */
 function round2(value: number): number {
@@ -46,7 +63,7 @@ function finish(open: Open): MinuteRow | null {
     } else px[i] = null;
   }
   if (!(close > 0)) return null;
-  return { day: istDateKey(new Date(open.t)), symbol: open.symbol, securityId: open.securityId, kind: open.kind, strike: open.strike, t: open.t, close, px, watch: open.watch };
+  return { day: istDateKey(new Date(open.t)), symbol: open.symbol, securityId: open.securityId, kind: open.kind, strike: open.strike, t: open.t, close, px, watch: open.watch, bid: slots(open.bid), ask: slots(open.ask) };
 }
 
 /**
@@ -64,7 +81,7 @@ export class MinuteRecorder {
     this.maxQueue = maxQueue;
   }
 
-  add(symbol: string, securityId: string, kind: LegKind, strike: number, ts: number, ltp: number, watch = false): void {
+  add(symbol: string, securityId: string, kind: LegKind, strike: number, ts: number, ltp: number, bid = 0, ask = 0, watch = false): void {
     if (!(ltp > 0) || !(ts > 0) || !securityId) return;
     const t = Math.floor(ts / MINUTE_MS) * MINUTE_MS;
     let cur = this.open.get(securityId);
@@ -74,10 +91,16 @@ export class MinuteRecorder {
       cur = undefined;
     }
     if (!cur) {
-      cur = { symbol, securityId, kind, strike, t, px: new Float64Array(60).fill(Number.NaN), watch };
+      cur = { symbol, securityId, kind, strike, t, px: new Float64Array(60).fill(Number.NaN), bid: new Float64Array(60).fill(Number.NaN), ask: new Float64Array(60).fill(Number.NaN), watch };
       this.open.set(securityId, cur);
     }
-    cur.px[Math.floor((ts - t) / 1000)] = ltp;
+    const sec = Math.floor((ts - t) / 1000);
+    cur.px[sec] = ltp;
+    // A crossed or empty book is not a quote.
+    if (bid > 0 && ask > 0 && ask >= bid) {
+      cur.bid[sec] = bid;
+      cur.ask[sec] = ask;
+    }
   }
 
   /** Close every minute that ended before `now` (a quiet contract has no next tick to close it). */
@@ -148,7 +171,13 @@ export function minuteColumns(rows: MinuteRow[]) {
     rows.map((row) => row.close),
     rows.map((row) => `{${row.px.map((value) => (value == null ? "NULL" : String(value))).join(",")}}`),
     rows.map((row) => row.watch === true),
+    rows.map((row) => arrayText(row.bid)),
+    rows.map((row) => arrayText(row.ask)),
   ];
+}
+
+function arrayText(values: (number | null)[] | null | undefined): string | null {
+  return values ? `{${values.map((value) => (value == null ? "NULL" : String(value))).join(",")}}` : null;
 }
 
 // ---------- neighbour strikes for the chart (recording only) ----------

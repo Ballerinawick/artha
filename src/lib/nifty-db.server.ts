@@ -97,6 +97,13 @@ create table if not exists desk_lock (
   beat timestamptz not null default now()
 );
 insert into desk_lock (id, owner, beat) values (1, '', now()) on conflict (id) do nothing;
+-- /settings: per-instrument real-order switch and lots (ten1). No row = OFF, 1 lot.
+create table if not exists desk_setting (
+  symbol text primary key,
+  live boolean not null default false,
+  lots integer not null default 1 check (lots between 1 and 20),
+  updated_at timestamptz not null default now()
+);
 `;
 
 let ready: Promise<void> | null = null;
