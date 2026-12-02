@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { circleTimeOf, followStep, pickAtm, startState, strikeStep, trimFrom, windowStrikes, type FollowState } from "./atm-follow.ts";
-import { DEFAULT_TUNE, EMPTY_BOOK, reduceAtm, type BookSnap, type WaveLeg } from "./cross-math.ts";
+import { DEFAULT_EXIT, DEFAULT_TUNE, EMPTY_BOOK, reduceAtm, type BookSnap, type CrossTune, type WaveLeg } from "./cross-math.ts";
+
+const TURNED: CrossTune = { ...DEFAULT_TUNE, exit: { ...DEFAULT_EXIT, mode: "turned" } };
 import { SERVER_CUT } from "./session-clock.ts";
 
 /** 1 Dec 2026 (Tuesday), IST hh:mm:ss -> epoch ms. */
@@ -26,13 +28,13 @@ function leg(id: string, type: "CE" | "PE", strike: number, b: { t: number; c: n
 }
 
 /** Drive the desk once per candle close (1 s after it), like the watcher in the "close" frame. */
-function run(legs: WaveLeg[], future: (t: number) => number, from: [number, number], to: [number, number]) {
+function run(legs: WaveLeg[], future: (t: number) => number, from: [number, number], to: [number, number], tune: CrossTune = DEFAULT_TUNE) {
   let book: BookSnap = EMPTY_BOOK;
   let state: FollowState = startState(ist(...from));
   const switches: { t: number; strike: number | null }[] = [];
   for (let m = ist(...from); m <= ist(...to); m += 60_000) {
     const now = m + 1000;
-    const out = followStep({ book, state, legs, anchor: future(now), now, lot: 30, expiry: "2026-12-29", cut: SERVER_CUT, frame: "close", tune: DEFAULT_TUNE });
+    const out = followStep({ book, state, legs, anchor: future(now), now, lot: 30, expiry: "2026-12-29", cut: SERVER_CUT, frame: "close", tune });
     if (out.state.strike !== state.strike) switches.push({ t: now, strike: out.state.strike });
     book = out.book;
     state = out.state;
@@ -123,7 +125,7 @@ test("open trade on the old strike is managed on its own contract until it exits
     leg("ce500", "CE", 64500, bars([[9, 15, 250], [10, 9, 260], [10, 10, 245]])),
     leg("pe500", "PE", 64500, bars([[9, 15, 255], [10, 9, 250], [10, 10, 262]])),
   ];
-  const out = run(legs, (t) => (t < ist(10, 8) ? 64410 : 64510), [10, 0], [10, 30]);
+  const out = run(legs, (t) => (t < ist(10, 8) ? 64410 : 64510), [10, 0], [10, 30], TURNED);
   const trade = out.book.trades.find((t) => t.buy.strike === 64400)!;
   assert.ok(trade, "the 64400 trade exists");
   assert.equal(clock(trade.entryTs), "10:06:00");

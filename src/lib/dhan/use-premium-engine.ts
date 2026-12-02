@@ -8,7 +8,6 @@ import { archiveTicks, getDeskState, getNiftyBook, getOptionMinutes } from "./se
 import { useDhanCreds, useDhanSession } from "./session";
 import { parseFeed, type FeedTick } from "./ticks";
 import type { NiftyBook, OptContract } from "./nifty";
-import { applyServerAlt } from "./alt-tape";
 import { applyServerBook, openSession, setServerOwns, syncCrossBook, touchOpenMarks, useCrossBook, useDeskMirror } from "./cross-book";
 import { barsFor, inCashSession, olderBars, prepareDay } from "./day-tape";
 import { saveNiftyTicks } from "./session-api";
@@ -151,7 +150,6 @@ export function usePremiumEngine(): EngineView {
         useDeskMirror.setState({ phase: desk.phase, note: desk.note, live: desk.live, orders: desk.orders });
         if (desk.owns) {
           applyServerBook(desk.book);
-          applyServerAlt("BANKNIFTY", desk.bank, desk.bankExpiry);
         }
       } catch {
         if (!stop) setServerOwns(false);

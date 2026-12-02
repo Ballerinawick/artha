@@ -1,13 +1,13 @@
 import { createServerFn } from "@tanstack/react-start";
-import type { CrossFrame, CrossTune } from "./cross-math";
+import type { CrossFrame, CrossTrade, CrossTune, SessionCut } from "./cross-math";
 import type { LiveFill, PaperTrade, TapeLeg } from "./circle-chart";
 import { stockList } from "./stock-desk";
 
 export type CircleDay = {
   symbol: string;
-  /** NIFTY, BANKNIFTY, then the configured stocks (ARTHA_STOCKS). */
+  /** NIFTY, then the configured stocks (ARTHA_STOCKS, default ten). BANKNIFTY is gone (ten1). */
   symbols: string[];
-  /** Symbols on the chart that the desk does not trade (BANKNIFTY unless ARTHA_BANKNIFTY=1). */
+  /** Kept for older clients: always empty now. */
   notTraded: string[];
   /** Every paper trade of the day, all instruments, with the circle that triggered it. */
   allTrades: PaperTrade[];
@@ -20,6 +20,11 @@ export type CircleDay = {
   expiry: string;
   tune: CrossTune;
   frame: CrossFrame;
+  /** Entry window and square-off (ARTHA_NO_ENTRY_BEFORE / ARTHA_FLAT_AT). */
+  cut: SessionCut;
+  /** The desk replay run on the server with every stored 1 s price (exit watcher included). Null when
+   *  it could not run; the page then replays the minute closes itself. */
+  replay: { trades: CrossTrade[]; at: number } | null;
   history: { enabled: boolean; queued: number; dropped: number; written: number; keepDays: number };
   serverNow: number;
 };
@@ -28,7 +33,7 @@ type Input = { symbol?: string; day?: string; since?: number; from?: number; to?
 
 function deskSymbols(): string[] {
   // Server-only module, loaded lazily so the client bundle never reads process.env.
-  return ["NIFTY", "BANKNIFTY", ...stockListSafe()];
+  return ["NIFTY", ...stockListSafe()];
 }
 
 function stockListSafe(): string[] {
@@ -61,12 +66,13 @@ export const loadCircleDay = createServerFn({ method: "POST" })
     const store = await import("./tick-history.server");
     const { crossFrame, crossTune } = await import("./cross-math");
     const legs = new Map<string, TapeLeg>();
-    const put = (row: { security_id: string | number; kind: string; strike: number; t: number; close: number; px: (number | null)[] | null; watch?: boolean | null }) => {
+    type Row = { security_id: string | number; kind: string; strike: number; t: number; close: number; px: (number | null)[] | null; bid?: (number | null)[] | null; ask?: (number | null)[] | null; watch?: boolean | null };
+    const put = (row: Row) => {
       const id = String(row.security_id);
       const leg = legs.get(id) ?? { securityId: id, kind: row.kind as TapeLeg["kind"], strike: Number(row.strike), minutes: [], watch: row.watch === true };
       // A strike the desk followed at any time that day counts as a desk leg.
       if (row.watch !== true) leg.watch = false;
-      leg.minutes.push({ t: Number(row.t), close: Number(row.close), px: row.px ?? null });
+      leg.minutes.push({ t: Number(row.t), close: Number(row.close), px: row.px ?? null, bid: row.bid ?? null, ask: row.ask ?? null });
       legs.set(id, leg);
     };
     let days: string[] = [];
@@ -76,9 +82,11 @@ export const loadCircleDay = createServerFn({ method: "POST" })
     let lot = 0;
     let expiry = "";
     try {
-      const rows = await store.historyQuery<{ security_id: number; kind: string; strike: number; t: number; close: number; px: (number | null)[] | null; watch: boolean }>(
+      const rows = await store.historyQuery<Row>(
         `select security_id, kind, strike, t::float8 as t, close, watch,
-                case when t >= $4 and t <= $5 then px else null end as px
+                case when t >= $4 and t <= $5 then px else null end as px,
+                case when t >= $4 and t <= $5 then bid else null end as bid,
+                case when t >= $4 and t <= $5 then ask else null end as ask
            from tick_minute where symbol = $1 and day = $2 and t >= $3 order by t`,
         [data.symbol, data.day, data.since, data.from, data.to],
       );
@@ -97,7 +105,7 @@ export const loadCircleDay = createServerFn({ method: "POST" })
       if (row.t < data.since) continue;
       const leg = legs.get(row.securityId);
       const inWindow = row.t >= data.from && row.t <= data.to;
-      const minute = { t: row.t, close: row.close, px: inWindow ? row.px : null };
+      const minute = { t: row.t, close: row.close, px: inWindow ? row.px : null, bid: inWindow ? (row.bid ?? null) : null, ask: inWindow ? (row.ask ?? null) : null };
       if (!leg) legs.set(row.securityId, { securityId: row.securityId, kind: row.kind, strike: row.strike, minutes: [minute], watch: row.watch === true });
       else {
         if (row.watch !== true) leg.watch = false;
@@ -184,10 +192,18 @@ export const loadCircleDay = createServerFn({ method: "POST" })
       fills.push({ ...row, tradeId: null, seenTs: null });
     }
     if (data.days && !days.includes(data.day)) days = [data.day, ...days];
+    const { deskCut } = await import("./session-clock");
+    const cut = deskCut();
+    let replay: CircleDay["replay"] = null;
+    try {
+      replay = await serverReplay(data.symbol, data.day, lot, expiry, cut);
+    } catch (err) {
+      console.warn(`[history] server replay failed: ${err instanceof Error ? err.message : err}`);
+    }
     return {
       symbol: data.symbol,
       symbols: deskSymbols(),
-      notTraded: process.env.ARTHA_BANKNIFTY?.trim() === "1" ? [] : ["BANKNIFTY"],
+      notTraded: [],
       allTrades,
       day: data.day,
       days,
@@ -198,7 +214,60 @@ export const loadCircleDay = createServerFn({ method: "POST" })
       expiry,
       tune: crossTune(),
       frame: crossFrame(),
+      cut,
+      replay,
       history: store.historyStatus(),
       serverNow: Date.now(),
     };
   });
+
+type ReplayCache = Map<string, { at: number; value: { trades: CrossTrade[]; at: number } }>;
+const replayRef = globalThis as typeof globalThis & { __arthaReplay?: ReplayCache; __arthaReplayBusy?: Map<string, Promise<{ trades: CrossTrade[]; at: number }>> };
+
+/**
+ * The desk replay of one symbol and day with every stored 1 s price, so the exit watcher sees the same
+ * seconds it saw live. Cached (today 30 s, past days 30 min) and one run per key at a time: it runs in
+ * the desk's process, so it must stay rare and short (one step per minute close, about 375 a day).
+ */
+async function serverReplay(symbol: string, day: string, lot: number, expiry: string, cut: SessionCut): Promise<{ trades: CrossTrade[]; at: number }> {
+  const cache: ReplayCache = (replayRef.__arthaReplay ??= new Map());
+  const busy = (replayRef.__arthaReplayBusy ??= new Map());
+  const key = `${symbol}|${day}`;
+  const now = Date.now();
+  const { istDateKey } = await import("@/lib/market/hours");
+  const today = day === istDateKey();
+  const hit = cache.get(key);
+  if (hit && now - hit.at < (today ? 30_000 : 30 * 60_000)) return hit.value;
+  const running = busy.get(key);
+  if (running) return hit?.value ?? running;
+  const work = (async () => {
+    const store = await import("./tick-history.server");
+    const { crossTune } = await import("./cross-math");
+    const { replayDay } = await import("./circle-chart");
+    const rows = await store.historyQuery<{ security_id: number; kind: string; strike: number; t: number; close: number; px: (number | null)[] | null }>(
+      `select security_id, kind, strike, t::float8 as t, close, px from tick_minute
+        where symbol = $1 and day = $2 and watch = false order by t`,
+      [symbol, day],
+    );
+    const legs = new Map<string, TapeLeg>();
+    const add = (id: string, kind: string, strike: number, minute: { t: number; close: number; px: (number | null)[] | null }, dedupe: boolean) => {
+      const leg = legs.get(id) ?? { securityId: id, kind: kind as TapeLeg["kind"], strike, minutes: [] };
+      const at = dedupe ? leg.minutes.findIndex((m) => m.t === minute.t) : -1;
+      if (at >= 0) leg.minutes[at] = minute;
+      else leg.minutes.push(minute);
+      legs.set(id, leg);
+    };
+    // Stored rows are unique per (contract, minute); only the recorder's unsaved minutes can repeat one.
+    for (const row of rows) add(String(row.security_id), row.kind, Number(row.strike), { t: Number(row.t), close: Number(row.close), px: row.px }, false);
+    for (const row of store.unsavedMinutes(symbol, day)) if (!row.watch) add(row.securityId, row.kind, row.strike, { t: row.t, close: row.close, px: row.px }, true);
+    for (const leg of legs.values()) leg.minutes.sort((a, b) => a.t - b.t);
+    const at = Date.now();
+    const { book } = replayDay([...legs.values()], { lot: lot || 1, expiry, tune: crossTune(), cut, until: today ? at : undefined });
+    const value = { trades: book.trades, at };
+    cache.set(key, { at, value });
+    if (cache.size > 40) cache.delete(cache.keys().next().value!);
+    return value;
+  })().finally(() => busy.delete(key));
+  busy.set(key, work);
+  return work;
+}

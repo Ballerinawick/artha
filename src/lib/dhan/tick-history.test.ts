@@ -171,11 +171,32 @@ test("subscribeMessages: Dhan's 100-per-message limit, NSE_FNO, RequestCode 21",
 test("recorder carries the watch flag; desk rows default to watch=false", () => {
   const rec = new MinuteRecorder();
   rec.add("NIFTY", "1", "CE", 23100, ist(10, 0, 5), 100);
-  rec.add("NIFTY", "2", "PE", 23200, ist(10, 0, 5), 90, true);
+  rec.add("NIFTY", "2", "PE", 23200, ist(10, 0, 5), 90, 0, 0, true);
   rec.roll(ist(10, 2));
   const rows = rec.take(10);
   assert.deepEqual(rows.map((r) => [r.securityId, r.watch]), [["1", false], ["2", true]]);
   const cols = minuteColumns(rows);
-  assert.equal(cols.length, 9);
+  assert.equal(cols.length, 11); // + bid, ask (ten1)
   assert.deepEqual(cols[8], [false, true]);
+});
+
+test("recorder keeps best bid/ask per second next to the price; no quote -> null (older rows have none)", () => {
+  const rec = new MinuteRecorder();
+  rec.add("NIFTY", "7", "CE", 26000, ist(11, 0, 1), 100, 99.9, 100.1);
+  rec.add("NIFTY", "7", "CE", 26000, ist(11, 0, 1, 500), 100.05, 99.95, 100.15); // same second: last wins
+  rec.add("NIFTY", "7", "CE", 26000, ist(11, 0, 3), 100.2, 101, 100); // crossed book: price kept, quote ignored
+  rec.add("NIFTY", "8", "PE", 26000, ist(11, 0, 2), 90); // no depth at all
+  rec.roll(ist(11, 1));
+  const rows = rec.take(10);
+  const ce = rows.find((row) => row.securityId === "7")!;
+  assert.equal(ce.bid![1], 99.95);
+  assert.equal(ce.ask![1], 100.15);
+  assert.equal(ce.bid![3], null);
+  assert.equal(ce.px[3], 100.2);
+  const pe = rows.find((row) => row.securityId === "8")!;
+  assert.equal(pe.bid, null);
+  const cols = minuteColumns(rows);
+  assert.equal(cols.length, 11);
+  assert.ok(String(cols[9]![rows.indexOf(ce)]).startsWith("{NULL,99.95,NULL"));
+  assert.equal(cols[10]![rows.indexOf(pe)], null);
 });

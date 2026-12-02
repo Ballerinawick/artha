@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
 import type { BookSnap } from "./cross-math";
 
-export type BookSymbol = "NIFTY" | "BANKNIFTY";
+/** NIFTY or one of the configured stocks (BANKNIFTY is no longer traded, ten1). */
+export type BookSymbol = string;
 
 export type OrderIntent = {
   tradeId: string;
@@ -9,6 +10,8 @@ export type OrderIntent = {
   securityId: string;
   qty: number;
   symbol: BookSymbol;
+  /** Exchange lot of the contract (real qty = lots from /settings × lot, set at the gate). */
+  lot?: number;
   /** Paper time of this side (entryTs for a buy, exitTs for a sell). */
   ts?: number;
 };
@@ -36,19 +39,6 @@ export function liveOrdersEnabled(): boolean {
   return process.env.ARTHA_LIVE === "1";
 }
 
-/** BANKNIFTY trades (paper and, with ARTHA_LIVE=1, live) only with ARTHA_BANKNIFTY=1. Default OFF:
- *  its ticks are still recorded for the chart and replay, but it takes no entry and sends no order. */
-export function bankNiftyEnabled(env: NodeJS.Dict<string> = process.env): boolean {
-  return env.ARTHA_BANKNIFTY?.trim() === "1";
-}
-
-/** May this index take paper entries and reach the order path? NIFTY always; BANKNIFTY only when enabled. */
-export function indexTraded(symbol: string, env: NodeJS.Dict<string> = process.env): boolean {
-  if (symbol === "NIFTY") return true;
-  if (symbol === "BANKNIFTY") return bankNiftyEnabled(env);
-  return false;
-}
-
 /** Long is positive, short is negative, closed is zero. Dhan sends both shapes. */
 export function signedNet(positionType: string, netQty: number): number {
   const qty = Math.abs(netQty);
@@ -60,7 +50,7 @@ export function signedNet(positionType: string, netQty: number): number {
 }
 
 /**
- * One open lot per index. A new buy waits until every intraday contract of that index is flat.
+ * One open lot per instrument. A new buy waits until every intraday contract of that instrument is flat.
  * A sell never exceeds the long quantity, and never opens a short.
  */
 export function gateOrder(input: {
@@ -108,10 +98,13 @@ export function orderIntents(prev: BookSnap, next: BookSnap, symbol: BookSymbol)
   return intents;
 }
 
-/** Exact index match on Dhan's trading symbol. "NIFTY" must not catch NIFTYNXT50 or BANKNIFTY. */
+/** Exact underlying match on Dhan's trading symbol: "NIFTY" must not catch NIFTYNXT50 or BANKNIFTY,
+ *  "LT" must not catch LTIM or LTF, "SBIN" must not catch SBICARD. */
 export function symbolOfIndex(symbol: BookSymbol, tradingSymbol: string): boolean {
   const name = tradingSymbol.trim().toUpperCase();
-  const re = symbol === "BANKNIFTY" ? /^BANKNIFTY(?![A-Z0-9])/ : /^NIFTY(?![A-Z0-9])/;
+  const sym = symbol.trim().toUpperCase();
+  if (!/^[A-Z][A-Z0-9&-]{0,19}$/.test(sym)) return false;
+  const re = new RegExp(`^${sym.replace(/[&-]/g, (c) => `\\${c}`)}(?![A-Z0-9&])`);
   return re.test(name);
 }
 

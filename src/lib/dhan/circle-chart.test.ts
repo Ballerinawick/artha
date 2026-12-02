@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { atmLines, checkTrades, circlesOf, clock, groupByCircle, marketSteps, priceAt, replayDay, type LiveFill, type PaperTrade, type TapeLeg } from "./circle-chart.ts";
-import { DEFAULT_TUNE, type CrossTune } from "./cross-math.ts";
+import { DEFAULT_EXIT, DEFAULT_TUNE, type CrossTune } from "./cross-math.ts";
+
+/** The old exit rule (ARTHA_EXIT_MODE=turned), pinned by the tests written for it. */
+const TURNED: CrossTune = { ...DEFAULT_TUNE, exit: { ...DEFAULT_EXIT, mode: "turned" } };
+/** The cut before ten1 (entries from 09:15, flat 15:20), for the tests written for it. */
+const OLD_CUT = { firstEntry: 9 * 60 + 15, lastEntry: 15 * 60 + 20, flat: 15 * 60 + 20 };
 
 /** 1 Dec 2026 (Tuesday), IST hh:mm:ss -> epoch ms. */
 function ist(h: number, m: number, s = 0): number {
@@ -49,7 +54,7 @@ function bankDay(): TapeLeg[] {
 
 test("replay = the desk's reduceAtm: one CE trade 10:40:00 -> 10:44:00 on the 10:39 circle", () => {
   const legs = bankDay();
-  const { book, steps } = replayDay(legs, { lot: 30, expiry: "2026-12-29", tune: DEFAULT_TUNE });
+  const { book, steps } = replayDay(legs, { lot: 30, expiry: "2026-12-29", tune: TURNED, cut: OLD_CUT });
   assert.equal(steps[0]!.strike, 64400, "ATM from the future price, like the desk");
   assert.equal(book.trades.length, 1);
   const trade = book.trades[0]!;
@@ -63,8 +68,8 @@ test("replay = the desk's reduceAtm: one CE trade 10:40:00 -> 10:44:00 on the 10
 
 test("circles: the entered circle is linked to the trade; the late weak circle is marked, not bought", () => {
   const legs = bankDay();
-  const { book, steps } = replayDay(legs, { lot: 30, expiry: "2026-12-29", tune: DEFAULT_TUNE });
-  const circles = circlesOf(legs, steps, DEFAULT_TUNE, book.trades);
+  const { book, steps } = replayDay(legs, { lot: 30, expiry: "2026-12-29", tune: TURNED, cut: OLD_CUT });
+  const circles = circlesOf(legs, steps, TURNED, book.trades);
   const first = circles[0]!;
   assert.equal(clock(first.crossT), "10:39:00");
   assert.equal(first.side, "CE");
@@ -125,12 +130,12 @@ for (const tune of [DEFAULT_TUNE, { ...DEFAULT_TUNE, confirmBars: 2, maxWaitBars
 
 test("replay respects 'until' (live view of today) and an open trade is squared at 15:20", () => {
   const legs = bankDay();
-  const early = replayDay(legs, { lot: 30, expiry: "x", tune: DEFAULT_TUNE, until: ist(10, 42) });
+  const early = replayDay(legs, { lot: 30, expiry: "x", tune: TURNED, cut: OLD_CUT, until: ist(10, 42) });
   assert.equal(early.book.trades[0]!.status, "open");
   // Open a trade late and run past 15:20: it is closed "flat" at 15:20.
   const ce = series([[9, 15, 300], [15, 10, 305.5], [15, 11, 309], [15, 12, 310]], ist(15, 29));
   const pe = series([[9, 15, 310], [15, 10, 304.6], [15, 11, 303], [15, 12, 302.5]], ist(15, 29));
-  const late = replayDay([leg("F", "FUT", 0, series([[9, 15, 64410]], ist(15, 29))), leg("c", "CE", 64400, ce), leg("p", "PE", 64400, pe)], { lot: 30, expiry: "x", tune: DEFAULT_TUNE });
+  const late = replayDay([leg("F", "FUT", 0, series([[9, 15, 64410]], ist(15, 29))), leg("c", "CE", 64400, ce), leg("p", "PE", 64400, pe)], { lot: 30, expiry: "x", tune: TURNED, cut: OLD_CUT });
   const trade = late.book.trades[0]!;
   assert.equal(trade.exitWhy, "flat");
   assert.equal(clock(trade.exitTs!), "15:20:00", "reduceAtm squares it at the 15:20 close, as on the desk");
@@ -149,8 +154,8 @@ test("priceAt reads 1 s slots, falling back to the previous close", () => {
 
 test("validation: Dhan fills next to the paper are ok, far ones are late, missing ones are flagged", () => {
   const legs = bankDay();
-  const { book, steps } = replayDay(legs, { lot: 30, expiry: "x", tune: DEFAULT_TUNE });
-  const circles = circlesOf(legs, steps, DEFAULT_TUNE, book.trades);
+  const { book, steps } = replayDay(legs, { lot: 30, expiry: "x", tune: TURNED });
+  const circles = circlesOf(legs, steps, TURNED, book.trades);
   const t = book.trades[0]!;
   const paper: PaperTrade = {
     id: t.id, kind: "CE", strike: 64400, securityId: "ce400", entryTs: t.entryTs, exitTs: t.exitTs!, entry: 308, exit: 314,
@@ -290,7 +295,7 @@ test("BANKNIFTY 64600 1 Dec 13:09–13:40: deployed rules lose 3 trades and skip
   const { reverseDayLegs } = await import("./reverse-day.fixture.ts");
   const legs = reverseDayLegs();
   const run = (tune: CrossTune) => {
-    const { book, steps } = replayDay(legs, { lot: 30, expiry: "2026-12-30", tune });
+    const { book, steps } = replayDay(legs, { lot: 30, expiry: "2026-12-30", tune, cut: OLD_CUT });
     const trades = [...book.trades].reverse().map((t) => ({
       side: t.buy.type,
       in: clock(t.entryTs),
@@ -303,7 +308,7 @@ test("BANKNIFTY 64600 1 Dec 13:09–13:40: deployed rules lose 3 trades and skip
     return { trades, circles: circlesOf(legs, steps, tune, book.trades) };
   };
   // Deployed 5d9f997: gap 0.1%, no reverse. The three losing CE trades from the user's screen.
-  const before = run({ ...DEFAULT_TUNE, minGapPct: 0.1, reverse: false });
+  const before = run({ ...TURNED, minGapPct: 0.1, reverse: false });
   assert.deepEqual(before.trades.map((t) => [t.side, t.in, t.entry, t.out, t.exit, t.why]), [
     ["CE", "13:10:00", 1187.3, "13:11:00", 1179.25, "flipped"],
     ["CE", "13:12:00", 1196, "13:13:00", 1187.75, "flipped"],
@@ -315,7 +320,7 @@ test("BANKNIFTY 64600 1 Dec 13:09–13:40: deployed rules lose 3 trades and skip
   assert.equal(amber.side, "PE");
   assert.match(amber.note, /closed the CE trade at 13:35:00 \(turned\)/);
   // reverse1 defaults: the 13:10 cross (₹1.80 < ₹5.93) is not bought; the amber becomes a PE buy.
-  const after = run(DEFAULT_TUNE);
+  const after = run(TURNED);
   assert.deepEqual(after.trades.map((t) => [t.side, t.in, t.entry, t.out, t.exit, t.why]), [
     ["PE", "13:11:00", 1186, "13:12:00", 1182.5, "flipped"],
     ["CE", "13:12:00", 1196, "13:13:00", 1187.75, "flipped"],
@@ -326,4 +331,68 @@ test("BANKNIFTY 64600 1 Dec 13:09–13:40: deployed rules lose 3 trades and skip
   assert.equal(after.circles.find((c) => clock(c.t) === "13:34:28")!.status, "entered");
   const sum = (rows: { pnl: number }[]) => rows.reduce((a, r) => a + r.pnl, 0);
   assert.ok(sum(after.trades) > sum(before.trades));
+});
+
+test("history replay runs the exit watcher on the stored 1 s prices (px), like the live desk", () => {
+  const at = (h: number, m: number) => Date.UTC(2026, 11, 1, h - 5, m - 30);
+  const flat = (v: number) => Array.from({ length: 60 }, () => v);
+  const ce: TapeLeg = { securityId: "c", kind: "CE", strike: 64400, minutes: [] };
+  const pe: TapeLeg = { securityId: "p", kind: "PE", strike: 64400, minutes: [] };
+  const fut: TapeLeg = { securityId: "f", kind: "FUT", strike: 0, minutes: [] };
+  for (let m = 0; m < 12; m++) {
+    const t = at(10, m);
+    fut.minutes.push({ t, close: 64400, px: flat(64400) });
+    if (m < 5) {
+      ce.minutes.push({ t, close: 100, px: flat(100) });
+      pe.minutes.push({ t, close: 106, px: flat(106) });
+    } else if (m === 5) {
+      ce.minutes.push({ t, close: 104, px: flat(104) });
+      pe.minutes.push({ t, close: 98, px: flat(98) });
+    } else if (m === 6) {
+      // lead 6 at entry -> 12 -> 15 (peak) -> 13 -> 11.5 at :40 (gave back 3.5 >= ₹3): sell
+      const c: number[] = [], p: number[] = [];
+      for (let s = 0; s < 60; s++) {
+        const [cv, pv] = s < 10 ? [104, 98] : s < 20 ? [108, 96] : s < 30 ? [110, 95] : s < 40 ? [109, 96] : [108, 96.5];
+        c.push(cv);
+        p.push(pv);
+      }
+      ce.minutes.push({ t, close: 108, px: c });
+      pe.minutes.push({ t, close: 96.5, px: p });
+    } else {
+      ce.minutes.push({ t, close: 108, px: flat(108) });
+      pe.minutes.push({ t, close: 96.5, px: flat(96.5) });
+    }
+  }
+  const { book } = replayDay([fut, ce, pe], { lot: 30, expiry: "x", tune: DEFAULT_TUNE });
+  const trade = book.trades.find((t) => t.buy.type === "CE")!;
+  assert.equal(trade.entryTs, at(10, 6));
+  assert.equal(trade.exitWhy, "shrank");
+  assert.equal(trade.exitTs, at(10, 6) + 40_000);
+  assert.equal(trade.buy.exit, 108);
+  // Closes only (no px): the watcher sees just the closes, so the exit can only come later.
+  const strip = (leg: TapeLeg): TapeLeg => ({ ...leg, minutes: leg.minutes.map((m) => ({ t: m.t, close: m.close })) });
+  const closesOnly = replayDay([fut, ce, pe].map(strip), { lot: 30, expiry: "x", tune: DEFAULT_TUNE });
+  const late = closesOnly.book.trades.find((t) => t.buy.type === "CE")!;
+  assert.ok(late.exitTs == null || late.exitTs > trade.exitTs!);
+});
+
+test("no entry before 09:30 by default, square-off at 15:15", () => {
+  const at = (h: number, m: number) => Date.UTC(2026, 11, 1, h - 5, m - 30);
+  const mk = (id: string, kind: "CE" | "PE" | "FUT", value: (m: number) => number): TapeLeg => ({
+    securityId: id, kind, strike: kind === "FUT" ? 0 : 64400,
+    minutes: Array.from({ length: 30 }, (_, m) => ({ t: at(9, 15) + m * 60_000, close: value(m) })),
+  });
+  // A clean cross at the 09:20 close: before 09:30, so no trade.
+  const early = replayDay([mk("f", "FUT", () => 64400), mk("c", "CE", (m) => (m < 5 ? 100 : 110)), mk("p", "PE", (m) => (m < 5 ? 106 : 96))], { lot: 30, expiry: "x", tune: DEFAULT_TUNE });
+  assert.equal(early.book.trades.length, 0);
+  const day = (m: number) => at(15, 0) + m * 60_000;
+  const mk2 = (id: string, kind: "CE" | "PE" | "FUT", value: (m: number) => number): TapeLeg => ({
+    securityId: id, kind, strike: kind === "FUT" ? 0 : 64400,
+    minutes: Array.from({ length: 25 }, (_, m) => ({ t: day(m), close: value(m) })),
+  });
+  // Cross at 15:05, then the CE keeps rising: held until the 15:15 square-off.
+  const out = replayDay([mk2("f", "FUT", () => 64400), mk2("c", "CE", (m) => (m < 5 ? 100 : 110 + m)), mk2("p", "PE", (m) => (m < 5 ? 106 : 96 - m * 0.2))], { lot: 30, expiry: "x", tune: DEFAULT_TUNE });
+  const trade = out.book.trades[0]!;
+  assert.equal(trade.exitWhy, "flat");
+  assert.equal(new Date(trade.exitTs! + 19800000).toISOString().slice(11, 16), "15:15");
 });

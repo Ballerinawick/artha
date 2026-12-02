@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { DEFAULT_STOCKS, stockBooksFromRows, stockLineFilter, stockList, stockLiveRequested, stockOrdersAllowed } from "./stock-desk.ts";
+import { DEFAULT_STOCKS, stockBooksFromRows, stockLineFilter, stockList, stockOrdersAllowed } from "./stock-desk.ts";
 
 const HEADER =
   "SEM_EXM_EXCH_ID,SEM_SEGMENT,SEM_SMST_SECURITY_ID,SEM_INSTRUMENT_NAME,SEM_EXPIRY_CODE,SEM_TRADING_SYMBOL,SEM_LOT_UNITS,SEM_CUSTOM_SYMBOL,SEM_EXPIRY_DATE,SEM_STRIKE_PRICE,SEM_OPTION_TYPE,SEM_TICK_SIZE,SEM_EXPIRY_FLAG,SEM_EXCH_INSTRUMENT_TYPE,SEM_SERIES,SM_SYMBOL_NAME".split(",");
@@ -23,20 +23,22 @@ const LINES = [
 ];
 const rows = (lines: string[]) => lines.map((line) => { const col = line.split(","); return (name: string) => col[HEADER.indexOf(name)] ?? ""; });
 
-test("stockList: default five, env list cleaned, 'off' turns it off", () => {
-  assert.deepEqual(stockList({}), ["RELIANCE", "HDFCBANK", "ICICIBANK", "INFY", "SBIN"]);
-  assert.deepEqual(DEFAULT_STOCKS, ["RELIANCE", "HDFCBANK", "ICICIBANK", "INFY", "SBIN"]);
+test("stockList: default ten, env list cleaned, 'off' turns it off", () => {
+  assert.deepEqual(stockList({}), ["RELIANCE", "HDFCBANK", "ICICIBANK", "INFY", "SBIN", "TCS", "AXISBANK", "BHARTIARTL", "LT", "KOTAKBANK"]);
+  assert.deepEqual(DEFAULT_STOCKS, ["RELIANCE", "HDFCBANK", "ICICIBANK", "INFY", "SBIN", "TCS", "AXISBANK", "BHARTIARTL", "LT", "KOTAKBANK"]);
+  assert.deepEqual(stockList({ ARTHA_STOCKS: "a,b,c,d,e,f,g,h,i,j,k,l" }).length, 10, "at most ten");
   assert.deepEqual(stockList({ ARTHA_STOCKS: " tcs, infy ,INFY,bad sym,NIFTY,M&M" }), ["TCS", "INFY", "M&M"]);
   assert.deepEqual(stockList({ ARTHA_STOCKS: "off" }), []);
   assert.deepEqual(stockList({ ARTHA_STOCKS: "0" }), []);
 });
 
-test("stock orders: never without both flags, and not wired at all in this build", () => {
-  assert.equal(stockLiveRequested({}), false);
-  assert.equal(stockLiveRequested({ ARTHA_LIVE: "1" }), false, "index live switch alone is not enough");
-  assert.equal(stockLiveRequested({ ARTHA_LIVE_STOCKS: "1" }), false);
-  assert.equal(stockLiveRequested({ ARTHA_LIVE: "1", ARTHA_LIVE_STOCKS: "1" }), true);
-  assert.equal(stockOrdersAllowed({ ARTHA_LIVE: "1", ARTHA_LIVE_STOCKS: "1" }), false);
+test("stock orders: only with ARTHA_LIVE=1 AND that stock's /settings switch ON", () => {
+  const on = new Map([["TCS", { symbol: "TCS", live: true, lots: 1 }]]);
+  for (const sym of DEFAULT_STOCKS) {
+    assert.equal(stockOrdersAllowed(sym, new Map(), { ARTHA_LIVE: "1" }), false, `${sym}: default settings are OFF`);
+    assert.equal(stockOrdersAllowed(sym, on, {}), false, `${sym}: ARTHA_LIVE off`);
+    assert.equal(stockOrdersAllowed(sym, on, { ARTHA_LIVE: "1", ARTHA_LIVE_STOCKS: "1" }), sym === "TCS");
+  }
 });
 
 test("instrument master: nearest live monthly expiry, CE+PE strikes, lot, same-month future", () => {

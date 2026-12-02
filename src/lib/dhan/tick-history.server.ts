@@ -27,6 +27,9 @@ create table if not exists tick_minute (
 );
 create index if not exists tick_minute_day_idx on tick_minute (day, symbol);
 alter table tick_minute add column if not exists watch boolean not null default false;
+-- Best bid / ask per second (ten1). Null on rows written before it.
+alter table tick_minute add column if not exists bid real[];
+alter table tick_minute add column if not exists ask real[];
 create table if not exists live_fill (
   order_id text primary key,
   day text not null,
@@ -132,10 +135,10 @@ export async function historyQuery<T>(text: string, params: unknown[] = []): Pro
 }
 
 /** Called for every feed tick of a desk leg. Memory only; cannot throw. */
-export function recordTick(symbol: string, securityId: string, kind: LegKind, strike: number, ts: number, ltp: number, watch = false): void {
+export function recordTick(symbol: string, securityId: string, kind: LegKind, strike: number, ts: number, ltp: number, bid = 0, ask = 0, watch = false): void {
   try {
     if (!historyEnabled()) return;
-    state().recorder.add(symbol, securityId, kind, strike, ts, ltp, watch);
+    state().recorder.add(symbol, securityId, kind, strike, ts, ltp, bid, ask, watch);
     startWriter();
   } catch {
     /* history must never affect the desk */
@@ -208,12 +211,16 @@ export async function writeOnce(): Promise<void> {
 async function insertMinutes(rows: MinuteRow[]) {
   // A restart can write the same minute twice (part before, part after): merge second by second.
   await historyQuery(
-    `insert into tick_minute (day, symbol, security_id, kind, strike, t, close, px, watch)
-     select day, symbol, security_id, kind, strike, t, close, px::real[], watch
-       from unnest($1::text[], $2::text[], $3::int[], $4::text[], $5::real[], $6::bigint[], $7::real[], $8::text[], $9::bool[])
-         as u(day, symbol, security_id, kind, strike, t, close, px, watch)
+    `insert into tick_minute (day, symbol, security_id, kind, strike, t, close, px, watch, bid, ask)
+     select day, symbol, security_id, kind, strike, t, close, px::real[], watch, bid::real[], ask::real[]
+       from unnest($1::text[], $2::text[], $3::int[], $4::text[], $5::real[], $6::bigint[], $7::real[], $8::text[], $9::bool[], $10::text[], $11::text[])
+         as u(day, symbol, security_id, kind, strike, t, close, px, watch, bid, ask)
      on conflict (symbol, security_id, t) do update set
        watch = tick_minute.watch and excluded.watch,
+       bid = case when excluded.bid is null then tick_minute.bid when tick_minute.bid is null then excluded.bid
+                  else (select array_agg(coalesce(n, o) order by i) from unnest(excluded.bid, tick_minute.bid) with ordinality as m(n, o, i)) end,
+       ask = case when excluded.ask is null then tick_minute.ask when tick_minute.ask is null then excluded.ask
+                  else (select array_agg(coalesce(n, o) order by i) from unnest(excluded.ask, tick_minute.ask) with ordinality as m(n, o, i)) end,
        px = (select array_agg(coalesce(n, o) order by i)
              from unnest(excluded.px, tick_minute.px) with ordinality as m(n, o, i)),
        close = coalesce((select coalesce(n, o)

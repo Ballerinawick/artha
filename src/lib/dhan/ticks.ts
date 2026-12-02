@@ -88,8 +88,10 @@ function readPacket(
   }
   if (code === 8 && size >= 62) {
     const depth = offset + 62;
-    const bid = size >= depth + 20 ? view.getFloat32(depth + 12, true) : 0;
-    const ask = size >= depth + 20 ? view.getFloat32(depth + 16, true) : 0;
+    // Best level of the depth: 20 bytes from byte 62 of the packet (size is the packet's own length,
+    // so compare with 62 + 20, not with the absolute offset: a second packet in one frame kept 0 before).
+    const bid = size >= 62 + 20 ? view.getFloat32(depth + 12, true) : 0;
+    const ask = size >= 62 + 20 ? view.getFloat32(depth + 16, true) : 0;
     const atp = view.getFloat32(offset + 18, true);
     return {
       ...base,

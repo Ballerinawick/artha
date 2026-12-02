@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { nextDayFile } from "./day-tape.ts";
-import { DEFAULT_TUNE, EMPTY_BOOK, LIVE_COOLDOWN_MS, LIVE_HOLD_MS, crossFrame, crossPnl, crossTune, reduceAtm, type BookSnap, type CrossTrade, type WaveLeg } from "./cross-math.ts";
+import { DEFAULT_EXIT, DEFAULT_TUNE, EMPTY_BOOK, LIVE_COOLDOWN_MS, LIVE_HOLD_MS, crossFrame, crossPnl, crossTune, flipOf, givebackOf, reduceAtm, type BookSnap, type CrossTrade, type CrossTune, type WaveLeg } from "./cross-math.ts";
 import { contractIsLive, niftyWeekday, pickExpiry } from "./week.ts";
 
 /** Wednesday 21 Oct 2026, minute offset from 09:15 IST. */
@@ -424,6 +424,9 @@ test("live frame does not exit in the first 3 s, and does not re-enter until the
 
 // ---------- "close" frame: confirmed 1-minute candle closes, acted on at the close ----------
 
+/** The old exit rule (ARTHA_EXIT_MODE=turned): these tests pin it; the exit watcher has its own tests. */
+const TURNED: CrossTune = { ...DEFAULT_TUNE, exit: { ...DEFAULT_EXIT, mode: "turned" } };
+
 /** 1 Dec 2026 (Tuesday), IST hh:mm:ss. */
 function ist(h: number, m: number, sec = 0): number {
   return Date.UTC(2026, 11, 1, h - 5, m - 30, sec);
@@ -431,7 +434,7 @@ function ist(h: number, m: number, sec = 0): number {
 
 /** Feed prints into legs the way watcher onTicks does (minute bars keyed by minute start holding the
  *  last price, plus 1 s prints), and call reduceAtm once per `every` ms, as the desk does per tick. */
-function replay(frame: "close" | "live", ce: [number, number][], pe: [number, number][], from: number, to: number, every = 1000): BookSnap {
+function replay(frame: "close" | "live", ce: [number, number][], pe: [number, number][], from: number, to: number, every = 1000, tune: CrossTune = TURNED): BookSnap {
   const mk = (id: string, type: "CE" | "PE"): WaveLeg => ({ contract: { securityId: id, type, strike: 64400 }, ltp: 0, bars: [], prints: [] });
   const legs = [mk("c", "CE"), mk("p", "PE")];
   const feeds = [ce, pe];
@@ -452,7 +455,7 @@ function replay(frame: "close" | "live", ce: [number, number][], pe: [number, nu
         leg.prints.push({ t, c });
       }
     }
-    book = reduceAtm(book, legs, 30, "2026-12-30", 64400, now, undefined, frame);
+    book = reduceAtm(book, legs, 30, "2026-12-30", 64400, now, undefined, frame, tune);
   }
   return book;
 }
@@ -551,9 +554,9 @@ test("close frame: a turn exits at the close that confirms it (one candle after 
   const ce = closes("c", "CE", [[ist(9, 20), 710], [ist(9, 21), 698], [ist(9, 22), 690], [ist(9, 23), 694]]);
   const pe = closes("p", "PE", [[ist(9, 20), 700], [ist(9, 21), 706], [ist(9, 22), 714], [ist(9, 23), 711]]);
   // lead: 09:21 → 8, 09:22 → 24 (peak), 09:23 → 17 (gave back 7)
-  const open = reduceAtm(EMPTY_BOOK, [ce, pe], 30, "2026-12-30", 64400, ist(9, 23, 30), undefined, "close");
+  const open = reduceAtm(EMPTY_BOOK, [ce, pe], 30, "2026-12-30", 64400, ist(9, 23, 30), undefined, "close", TURNED);
   assert.equal(open.trades[0]?.status, "open");
-  const closed = reduceAtm(open, [ce, pe], 30, "2026-12-30", 64400, ist(9, 24, 0) + 200, undefined, "close");
+  const closed = reduceAtm(open, [ce, pe], 30, "2026-12-30", 64400, ist(9, 24, 0) + 200, undefined, "close", TURNED);
   assert.equal(closed.trades[0]?.status, "closed");
   assert.equal(closed.trades[0]?.exitWhy, "turned");
   assert.equal(closed.trades[0]?.exitTs, ist(9, 24)); // close of 09:23, not the 09:22 peak
@@ -563,7 +566,7 @@ test("close frame: a turn exits at the close that confirms it (one candle after 
 test("close frame: a flip exit on a confirmed opposite circle reverses into the other leg on that close", () => {
   const ce = closes("c", "CE", [[ist(9, 20), 710], [ist(9, 21), 698], [ist(9, 22), 712]]);
   const pe = closes("p", "PE", [[ist(9, 20), 700], [ist(9, 21), 706], [ist(9, 22), 696]]);
-  const book = reduceAtm(EMPTY_BOOK, [ce, pe], 30, "2026-12-30", 64400, ist(9, 23, 1), undefined, "close");
+  const book = reduceAtm(EMPTY_BOOK, [ce, pe], 30, "2026-12-30", 64400, ist(9, 23, 1), undefined, "close", TURNED);
   assert.equal(book.total, 2);
   const [rev, first] = book.trades;
   assert.equal(first?.buy.type, "PE");
@@ -574,7 +577,7 @@ test("close frame: a flip exit on a confirmed opposite circle reverses into the 
   assert.equal(rev?.buy.entry, 712);
   assert.equal(rev?.status, "open");
   // ARTHA_CROSS_REVERSE=0: the old rule (exit, then wait for a new circle).
-  const old = reduceAtm(EMPTY_BOOK, [ce, pe], 30, "2026-12-30", 64400, ist(9, 23, 1), undefined, "close", crossTune({ ARTHA_CROSS_REVERSE: "0" }));
+  const old = reduceAtm(EMPTY_BOOK, [ce, pe], 30, "2026-12-30", 64400, ist(9, 23, 1), undefined, "close", crossTune({ ARTHA_CROSS_REVERSE: "0", ARTHA_EXIT_MODE: "turned" }));
   assert.equal(old.total, 1);
   assert.equal(old.trades[0]?.exitWhy, "flipped");
 });
@@ -583,7 +586,7 @@ test("close frame: no reverse into a weak opposite cross (gap under the minimum)
   // 09:22: CE back ahead by ₹2.40 (flip exit), needed ₹3.52; 09:23 swaps back by ₹0.50 (also weak): no trade.
   const ce = closes("c", "CE", [[ist(9, 20), 710], [ist(9, 21), 698], [ist(9, 22), 704.2], [ist(9, 23), 703]]);
   const pe = closes("p", "PE", [[ist(9, 20), 700], [ist(9, 21), 706], [ist(9, 22), 701.8], [ist(9, 23), 703.5]]);
-  const book = reduceAtm(EMPTY_BOOK, [ce, pe], 30, "2026-12-30", 64400, ist(9, 24, 1), undefined, "close");
+  const book = reduceAtm(EMPTY_BOOK, [ce, pe], 30, "2026-12-30", 64400, ist(9, 24, 1), undefined, "close", TURNED);
   assert.equal(book.total, 1);
   assert.equal(book.trades[0]?.exitWhy, "flipped");
 });
@@ -594,13 +597,13 @@ test("close frame: a flip whose opposite circle confirms a candle after the exit
   // the 09:24:00 close @ 707. With ARTHA_CROSS_REVERSE=0 it is not bought (old rule).
   const ce = closes("c", "CE", [[ist(9, 20), 710], [ist(9, 21), 698], [ist(9, 22), 702.5], [ist(9, 23), 707]]);
   const pe = closes("p", "PE", [[ist(9, 20), 700], [ist(9, 21), 706], [ist(9, 22), 700.5], [ist(9, 23), 697]]);
-  const book = reduceAtm(EMPTY_BOOK, [ce, pe], 30, "2026-12-30", 64400, ist(9, 24, 1), undefined, "close");
+  const book = reduceAtm(EMPTY_BOOK, [ce, pe], 30, "2026-12-30", 64400, ist(9, 24, 1), undefined, "close", TURNED);
   assert.equal(book.total, 2);
   assert.equal(book.trades[1]?.exitWhy, "flipped");
   assert.equal(book.trades[0]?.buy.type, "CE");
   assert.equal(book.trades[0]?.entryTs, ist(9, 24));
   assert.equal(book.trades[0]?.buy.entry, 707);
-  const old = reduceAtm(EMPTY_BOOK, [ce, pe], 30, "2026-12-30", 64400, ist(9, 24, 1), undefined, "close", crossTune({ ARTHA_CROSS_REVERSE: "off" }));
+  const old = reduceAtm(EMPTY_BOOK, [ce, pe], 30, "2026-12-30", 64400, ist(9, 24, 1), undefined, "close", crossTune({ ARTHA_CROSS_REVERSE: "off", ARTHA_EXIT_MODE: "turned" }));
   assert.equal(old.total, 1);
 });
 
@@ -647,7 +650,7 @@ test("user's 1 Dec chart: circle 09:30:39, expansion, next circle 09:44:51 → o
 test("choppy closes around the circle: ARTHA_CROSS_CONFIRM_BARS=2 still gives one trade per circle", () => {
   // Gap noise ±₹3 makes candle closes cross back and forth right at each circle.
   const { ce, pe } = chartDay(1.5);
-  const tune = { ...DEFAULT_TUNE, confirmBars: 2, maxWaitBars: 3 };
+  const tune = { ...TURNED, confirmBars: 2, maxWaitBars: 3 };
   let book: BookSnap = EMPTY_BOOK;
   const legs: WaveLeg[] = [
     { contract: { securityId: "c", type: "CE", strike: 64400 }, ltp: 0, bars: [], prints: [] },
@@ -671,4 +674,83 @@ test("choppy closes around the circle: ARTHA_CROSS_CONFIRM_BARS=2 still gives on
   assert.deepEqual(trades.map((t) => t.buy.type), ["CE", "PE"]);
   assert.equal(trades[0]?.entryTs, ist(9, 32));
   assert.equal(trades[0]?.exitWhy, "turned");
+});
+
+// ---------- exit watcher (ARTHA_EXIT_MODE=watch, the default) ----------
+
+/** 10:00–10:05 PE ahead (CE 100 / PE 106); the 10:05 candle closes CE 104 / PE 98, so CE is bought at
+ *  the 10:06:00 close @ 104 with a ₹6 lead. `after` = [sec after 10:06, ce, pe] prints. */
+function watchDay(after: [number, number, number][]): { ce: [number, number][]; pe: [number, number][] } {
+  const ce: [number, number][] = [];
+  const pe: [number, number][] = [];
+  for (let t = ist(10, 0); t < ist(10, 5); t += 10_000) {
+    ce.push([t, 100]);
+    pe.push([t, 106]);
+  }
+  for (let t = ist(10, 5); t < ist(10, 6); t += 10_000) {
+    ce.push([t, 104]);
+    pe.push([t, 98]);
+  }
+  for (const [sec, c, p] of after) {
+    ce.push([ist(10, 6, sec), c]);
+    pe.push([ist(10, 6, sec), p]);
+  }
+  return { ce, pe };
+}
+
+test("watcher: sells when the lead falls from its peak by max(₹3, 30% of the gain), on the tick", () => {
+  // lead: 6 at entry -> 12 -> 15 (peak, gain 9: giveback max(3, 2.7) = 3) -> 13 (down 2, hold) -> 11.5 (down 3.5, sell)
+  const { ce, pe } = watchDay([[10, 108, 96], [20, 110, 95], [30, 109, 96], [40, 108, 96.5], [50, 107, 97]]);
+  const book = replay("close", ce, pe, ist(10, 0), ist(10, 8), 1000, DEFAULT_TUNE);
+  const trade = book.trades.find((t) => t.buy.type === "CE")!;
+  assert.equal(trade.entryTs, ist(10, 6));
+  assert.equal(trade.buy.entry, 104);
+  assert.equal(trade.status, "closed");
+  assert.equal(trade.exitWhy, "shrank");
+  assert.equal(trade.exitTs, ist(10, 6, 40));
+  assert.equal(trade.buy.exit, 108);
+});
+
+test("watcher: starts at the entry (no ₹5 arming): a ₹3 drop from the entry lead sells", () => {
+  const { ce, pe } = watchDay([[10, 103, 99.5], [20, 102, 99], [30, 102, 99]]);
+  const watch = replay("close", ce, pe, ist(10, 0), ist(10, 7), 1000, DEFAULT_TUNE);
+  const trade = watch.trades.find((t) => t.buy.type === "CE")!;
+  assert.equal(trade.exitWhy, "shrank");
+  assert.equal(trade.exitTs, ist(10, 6, 20));
+  // The old rule needs ₹5 of expansion first, so it is still holding.
+  const old = replay("close", ce, pe, ist(10, 0), ist(10, 7), 1000, TURNED);
+  assert.equal(old.trades.find((t) => t.buy.type === "CE")!.status, "open");
+});
+
+test("watcher: a big run gets a bigger giveback (30% of the gain)", () => {
+  // lead 6 -> 36 (gain 30: giveback 9) -> 29 (down 7: hold) -> 26 (down 10: sell)
+  const { ce, pe } = watchDay([[10, 120, 90], [20, 125, 89], [30, 120, 91], [40, 118, 92]]);
+  const book = replay("close", ce, pe, ist(10, 0), ist(10, 7), 1000, DEFAULT_TUNE);
+  const trade = book.trades.find((t) => t.buy.type === "CE")!;
+  assert.equal(trade.exitTs, ist(10, 6, 40));
+  assert.equal(trade.buy.exit, 118);
+});
+
+test("watcher: giveback and flip scale; cheap premiums get a smaller flip", () => {
+  assert.equal(givebackOf(DEFAULT_EXIT, 100, 0), 3);
+  assert.equal(givebackOf(DEFAULT_EXIT, 100, 20), 6);
+  assert.equal(givebackOf(DEFAULT_EXIT, 100, -4), 3);
+  assert.equal(givebackOf({ ...DEFAULT_EXIT, giveMin: 1, giveMinPct: 2 }, 300, 0), 6);
+  assert.equal(givebackOf({ ...DEFAULT_EXIT, giveMin: 1.5, givePct: 10 }, 20, 10), 1.5);
+  assert.equal(flipOf(DEFAULT_EXIT, 100), 2);
+  assert.equal(flipOf(DEFAULT_EXIT, 20), 1);
+  assert.equal(flipOf(DEFAULT_EXIT, 4), 0.5);
+  assert.equal(flipOf({ ...DEFAULT_EXIT, flipPct: 0 }, 4), 2);
+});
+
+test("watcher tunables come from env with safe fallbacks", () => {
+  assert.deepEqual(crossTune({}).exit, DEFAULT_EXIT);
+  assert.equal(DEFAULT_EXIT.mode, "watch");
+  const t = crossTune({ ARTHA_EXIT_GIVE_MIN: "1.5", ARTHA_EXIT_GIVE_PCT: "10", ARTHA_EXIT_GIVE_MIN_PCT: "2", ARTHA_EXIT_FLIP_PCT: "0" }).exit!;
+  assert.deepEqual(t, { mode: "watch", giveMin: 1.5, giveMinPct: 2, givePct: 10, flipPct: 0 });
+  const bad = crossTune({ ARTHA_EXIT_GIVE_MIN: "0", ARTHA_EXIT_GIVE_PCT: "200", ARTHA_EXIT_MODE: "whatever" }).exit!;
+  assert.equal(bad.giveMin, DEFAULT_EXIT.giveMin);
+  assert.equal(bad.givePct, DEFAULT_EXIT.givePct);
+  assert.equal(bad.mode, "watch");
+  assert.equal(crossTune({ ARTHA_EXIT_MODE: " Turned " }).exit!.mode, "turned");
 });
