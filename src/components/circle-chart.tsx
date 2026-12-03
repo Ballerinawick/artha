@@ -661,6 +661,7 @@ function TradesByCircle(props: {
                     <span key={t.id} className="mr-3 inline-block tabular-nums">
                       {t.kind} buy {clock(t.entryTs)} @ {money(t.entry)}
                       {t.exitTs ? ` → sell ${clock(t.exitTs)} @ ${money(t.exit)} (${t.exitWhy ?? ""})` : " · open"}
+                      {t.peak != null ? <span className="text-muted"> · peak {money(t.peak)}{t.exit != null ? ` (exit ${signed(t.exit - t.peak, 2)})` : ""}</span> : null}
                       {t.pnl != null ? <span className={t.pnl >= 0 ? "text-up" : "text-down"}> {signed(t.pnl, 0)}</span> : null}
                     </span>
                   ))}
@@ -846,7 +847,13 @@ function Legend({ tune, frame, history, cut, server }: { tune?: CircleDay["tune"
       {tune ? (
         <span>
           Rule: {frame === "close" ? "confirmed 1m close" : `frame ${frame}`}, gap ≥ max(₹{tune.minGap}, {tune.minGapPct}%), {tune.confirmBars} close{tune.confirmBars > 1 ? "s" : ""}
-          {exit ? (exit.mode === "watch" ? ` · exit: lead gives back max(₹${exit.giveMin}${exit.giveMinPct ? `, ${exit.giveMinPct}% of premium` : ""}, ${exit.givePct}% of gain) from its peak` : " · exit: turned (old rule)") : ""}
+          {exit
+            ? exit.mode === "dyn"
+              ? ` · exit: stop ${exit.dyn?.kInit ?? "?"}× the contract's own 1-minute noise below entry until it is ${exit.dyn?.armK ?? "?"}× noise up, then sell when the LTP is ${exit.dyn?.k ?? "?"}× noise back from its peak (each distance ${exit.dyn?.floorPct ?? "?"}–${exit.dyn?.capPct ?? "?"}% of premium)${exit.dyn?.lockAt ? `, never below costs once ${exit.dyn.lockAt}× costs up` : ""}`
+              : exit.mode === "watch"
+                ? ` · exit: lead gives back max(₹${exit.giveMin}${exit.giveMinPct ? `, ${exit.giveMinPct}% of premium` : ""}, ${exit.givePct}% of gain) from its peak`
+                : " · exit: turned (old rule)"
+            : ""}
           {cut ? ` · entries ${hhmm(cut.firstEntry ?? 555)}–${hhmm(cut.lastEntry)}, square-off ${hhmm(cut.flat)}` : ""}
           {server ? " · replay with 1 s prices (server)" : " · replay on closes"}
         </span>

@@ -375,7 +375,22 @@ export type PaperTrade = {
   symbol?: string;
   pnl?: number | null;
   lot?: number;
+  /** Highest 1 s LTP of the bought leg from entry to exit (or now), from the stored prices; null if unknown. */
+  peak?: number | null;
 };
+
+/** Highest 1 s price in (entryTs, end] from per-minute px arrays (px[s] is second s of minute t). */
+export function peakFromMinutes(entryTs: number, end: number, minutes: { t: number; px?: (number | null)[] | null }[], start: number | null = null): number | null {
+  let best = start;
+  for (const m of minutes) {
+    if (!m.px || m.t + 60_000 <= entryTs || m.t > end) continue;
+    m.px.forEach((v, sec) => {
+      const t = m.t + sec * 1000;
+      if (v != null && v > 0 && t > entryTs && t <= end && (best == null || v > best)) best = v;
+    });
+  }
+  return best;
+}
 
 export type CircleGroup = { key: string; symbol: string; circleTs: number; strike: number; trades: PaperTrade[]; pnl: number };
 

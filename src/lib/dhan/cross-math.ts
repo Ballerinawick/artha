@@ -66,21 +66,72 @@ export type CrossTune = {
  * "turned" is the old rule: on 1-minute closes, a ₹5 lead that gives back ₹2.
  */
 export type ExitTune = {
-  mode: "watch" | "turned";
+  mode: "watch" | "turned" | "dyn";
   giveMin: number;
   giveMinPct: number;
   givePct: number;
   /** "flipped" at a close when the other leg leads by min(₹2, max(₹0.5, flipPct% of the entry price)); 0 = always ₹2. */
   flipPct?: number;
+  /** "dyn" only (see DynExit). Absent fields take DEFAULT_DYN. */
+  dyn?: Partial<DynExit>;
+};
+
+/**
+ * Dynamic exit ("dyn", the default since dyn1): a peak-LTP trailing exit on the HELD leg, scaled to that
+ * contract's own movement. No fixed rupee thresholds anywhere in it.
+ *
+ *   noise = median |change of the held leg's 1-minute close| over the last `noiseMins` completed minutes
+ *           before the entry (closes from 09:16; a missing minute breaks the chain), frozen at entry so the
+ *           live desk and the history replay use the same number. Fewer than `minSamples` changes (a strike
+ *           that just became ATM): noise = fallbackPct % of the entry price.
+ *   Every distance below is clamped to [floorPct %, capPct %] of the entry price.
+ *
+ *   From the entry, on every 1 s print and every close, keep the highest LTP of the held leg since entry.
+ *   1. Until that peak is armK × noise above the entry: exit only if the LTP falls kInit × noise below the
+ *      entry ("stopped"). A confirmed entry often dips first; a tight trail here sold the AXISBANK 09:31
+ *      trade at 09:32 before it ran to 37.
+ *   2. After that: exit as soon as the LTP is k × noise back from the peak ("shrank"), i.e. close to the max.
+ *   "flipped" (the other leg ahead by flipPct % of the entry price at a close) and the 15:15 square-off stay.
+ *
+ * Optional profit lock (lockAt > 0, off by default): costUnit = (CROSS_BROKERAGE + 2 ticks × qty) / qty,
+ * this trade's own round-trip cost per unit. Once the LTP has been at entry + lockAt × costUnit, the trade
+ * exits ("locked") when the LTP is back at entry + costUnit.
+ */
+export type DynExit = {
+  /** Trailing giveback from the peak LTP once armed, in noise units. */
+  k: number;
+  /** Before it is armed: stop when the LTP is this many noise units below the entry. */
+  kInit: number;
+  /** Armed once the peak LTP is this many noise units above the entry. */
+  armK: number;
+  noiseMins: number;
+  floorPct: number;
+  capPct: number;
+  minSamples: number;
+  fallbackPct: number;
+  lockAt: number;
 };
 
 // Tuned on 30 Nov + 1 Dec real ticks (ten1): ₹1.5 / 10% lost more than the old "turned" rule after costs;
 // a ₹3 floor with 30% of the gain was the simplest setting ahead of it with both ATM anchors.
-export const DEFAULT_EXIT: ExitTune = { mode: "watch", giveMin: 3, giveMinPct: 0, givePct: 30, flipPct: 5 };
+/** The ten1 rule (fixed ₹3 floor / 30% of gain), kept for ARTHA_EXIT_MODE=watch. */
+export const WATCH_EXIT: ExitTune = { mode: "watch", giveMin: 3, giveMinPct: 0, givePct: 30, flipPct: 5 };
+// dyn1 defaults, from 33 real trades on 11-30 … 12-03 (entries unchanged; see the dyn1 PR for the grids):
+// a wide first stop (6× noise) survives the dip that usually follows a confirmed entry; once the LTP is
+// 1× noise above the entry the exit trails 1× noise from the peak. kInit 4 cut too many winners early;
+// k 0.5 or 1.25+ and armK 0.5 or 2+ were clearly worse. The profit lock cost money on this sample, so it
+// is off by default (ARTHA_EXIT_LOCK_AT=2 turns it on).
+export const DEFAULT_DYN: DynExit = { k: 1, kInit: 6, armK: 1, noiseMins: 15, floorPct: 0.5, capPct: 10, minSamples: 5, fallbackPct: 2, lockAt: 0 };
+export const DEFAULT_EXIT: ExitTune = { ...WATCH_EXIT, mode: "dyn", dyn: DEFAULT_DYN };
 
 // minGapPct 0.5: a BANKNIFTY ATM near ₹1,180 needs ~₹5.9, NIFTY near ₹100 still ₹1 (the floor).
 // 0.1% (₹1.18 on BANKNIFTY) let one-minute noise confirm, then flip out a minute later.
 export const DEFAULT_TUNE: CrossTune = { minGap: 1, minGapPct: 0.5, confirmBars: 1, maxWaitBars: 2, reverse: true, exit: DEFAULT_EXIT };
+
+function exitMode(raw: string | undefined): ExitTune["mode"] {
+  const mode = raw?.trim().toLowerCase();
+  return mode === "turned" ? "turned" : mode === "watch" ? "watch" : "dyn";
+}
 
 export function crossTune(env: NodeJS.Dict<string> = process.env): CrossTune {
   const num = (key: string, fallback: number, min: number, max: number) => {
@@ -97,11 +148,22 @@ export function crossTune(env: NodeJS.Dict<string> = process.env): CrossTune {
     maxWaitBars: Math.max(confirmBars + 1, DEFAULT_TUNE.maxWaitBars),
     reverse: !["0", "off", "false", "no"].includes(env.ARTHA_CROSS_REVERSE?.trim().toLowerCase() ?? ""),
     exit: {
-      mode: env.ARTHA_EXIT_MODE?.trim().toLowerCase() === "turned" ? "turned" : "watch",
+      mode: exitMode(env.ARTHA_EXIT_MODE),
       giveMin: num("ARTHA_EXIT_GIVE_MIN", DEFAULT_EXIT.giveMin, 0.05, 100),
       giveMinPct: num("ARTHA_EXIT_GIVE_MIN_PCT", DEFAULT_EXIT.giveMinPct, 0, 50),
       givePct: num("ARTHA_EXIT_GIVE_PCT", DEFAULT_EXIT.givePct, 0, 90),
       flipPct: num("ARTHA_EXIT_FLIP_PCT", DEFAULT_EXIT.flipPct ?? 0, 0, 50),
+      dyn: {
+        k: num("ARTHA_EXIT_K", DEFAULT_DYN.k, 0.5, 10),
+        kInit: num("ARTHA_EXIT_K_INIT", DEFAULT_DYN.kInit, 0.5, 50),
+        armK: num("ARTHA_EXIT_ARM_K", DEFAULT_DYN.armK, 0, 20),
+        noiseMins: Math.round(num("ARTHA_EXIT_NOISE_MINS", DEFAULT_DYN.noiseMins, 5, 60)),
+        floorPct: num("ARTHA_EXIT_FLOOR_PCT", DEFAULT_DYN.floorPct, 0.1, 10),
+        capPct: num("ARTHA_EXIT_CAP_PCT", DEFAULT_DYN.capPct, 1, 50),
+        minSamples: DEFAULT_DYN.minSamples,
+        fallbackPct: num("ARTHA_EXIT_FALLBACK_PCT", DEFAULT_DYN.fallbackPct, 0.1, 20),
+        lockAt: num("ARTHA_EXIT_LOCK_AT", DEFAULT_DYN.lockAt, 0, 20),
+      },
     },
   };
 }
@@ -120,7 +182,7 @@ const REAL_GIVE = 2;
 /** The other leg this far ahead, on a minute after the entry, means the circle failed. */
 const FLIP = 2;
 
-export type ExitWhy = "turned" | "flipped" | "flat" | "shrank";
+export type ExitWhy = "turned" | "flipped" | "flat" | "shrank" | "locked" | "stopped";
 
 export type WaveLeg = {
   contract: { securityId: string; type: string; strike: number };
@@ -228,7 +290,7 @@ export function reduceAtm(
         : pairHits(pair.ce, cePts, pair.pe, pePts);
 
   const exitTune = tune.exit ?? DEFAULT_EXIT;
-  const watching = frame === "close" && exitTune.mode === "watch";
+  const watching = frame === "close" && (exitTune.mode === "watch" || exitTune.mode === "dyn");
   const closeOpen = (at: Quote, why: ExitWhy) => {
     if (!open) return;
     const closed = closeAt(open, at, why);
@@ -444,6 +506,7 @@ function watchOf(trade: CrossTrade, legs: WaveLeg[], now: number, until: number,
   // the first point after entry is the reference.
   let start = trade.buy.entry - otherAt(trade, closes, ticks);
   const flip = flipOf(tune, trade.buy.entry);
+  if (tune.mode === "dyn") return dynOf(trade, path, closes, closeAtT, until, tune);
   let peak = start;
   for (const { q, close } of path) {
     if (q.t <= trade.entryTs || q.t >= until) continue;
@@ -455,6 +518,98 @@ function watchOf(trade: CrossTrade, legs: WaveLeg[], now: number, until: number,
   }
   return null;
 }
+
+/** The "dyn" watcher (see DynExit): peak LTP of the held leg since entry, giveback from its own noise. */
+function dynOf(
+  trade: CrossTrade,
+  path: { q: Quote; close: boolean }[],
+  closes: Quote[],
+  closeAtT: Set<number>,
+  until: number,
+  tune: ExitTune,
+): { at: Quote; why: ExitWhy } | null {
+  const plan = dynPlanFor(tune.dyn, trade.buy.type, trade.buy.entry, trade.entryTs, trade.lots, trade.lot, closes);
+  const held = (q: Quote) => (trade.buy.type === "CE" ? q.ce : q.pe);
+  const flip = ((tune.flipPct ?? 0) / 100) * trade.buy.entry;
+  let peak = trade.buy.entry;
+  let trailing = plan.arm <= trade.buy.entry;
+  let locked = false;
+  for (const { q, close } of path) {
+    if (q.t <= trade.entryTs || q.t >= until) continue;
+    const px = held(q);
+    if (px > peak) peak = px;
+    if (!trailing && peak >= plan.arm - 1e-9) trailing = true;
+    if (trailing) {
+      if (peak - px >= plan.give - 1e-9) return { at: q, why: "shrank" };
+    } else if (px <= plan.stop + 1e-9) return { at: q, why: "stopped" };
+    if (plan.lockArm > 0) {
+      if (px >= plan.lockArm - 1e-9) locked = true;
+      else if (locked && px <= plan.lockFloor + 1e-9) return { at: q, why: "locked" };
+    }
+    if (flip > 0 && close && closeAtT.has(q.t) && leadOf(trade, q) <= -flip) return { at: q, why: "flipped" };
+  }
+  return null;
+}
+
+/** Per-unit cost of one round trip for a trade: brokerage plus one tick of slippage on each side. */
+export function costUnit(trade: Pick<CrossTrade, "lots" | "lot">): number {
+  const qty = Math.max(1, trade.lots * trade.lot);
+  return CROSS_BROKERAGE / qty + 2 * 0.05;
+}
+
+/**
+ * Noise of one leg at an entry: median absolute change of its 1-minute close over the last `mins`
+ * completed minutes at or before `entryTs` (closes stamped 09:16 onward; a missing minute breaks the
+ * chain). NaN when fewer than `minSamples` changes exist.
+ */
+export function legNoise(closes: Quote[], side: "CE" | "PE", entryTs: number, mins: number, minSamples: number): number {
+  const px = (q: Quote) => (side === "CE" ? q.ce : q.pe);
+  const recent = closes.filter((q) => q.t <= entryTs && q.t > entryTs - (mins + 1) * MINUTE && istClock(new Date(q.t)).minutes >= OPEN + 1);
+  const moves: number[] = [];
+  for (let i = 1; i < recent.length; i++) {
+    const a = recent[i - 1]!;
+    const b = recent[i]!;
+    if (b.t - a.t !== MINUTE) continue;
+    moves.push(Math.abs(px(b) - px(a)));
+  }
+  if (moves.length < minSamples) return Number.NaN;
+  moves.sort((x, y) => x - y);
+  const mid = moves.length >> 1;
+  return moves.length % 2 ? moves[mid]! : (moves[mid - 1]! + moves[mid]!) / 2;
+}
+
+export type DynPlanOut = { noise: number; give: number; stop: number; arm: number; lockArm: number; lockFloor: number; fallback: boolean };
+
+/** Everything the dynamic exit needs for one trade, fixed at its entry. */
+export function dynPlanFor(
+  dynIn: Partial<DynExit> | undefined,
+  side: "CE" | "PE",
+  entry: number,
+  entryTs: number,
+  lots: number,
+  lot: number,
+  closes: Quote[],
+): DynPlanOut {
+  const d: DynExit = { ...DEFAULT_DYN, ...dynIn };
+  const measured = legNoise(closes, side, entryTs, d.noiseMins, d.minSamples);
+  const fallback = !Number.isFinite(measured);
+  const noise = fallback ? (d.fallbackPct / 100) * entry : measured;
+  const floor = (d.floorPct / 100) * entry;
+  const cap = Math.max(floor, (d.capPct / 100) * entry);
+  const clamp = (v: number) => Math.min(cap, Math.max(floor, v));
+  const give = clamp(d.k * noise);
+  const unit = costUnit({ lots, lot });
+  return {
+    noise,
+    give,
+    stop: entry - clamp(d.kInit * noise),
+    arm: entry + (d.armK > 0 ? clamp(d.armK * noise) : 0),
+    lockArm: d.lockAt > 0 ? entry + d.lockAt * unit : 0,
+    lockFloor: entry + unit,
+    fallback,
+  };
+}
+
 
 /** The other leg's price at the entry (from the entry close, else the last print at or before it). */
 function otherAt(trade: CrossTrade, closes: Quote[], ticks: Quote[]): number {

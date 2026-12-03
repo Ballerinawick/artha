@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { atmLines, checkTrades, circlesOf, clock, groupByCircle, marketSteps, priceAt, replayDay, type LiveFill, type PaperTrade, type TapeLeg } from "./circle-chart.ts";
-import { DEFAULT_EXIT, DEFAULT_TUNE, type CrossTune } from "./cross-math.ts";
+import { atmLines, checkTrades, circlesOf, clock, groupByCircle, marketSteps, priceAt, replayDay, type LiveFill, type PaperTrade, type TapeLeg, peakFromMinutes } from "./circle-chart.ts";
+import { DEFAULT_EXIT, DEFAULT_TUNE, WATCH_EXIT, type CrossTune } from "./cross-math.ts";
+
+/** The ten1 watcher (fixed numbers), so this replay test does not move with the dyn defaults. */
+const WATCH: CrossTune = { ...DEFAULT_TUNE, exit: WATCH_EXIT };
 
 /** The old exit rule (ARTHA_EXIT_MODE=turned), pinned by the tests written for it. */
 const TURNED: CrossTune = { ...DEFAULT_TUNE, exit: { ...DEFAULT_EXIT, mode: "turned" } };
@@ -363,7 +366,7 @@ test("history replay runs the exit watcher on the stored 1 s prices (px), like t
       pe.minutes.push({ t, close: 96.5, px: flat(96.5) });
     }
   }
-  const { book } = replayDay([fut, ce, pe], { lot: 30, expiry: "x", tune: DEFAULT_TUNE });
+  const { book } = replayDay([fut, ce, pe], { lot: 30, expiry: "x", tune: WATCH });
   const trade = book.trades.find((t) => t.buy.type === "CE")!;
   assert.equal(trade.entryTs, at(10, 6));
   assert.equal(trade.exitWhy, "shrank");
@@ -371,7 +374,7 @@ test("history replay runs the exit watcher on the stored 1 s prices (px), like t
   assert.equal(trade.buy.exit, 108);
   // Closes only (no px): the watcher sees just the closes, so the exit can only come later.
   const strip = (leg: TapeLeg): TapeLeg => ({ ...leg, minutes: leg.minutes.map((m) => ({ t: m.t, close: m.close })) });
-  const closesOnly = replayDay([fut, ce, pe].map(strip), { lot: 30, expiry: "x", tune: DEFAULT_TUNE });
+  const closesOnly = replayDay([fut, ce, pe].map(strip), { lot: 30, expiry: "x", tune: WATCH });
   const late = closesOnly.book.trades.find((t) => t.buy.type === "CE")!;
   assert.ok(late.exitTs == null || late.exitTs > trade.exitTs!);
 });
@@ -395,4 +398,15 @@ test("no entry before 09:30 by default, square-off at 15:15", () => {
   const trade = out.book.trades[0]!;
   assert.equal(trade.exitWhy, "flat");
   assert.equal(new Date(trade.exitTs! + 19800000).toISOString().slice(11, 16), "15:15");
+});
+
+test("peak LTP of a trade comes from the stored 1 s prices between entry and exit", () => {
+  const t0 = Date.UTC(2026, 11, 3, 4, 0); // 09:30 IST
+  const px = (base: number) => Array.from({ length: 60 }, (_, s) => base + s / 100);
+  const minutes = [{ t: t0, px: px(35) }, { t: t0 + 60_000, px: px(36) }, { t: t0 + 120_000, px: px(40) }];
+  // entry 09:30:30 -> exit 09:31:59: best is 36.59 (the 40s minute is after the exit)
+  assert.equal(peakFromMinutes(t0 + 30_000, t0 + 119_000, minutes), 36.59);
+  // a stored peak already above wins; nulls and gaps are skipped
+  assert.equal(peakFromMinutes(t0 + 30_000, t0 + 119_000, [{ t: t0, px: [null, 0] }], 37), 37);
+  assert.equal(peakFromMinutes(t0, t0 + 1000, [{ t: t0, px: null }]), null);
 });

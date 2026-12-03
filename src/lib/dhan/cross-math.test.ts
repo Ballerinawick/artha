@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { nextDayFile } from "./day-tape.ts";
-import { DEFAULT_EXIT, DEFAULT_TUNE, EMPTY_BOOK, LIVE_COOLDOWN_MS, LIVE_HOLD_MS, crossFrame, crossPnl, crossTune, flipOf, givebackOf, reduceAtm, type BookSnap, type CrossTrade, type CrossTune, type WaveLeg } from "./cross-math.ts";
+import { DEFAULT_DYN, DEFAULT_EXIT, DEFAULT_TUNE, WATCH_EXIT, costUnit, legNoise, dynPlanFor, EMPTY_BOOK, LIVE_COOLDOWN_MS, LIVE_HOLD_MS, crossFrame, crossPnl, crossTune, flipOf, givebackOf, reduceAtm, type BookSnap, type CrossTrade, type CrossTune, type WaveLeg } from "./cross-math.ts";
 import { contractIsLive, niftyWeekday, pickExpiry } from "./week.ts";
 
 /** Wednesday 21 Oct 2026, minute offset from 09:15 IST. */
@@ -676,7 +676,9 @@ test("choppy closes around the circle: ARTHA_CROSS_CONFIRM_BARS=2 still gives on
   assert.equal(trades[0]?.exitWhy, "turned");
 });
 
-// ---------- exit watcher (ARTHA_EXIT_MODE=watch, the default) ----------
+// ---------- ten1 exit watcher (ARTHA_EXIT_MODE=watch; the default is "dyn" since dyn1) ----------
+
+const WATCH: CrossTune = { ...DEFAULT_TUNE, exit: WATCH_EXIT };
 
 /** 10:00–10:05 PE ahead (CE 100 / PE 106); the 10:05 candle closes CE 104 / PE 98, so CE is bought at
  *  the 10:06:00 close @ 104 with a ₹6 lead. `after` = [sec after 10:06, ce, pe] prints. */
@@ -701,7 +703,7 @@ function watchDay(after: [number, number, number][]): { ce: [number, number][]; 
 test("watcher: sells when the lead falls from its peak by max(₹3, 30% of the gain), on the tick", () => {
   // lead: 6 at entry -> 12 -> 15 (peak, gain 9: giveback max(3, 2.7) = 3) -> 13 (down 2, hold) -> 11.5 (down 3.5, sell)
   const { ce, pe } = watchDay([[10, 108, 96], [20, 110, 95], [30, 109, 96], [40, 108, 96.5], [50, 107, 97]]);
-  const book = replay("close", ce, pe, ist(10, 0), ist(10, 8), 1000, DEFAULT_TUNE);
+  const book = replay("close", ce, pe, ist(10, 0), ist(10, 8), 1000, WATCH);
   const trade = book.trades.find((t) => t.buy.type === "CE")!;
   assert.equal(trade.entryTs, ist(10, 6));
   assert.equal(trade.buy.entry, 104);
@@ -713,7 +715,7 @@ test("watcher: sells when the lead falls from its peak by max(₹3, 30% of the g
 
 test("watcher: starts at the entry (no ₹5 arming): a ₹3 drop from the entry lead sells", () => {
   const { ce, pe } = watchDay([[10, 103, 99.5], [20, 102, 99], [30, 102, 99]]);
-  const watch = replay("close", ce, pe, ist(10, 0), ist(10, 7), 1000, DEFAULT_TUNE);
+  const watch = replay("close", ce, pe, ist(10, 0), ist(10, 7), 1000, WATCH);
   const trade = watch.trades.find((t) => t.buy.type === "CE")!;
   assert.equal(trade.exitWhy, "shrank");
   assert.equal(trade.exitTs, ist(10, 6, 20));
@@ -725,32 +727,144 @@ test("watcher: starts at the entry (no ₹5 arming): a ₹3 drop from the entry 
 test("watcher: a big run gets a bigger giveback (30% of the gain)", () => {
   // lead 6 -> 36 (gain 30: giveback 9) -> 29 (down 7: hold) -> 26 (down 10: sell)
   const { ce, pe } = watchDay([[10, 120, 90], [20, 125, 89], [30, 120, 91], [40, 118, 92]]);
-  const book = replay("close", ce, pe, ist(10, 0), ist(10, 7), 1000, DEFAULT_TUNE);
+  const book = replay("close", ce, pe, ist(10, 0), ist(10, 7), 1000, WATCH);
   const trade = book.trades.find((t) => t.buy.type === "CE")!;
   assert.equal(trade.exitTs, ist(10, 6, 40));
   assert.equal(trade.buy.exit, 118);
 });
 
 test("watcher: giveback and flip scale; cheap premiums get a smaller flip", () => {
-  assert.equal(givebackOf(DEFAULT_EXIT, 100, 0), 3);
-  assert.equal(givebackOf(DEFAULT_EXIT, 100, 20), 6);
-  assert.equal(givebackOf(DEFAULT_EXIT, 100, -4), 3);
-  assert.equal(givebackOf({ ...DEFAULT_EXIT, giveMin: 1, giveMinPct: 2 }, 300, 0), 6);
-  assert.equal(givebackOf({ ...DEFAULT_EXIT, giveMin: 1.5, givePct: 10 }, 20, 10), 1.5);
-  assert.equal(flipOf(DEFAULT_EXIT, 100), 2);
-  assert.equal(flipOf(DEFAULT_EXIT, 20), 1);
-  assert.equal(flipOf(DEFAULT_EXIT, 4), 0.5);
-  assert.equal(flipOf({ ...DEFAULT_EXIT, flipPct: 0 }, 4), 2);
+  assert.equal(givebackOf(WATCH_EXIT, 100, 0), 3);
+  assert.equal(givebackOf(WATCH_EXIT, 100, 20), 6);
+  assert.equal(givebackOf(WATCH_EXIT, 100, -4), 3);
+  assert.equal(givebackOf({ ...WATCH_EXIT, giveMin: 1, giveMinPct: 2 }, 300, 0), 6);
+  assert.equal(givebackOf({ ...WATCH_EXIT, giveMin: 1.5, givePct: 10 }, 20, 10), 1.5);
+  assert.equal(flipOf(WATCH_EXIT, 100), 2);
+  assert.equal(flipOf(WATCH_EXIT, 20), 1);
+  assert.equal(flipOf(WATCH_EXIT, 4), 0.5);
+  assert.equal(flipOf({ ...WATCH_EXIT, flipPct: 0 }, 4), 2);
 });
 
-test("watcher tunables come from env with safe fallbacks", () => {
+test("exit tunables come from env with safe fallbacks; dyn is the default", () => {
   assert.deepEqual(crossTune({}).exit, DEFAULT_EXIT);
-  assert.equal(DEFAULT_EXIT.mode, "watch");
-  const t = crossTune({ ARTHA_EXIT_GIVE_MIN: "1.5", ARTHA_EXIT_GIVE_PCT: "10", ARTHA_EXIT_GIVE_MIN_PCT: "2", ARTHA_EXIT_FLIP_PCT: "0" }).exit!;
-  assert.deepEqual(t, { mode: "watch", giveMin: 1.5, giveMinPct: 2, givePct: 10, flipPct: 0 });
-  const bad = crossTune({ ARTHA_EXIT_GIVE_MIN: "0", ARTHA_EXIT_GIVE_PCT: "200", ARTHA_EXIT_MODE: "whatever" }).exit!;
-  assert.equal(bad.giveMin, DEFAULT_EXIT.giveMin);
-  assert.equal(bad.givePct, DEFAULT_EXIT.givePct);
-  assert.equal(bad.mode, "watch");
+  assert.equal(DEFAULT_EXIT.mode, "dyn");
+  const w = crossTune({ ARTHA_EXIT_MODE: "watch", ARTHA_EXIT_GIVE_MIN: "1.5", ARTHA_EXIT_GIVE_PCT: "10", ARTHA_EXIT_GIVE_MIN_PCT: "2", ARTHA_EXIT_FLIP_PCT: "0" }).exit!;
+  assert.deepEqual({ ...w, dyn: undefined }, { mode: "watch", giveMin: 1.5, giveMinPct: 2, givePct: 10, flipPct: 0, dyn: undefined });
+  const d = crossTune({ ARTHA_EXIT_K: "3", ARTHA_EXIT_NOISE_MINS: "20", ARTHA_EXIT_FLOOR_PCT: "0.5", ARTHA_EXIT_CAP_PCT: "8", ARTHA_EXIT_FALLBACK_PCT: "1.5", ARTHA_EXIT_LOCK_AT: "0" }).exit!;
+  assert.deepEqual(d.dyn, { k: 3, kInit: DEFAULT_DYN.kInit, armK: DEFAULT_DYN.armK, noiseMins: 20, floorPct: 0.5, capPct: 8, minSamples: DEFAULT_DYN.minSamples, fallbackPct: 1.5, lockAt: 0 });
+  const d2 = crossTune({ ARTHA_EXIT_K_INIT: "6", ARTHA_EXIT_ARM_K: "1" }).exit!;
+  assert.equal(d2.dyn!.kInit, 6);
+  assert.equal(d2.dyn!.armK, 1);
+  const bad = crossTune({ ARTHA_EXIT_GIVE_MIN: "0", ARTHA_EXIT_GIVE_PCT: "200", ARTHA_EXIT_MODE: "whatever", ARTHA_EXIT_K: "-1", ARTHA_EXIT_FLOOR_PCT: "abc", ARTHA_EXIT_CAP_PCT: "99" }).exit!;
+  assert.equal(bad.giveMin, WATCH_EXIT.giveMin);
+  assert.equal(bad.givePct, WATCH_EXIT.givePct);
+  assert.equal(bad.mode, "dyn");
+  assert.equal(bad.dyn!.k, DEFAULT_DYN.k);
+  assert.equal(bad.dyn!.floorPct, DEFAULT_DYN.floorPct);
+  assert.equal(bad.dyn!.capPct, DEFAULT_DYN.capPct);
   assert.equal(crossTune({ ARTHA_EXIT_MODE: " Turned " }).exit!.mode, "turned");
+  assert.equal(crossTune({ ARTHA_EXIT_MODE: "WATCH" }).exit!.mode, "watch");
+});
+
+// ---------- dyn exit: peak LTP of the held leg, giveback from that contract's own noise ----------
+
+/** 09:50–10:05: CE wobbles 100 / 100.5 and PE 106 / 105.5 minute to minute (CE noise ₹0.5); the 10:05
+ *  candle closes CE 104 / PE 98, so CE is bought at the 10:06:00 close @ 104. Everything × `scale`.
+ *  `after` = [sec after 10:06, ce, pe] prints (unscaled). */
+function dynDay(after: [number, number, number][], scale = 1): { ce: [number, number][]; pe: [number, number][] } {
+  const ce: [number, number][] = [];
+  const pe: [number, number][] = [];
+  for (let m = 50; m < 65; m++) {
+    const t = ist(9 + Math.floor(m / 60), m % 60);
+    const up = m % 2 === 0;
+    ce.push([t + 30_000, (up ? 100.5 : 100) * scale]);
+    pe.push([t + 30_000, (up ? 105.5 : 106) * scale]);
+  }
+  ce.push([ist(10, 5, 30), 104 * scale]);
+  pe.push([ist(10, 5, 30), 98 * scale]);
+  for (const [sec, c, p] of after) {
+    ce.push([ist(10, 6, sec), c * scale]);
+    pe.push([ist(10, 6, sec), p * scale]);
+  }
+  return { ce, pe };
+}
+const dynTune = (dyn: Partial<typeof DEFAULT_DYN>): CrossTune => ({ ...DEFAULT_TUNE, exit: { ...DEFAULT_EXIT, mode: "dyn", dyn: { ...DEFAULT_DYN, ...dyn } } });
+
+test("dyn: exits as soon as the held LTP is back from its peak by k × its own noise (near the max)", () => {
+  // CE noise 0.5, k 2 -> giveback ₹1.0. CE 104 -> 105 -> 106.5 (peak) -> 106 (0.5 back: hold) -> 105.4 (1.1 back: sell)
+  const { ce, pe } = dynDay([[10, 105, 97], [20, 106.5, 96], [30, 106, 96.5], [40, 105.4, 97], [50, 103, 99]]);
+  const book = replay("close", ce, pe, ist(9, 50), ist(10, 8), 1000, dynTune({ k: 2, floorPct: 0.5, lockAt: 0 }));
+  const trade = book.trades.find((t) => t.buy.type === "CE")!;
+  assert.equal(trade.entryTs, ist(10, 6));
+  assert.equal(trade.buy.entry, 104);
+  assert.equal(trade.exitWhy, "shrank");
+  assert.equal(trade.exitTs, ist(10, 6, 40));
+  assert.equal(trade.buy.exit, 105.4);
+});
+
+test("dyn: no fixed rupees: the same day at 3× the premium exits at the same moment at 3× the price", () => {
+  const path: [number, number, number][] = [[10, 105, 97], [20, 106.5, 96], [30, 106, 96.5], [40, 105.4, 97], [50, 103, 99]];
+  const a = dynDay(path, 1);
+  const b = dynDay(path, 3);
+  const tune = dynTune({ k: 2, floorPct: 0.5, lockAt: 0 });
+  const t1 = replay("close", a.ce, a.pe, ist(9, 50), ist(10, 8), 1000, tune).trades.find((t) => t.buy.type === "CE")!;
+  const t3 = replay("close", b.ce, b.pe, ist(9, 50), ist(10, 8), 1000, tune).trades.find((t) => t.buy.type === "CE")!;
+  assert.equal(t3.exitTs, t1.exitTs);
+  assert.ok(Math.abs(t3.buy.exit! - 3 * t1.buy.exit!) < 1e-6);
+  // The ten1 rule (fixed ₹3) holds the cheap one through the whole pullback.
+  const old = replay("close", a.ce, a.pe, ist(9, 50), ist(10, 8), 1000, WATCH).trades.find((t) => t.buy.type === "CE")!;
+  assert.ok(old.exitTs == null || old.exitTs > t1.exitTs!);
+});
+
+test("dyn: profit lock: once the trade paid 2× its costs it is not given back into a loss", () => {
+  // lot 30: costUnit = 60/30 + 0.10 = ₹2.10 -> armed at 104 + 4.2 = 108.2, exits at 104 + 2.1 = 106.1.
+  // A huge k keeps the giveback at the 10% cap (₹10.4), so only the lock can fire here.
+  const { ce, pe } = dynDay([[10, 106, 96], [20, 109, 94], [30, 107, 95], [40, 106, 96], [50, 104, 98]]);
+  const book = replay("close", ce, pe, ist(9, 50), ist(10, 8), 1000, dynTune({ k: 10, floorPct: 0.5, capPct: 10, lockAt: 2 }));
+  const trade = book.trades.find((t) => t.buy.type === "CE")!;
+  assert.equal(trade.exitWhy, "locked");
+  assert.equal(trade.exitTs, ist(10, 6, 40));
+  assert.equal(trade.buy.exit, 106);
+  assert.ok(Math.abs(costUnit({ lots: 1, lot: 30 }) - 2.1) < 1e-9);
+});
+
+test("dyn: noise is the median 1-minute move of the held leg; gaps break the chain; few samples fall back to % of premium", () => {
+  const q = (h: number, m: number, ce: number, pe: number) => ({ t: ist(h, m), ce, pe });
+  const closes = [q(9, 16, 10, 20), q(9, 17, 10.5, 20), q(9, 18, 10.2, 21), q(9, 19, 10.4, 21), q(9, 21, 30, 21), q(9, 22, 30.1, 21), q(9, 23, 30.4, 21)];
+  // CE moves: .5 .3 .2 | (09:19 -> 09:21 is not one minute: skipped) | .1 .3 -> median .3
+  assert.ok(Math.abs(legNoise(closes, "CE", ist(9, 23), 15, 3) - 0.3) < 1e-9);
+  assert.ok(Number.isNaN(legNoise(closes, "CE", ist(9, 23), 15, 6)));
+  const plan = dynPlanFor({ k: 2, minSamples: 6, fallbackPct: 2, floorPct: 0.5, capPct: 10, lockAt: 0 }, "CE", 50, ist(9, 23), 1, 100, closes);
+  assert.equal(plan.fallback, true);
+  assert.ok(Math.abs(plan.give - 2) < 1e-9); // 2 × (2% of 50)
+  // Floor and cap are % of the entry price.
+  assert.ok(Math.abs(dynPlanFor({ k: 0.5, minSamples: 3, floorPct: 1, capPct: 10 }, "CE", 50, ist(9, 23), 1, 100, closes).give - 0.5) < 1e-9);
+  assert.ok(Math.abs(dynPlanFor({ k: 50, minSamples: 3, floorPct: 1, capPct: 10 }, "CE", 50, ist(9, 23), 1, 100, closes).give - 5) < 1e-9);
+});
+
+test("dyn: the flip exit is a percent of the premium (5% of 104 = ₹5.20), checked at closes", () => {
+  // Giveback capped at 10% (₹10.4) so only the flip can fire: at the 10:07:00 close PE leads by ₹6 >= ₹5.20.
+  const { ce, pe } = dynDay([[10, 102, 99], [50, 98, 104]]);
+  const book = replay("close", ce, pe, ist(9, 50), ist(10, 8), 1000, dynTune({ k: 50, kInit: 50, capPct: 10, lockAt: 0 }));
+  const trade = book.trades.find((t) => t.buy.type === "CE")!;
+  assert.equal(trade.exitWhy, "flipped");
+  assert.equal(trade.exitTs, ist(10, 7));
+  assert.equal(trade.buy.exit, 98);
+});
+
+test("dyn: survives the first dip (initial stop = kInit × noise), then trails tight from the peak once armed", () => {
+  // noise 0.5: stop 104 − 4×0.5 = 102, armed at 104 + 2×0.5 = 105, trail 2×0.5 = 1.0.
+  // 102.5 (dip, above the stop) -> 106 (armed) -> 108 (peak) -> 107.2 (0.8 back: hold) -> 106.9 (1.1 back: sell near the max)
+  const { ce, pe } = dynDay([[10, 102.5, 99.5], [20, 106, 96], [30, 108, 94], [40, 107.2, 95], [50, 106.9, 95.5]]);
+  const tune = dynTune({ k: 2, kInit: 4, armK: 2, floorPct: 0.5, lockAt: 0 });
+  const trade = replay("close", ce, pe, ist(9, 50), ist(10, 8), 1000, tune).trades.find((t) => t.buy.type === "CE")!;
+  assert.equal(trade.exitWhy, "shrank");
+  assert.equal(trade.exitTs, ist(10, 6, 50));
+  assert.equal(trade.buy.exit, 106.9);
+  // A dip through the initial stop before it is armed is cut there.
+  const bad = dynDay([[10, 101.9, 100], [20, 106, 96]]);
+  const cut = replay("close", bad.ce, bad.pe, ist(9, 50), ist(10, 8), 1000, tune).trades.find((t) => t.buy.type === "CE")!;
+  assert.equal(cut.exitWhy, "stopped");
+  assert.equal(cut.exitTs, ist(10, 6, 10));
+  assert.equal(cut.buy.exit, 101.9);
 });
