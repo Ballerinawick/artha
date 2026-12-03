@@ -1,6 +1,6 @@
 import { createServerFn } from "@tanstack/react-start";
 import type { CrossFrame, CrossTrade, CrossTune, SessionCut } from "./cross-math";
-import type { LiveFill, PaperTrade, TapeLeg } from "./circle-chart";
+import { peakFromMinutes, type LiveFill, type PaperTrade, type TapeLeg } from "./circle-chart";
 import { stockList } from "./stock-desk";
 
 export type CircleDay = {
@@ -147,6 +147,8 @@ export const loadCircleDay = createServerFn({ method: "POST" })
       const options = (row: (typeof all)[number]) => row.kind === "CE" || row.kind === "PE";
       paper = trades.filter(options).map(toPaper);
       allTrades = all.filter(options).map(toPaper);
+      allTrades = await withPeaks(store, data.day, allTrades);
+      paper = paper.map((t) => ({ ...t, peak: allTrades.find((x) => x.id === t.id)?.peak ?? null }));
       lot = Number(trades[0]?.lot) || 0;
       expiry = String(trades[0]?.expiry ?? "");
     } catch {
@@ -196,7 +198,19 @@ export const loadCircleDay = createServerFn({ method: "POST" })
     const cut = deskCut();
     let replay: CircleDay["replay"] = null;
     try {
-      replay = await serverReplay(data.symbol, data.day, lot, expiry, cut);
+      // The dyn exit's profit lock depends on the lot (costs per unit), so the replay uses the desk's
+      // lot for this instrument when no trade of the day carries one.
+      let replayLot = lot;
+      if (!replayLot) {
+        try {
+          const { deskSnapshot } = await import("./watcher.server");
+          const snap = deskSnapshot();
+          replayLot = (data.symbol === "NIFTY" ? snap.lots?.NIFTY : snap.stocks?.[data.symbol]?.lot) ?? 0;
+        } catch {
+          /* desk not running in this process */
+        }
+      }
+      replay = await serverReplay(data.symbol, data.day, replayLot, expiry, cut);
     } catch (err) {
       console.warn(`[history] server replay failed: ${err instanceof Error ? err.message : err}`);
     }
@@ -270,4 +284,36 @@ async function serverReplay(symbol: string, day: string, lot: number, expiry: st
   })().finally(() => busy.delete(key));
   busy.set(key, work);
   return work;
+}
+
+/** Peak LTP of each trade's bought leg (entry -> exit or now): stored seconds (one read-only query) plus
+ *  today's not-yet-saved minutes. Shown next to the exit so "how close to the max" is visible. */
+async function withPeaks(store: typeof import("./tick-history.server"), day: string, trades: PaperTrade[]): Promise<PaperTrade[]> {
+  if (!trades.length) return trades;
+  const now = Date.now();
+  const stored = new Map<string, number>();
+  try {
+    const rows = await store.historyQuery<{ id: string; peak: number | null }>(
+      `select o.id, max(u.v)::float8 as peak
+         from nifty_trade o
+         join tick_minute m on m.day = o.day and m.security_id::text = o.security_id::text and not m.watch
+              and m.t >= floor(o.entry_ts / 60000) * 60000 and m.t <= coalesce(o.exit_ts, $2)
+         cross join lateral unnest(m.px) with ordinality as u(v, s)
+        where o.day = $1 and u.v > 0
+          and m.t + (u.s - 1) * 1000 > o.entry_ts and m.t + (u.s - 1) * 1000 <= coalesce(o.exit_ts, $2)
+        group by o.id`,
+      [day, now],
+    );
+    for (const row of rows) if (row.peak != null) stored.set(String(row.id), Number(row.peak));
+  } catch (err) {
+    console.warn(`[history] peak read failed: ${err instanceof Error ? err.message : err}`);
+  }
+  const unsaved = new Map<string, ReturnType<typeof store.unsavedMinutes>>();
+  return trades.map((trade) => {
+    const symbol = trade.symbol ?? "";
+    if (!unsaved.has(symbol)) unsaved.set(symbol, store.unsavedMinutes(symbol, day));
+    const rows = unsaved.get(symbol)!.filter((row) => row.securityId === trade.securityId);
+    const peak = peakFromMinutes(trade.entryTs, trade.exitTs ?? now, rows, stored.get(trade.id) ?? null);
+    return { ...trade, peak };
+  });
 }
