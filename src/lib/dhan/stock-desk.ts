@@ -101,3 +101,48 @@ export function stockLineFilter(symbols: string[]): (line: string) => boolean {
   const keys = symbols.map((sym) => `,${sym}-`);
   return (line) => line.startsWith("NSE,") && (line.includes("OPTSTK") || line.includes("FUTSTK")) && keys.some((k) => line.includes(k));
 }
+
+/**
+ * The NIFTY 50, from the official constituent list (niftyindices.com ind_nifty50list.csv, read Dec 4 2026).
+ * Used ONLY for the isolated-cross gate's breadth (breadth.ts): the Nifty 50 stocks the desk does not trade get
+ * their current-month future followed watch-only (minutes stored, nothing else). Update it when NSE rebalances.
+ */
+export const NIFTY50 = [
+  "ADANIENT", "ADANIPORTS", "APOLLOHOSP", "ASIANPAINT", "AXISBANK", "BSE", "BAJAJ-AUTO", "BAJFINANCE", "BAJAJFINSV", "BEL",
+  "BHARTIARTL", "CIPLA", "COALINDIA", "DRREDDY", "EICHERMOT", "ETERNAL", "GRASIM", "HCLTECH", "HDFCBANK", "HDFCLIFE",
+  "HINDALCO", "HINDUNILVR", "ICICIBANK", "ITC", "INFY", "INDIGO", "JSWSTEEL", "JIOFIN", "KOTAKBANK", "LT",
+  "M&M", "MARUTI", "MAXHEALTH", "NTPC", "NESTLEIND", "ONGC", "POWERGRID", "RELIANCE", "SBILIFE", "SHRIRAMFIN",
+  "SBIN", "SUNPHARMA", "TCS", "TATACONSUM", "TMPV", "TATASTEEL", "TECHM", "TITAN", "TRENT", "ULTRACEMCO",
+];
+
+/** Nifty 50 stocks the desk does not trade: followed for breadth only (no options, no desk, no switch, no chip). */
+export function breadthSymbols(traded: string[]): string[] {
+  return NIFTY50.filter((sym) => !traded.includes(sym));
+}
+
+export type BreadthFuture = { symbol: string; securityId: string; expiry: string };
+
+/** Each symbol's nearest live stock future (expiry >= today) from master rows. Watch-only, never traded. */
+export function breadthFuturesFromRows(rows: Col[], symbols: string[], today: string): Map<string, BreadthFuture> {
+  const want = new Set(symbols);
+  const best = new Map<string, BreadthFuture>();
+  for (const col of rows) {
+    if (col("SEM_EXM_EXCH_ID") !== "NSE" || col("SEM_INSTRUMENT_NAME") !== "FUTSTK") continue;
+    // BAJAJ-AUTO and M&M: the symbol is everything before "-Mon2026-FUT", not the first "-" piece.
+    const m = /^(.+)-[A-Za-z]{3}\d{4}-FUT$/.exec(col("SEM_TRADING_SYMBOL"));
+    const sym = m?.[1] ?? "";
+    if (!want.has(sym)) continue;
+    const expiry = col("SEM_EXPIRY_DATE").slice(0, 10);
+    const id = col("SEM_SMST_SECURITY_ID");
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(expiry) || expiry < today || !/^\d+$/.test(id)) continue;
+    const cur = best.get(sym);
+    if (!cur || expiry < cur.expiry) best.set(sym, { symbol: sym, securityId: id, expiry });
+  }
+  return best;
+}
+
+/** Cheap pre-filter for master lines: NSE stock futures of these symbols. */
+export function futureLineFilter(symbols: string[]): (line: string) => boolean {
+  const keys = symbols.map((sym) => `,${sym}-`);
+  return (line) => line.startsWith("NSE,") && line.includes("FUTSTK") && keys.some((k) => line.includes(k));
+}

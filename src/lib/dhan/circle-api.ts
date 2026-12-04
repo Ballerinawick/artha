@@ -301,12 +301,16 @@ async function serverReplay(symbol: string, day: string, lot: number, expiry: st
   return work;
 }
 
-/** The other stocks' future minute closes for one day (read-only), one contract per stock (the most recorded). */
+/** The other Nifty 50 stocks' future minute closes for one day (read-only), one contract per stock (the most
+ *  recorded): the traded stocks' futures and the watch-only breadth futures. Days before the breadth futures were
+ *  recorded simply have fewer of them. */
 async function otherFutures(store: typeof import("./tick-history.server"), symbol: string, day: string): Promise<{ t: number; c: number }[][]> {
+  const { NIFTY50 } = await import("./stock-desk");
+  const members = NIFTY50.filter((sym) => sym !== symbol);
   const rows = await store.historyQuery<{ symbol: string; security_id: number | string; t: number; close: number }>(
     `select symbol, security_id, t::float8 as t, close from tick_minute
-      where day = $1 and kind = 'FUT' and not watch and symbol <> $2 and symbol <> 'NIFTY' order by t`,
-    [day, symbol],
+      where day = $1 and kind = 'FUT' and not watch and symbol = any($2::text[]) order by t`,
+    [day, members],
   );
   const byId = new Map<string, { symbol: string; bars: Map<number, number> }>();
   const put = (sym: string, id: string, t: number, c: number) => {
@@ -315,8 +319,7 @@ async function otherFutures(store: typeof import("./tick-history.server"), symbo
     byId.set(id, row);
   };
   for (const row of rows) put(row.symbol, String(row.security_id), Number(row.t), Number(row.close));
-  for (const sym of deskSymbols()) {
-    if (sym === symbol || sym === "NIFTY") continue;
+  for (const sym of members) {
     for (const row of store.unsavedMinutes(sym, day)) if (row.kind === "FUT" && !row.watch) put(sym, row.securityId, row.t, row.close);
   }
   const best = new Map<string, Map<number, number>>();

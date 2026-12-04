@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { DEFAULT_STOCKS, stockBooksFromRows, stockLineFilter, stockList, stockOrdersAllowed } from "./stock-desk.ts";
+import { breadthFuturesFromRows, breadthSymbols, DEFAULT_STOCKS, futureLineFilter, NIFTY50, stockBooksFromRows, stockLineFilter, stockList, stockOrdersAllowed } from "./stock-desk.ts";
+import { feedMessages } from "./tick-history.ts";
 
 const HEADER =
   "SEM_EXM_EXCH_ID,SEM_SEGMENT,SEM_SMST_SECURITY_ID,SEM_INSTRUMENT_NAME,SEM_EXPIRY_CODE,SEM_TRADING_SYMBOL,SEM_LOT_UNITS,SEM_CUSTOM_SYMBOL,SEM_EXPIRY_DATE,SEM_STRIKE_PRICE,SEM_OPTION_TYPE,SEM_TICK_SIZE,SEM_EXPIRY_FLAG,SEM_EXCH_INSTRUMENT_TYPE,SEM_SERIES,SM_SYMBOL_NAME".split(",");
@@ -59,4 +60,45 @@ test("line filter keeps only NSE stock futures/options of the listed names", () 
   const keep = stockLineFilter(["RELIANCE", "SBIN"]);
   assert.equal(LINES.filter(keep).length, 13);
   assert.equal(keep("NSE,D,1,OPTIDX,0,NIFTY-Dec2026-24000-CE,65,..."), false);
+});
+
+test("NIFTY50 is the 50 official constituents and holds every default desk stock", () => {
+  assert.equal(NIFTY50.length, 50);
+  assert.equal(new Set(NIFTY50).size, 50);
+  for (const sym of DEFAULT_STOCKS) assert.ok(NIFTY50.includes(sym), sym);
+  const watch = breadthSymbols(DEFAULT_STOCKS);
+  assert.equal(watch.length, 40);
+  assert.ok(watch.includes("BAJAJ-AUTO") && watch.includes("M&M") && !watch.includes("SBIN"));
+});
+
+test("breadth futures: nearest live NSE future per symbol, hyphen and ampersand symbols parsed whole", () => {
+  const lines = [
+    "NSE,D,58910,FUTSTK,0,BAJAJ-AUTO-Dec2026-FUT,75.0,BAJAJ-AUTO DEC FUT,2026-12-29 14:30:00,-0.01000,XX,10.0000,M,FUT,,",
+    "NSE,D,60910,FUTSTK,0,BAJAJ-AUTO-Jan2027-FUT,75.0,BAJAJ-AUTO JAN FUT,2027-01-25 14:30:00,-0.01000,XX,10.0000,M,FUT,,",
+    "NSE,D,59030,FUTSTK,0,M&M-Dec2026-FUT,200.0,M&M DEC FUT,2026-12-29 14:30:00,-0.01000,XX,10.0000,M,FUT,,",
+    "NSE,D,50001,FUTSTK,0,ITC-Nov2026-FUT,1600.0,ITC NOV FUT,2026-11-24 14:30:00,-0.01000,XX,10.0000,M,FUT,,", // expired
+    "NSE,D,59005,FUTSTK,0,ITC-Dec2026-FUT,1600.0,ITC DEC FUT,2026-12-29 14:30:00,-0.01000,XX,10.0000,M,FUT,,",
+    "NSE,D,70001,OPTSTK,0,ITC-Dec2026-400-CE,1600.0,ITC,2026-12-29 14:30:00,400.00000,CE,5.0000,M,OP,,", // option: ignored
+    "NSE,D,58911,FUTSTK,0,BAJAJFINSV-Dec2026-FUT,250.0,X,2026-12-29 14:30:00,-0.01000,XX,10.0000,M,FUT,,", // not asked for
+    "BSE,D,9,FUTSTK,0,ITC-Dec2026-FUT,1600.0,X,2026-12-29 14:30:00,-0.01000,XX,10.0000,M,FUT,,", // BSE
+  ];
+  const keep = futureLineFilter(["BAJAJ-AUTO", "M&M", "ITC"]);
+  const kept = lines.filter(keep);
+  assert.equal(kept.length, 5); // the option, BAJAJFINSV and the BSE row are dropped by the cheap filter
+  const out = breadthFuturesFromRows(rows(lines), ["BAJAJ-AUTO", "M&M", "ITC", "TITAN"], "2026-12-04");
+  assert.deepEqual(out.get("BAJAJ-AUTO"), { symbol: "BAJAJ-AUTO", securityId: "58910", expiry: "2026-12-29" });
+  assert.deepEqual(out.get("M&M"), { symbol: "M&M", securityId: "59030", expiry: "2026-12-29" });
+  assert.deepEqual(out.get("ITC"), { symbol: "ITC", securityId: "59005", expiry: "2026-12-29" });
+  assert.equal(out.has("TITAN"), false);
+  assert.equal(out.has("BAJAJFINSV"), false);
+});
+
+test("desk legs plus 40 breadth futures still go out at most 100 instruments per subscribe message", () => {
+  // index + NIFTY future + up to 40 option legs, 10 stocks x (future + up to 40 legs), 40 breadth futures
+  const n = 1 + 41 + 10 * 41 + 40;
+  const list = Array.from({ length: n }, (_, i) => ({ ExchangeSegment: i ? "NSE_FNO" : "IDX_I", SecurityId: String(i + 1) }));
+  const messages = feedMessages(list).map((m) => JSON.parse(m));
+  assert.equal(messages.length, Math.ceil(n / 100));
+  for (const m of messages) assert.ok(m.InstrumentCount <= 100 && m.InstrumentList.length === m.InstrumentCount);
+  assert.equal(messages.reduce((a, m) => a + m.InstrumentCount, 0), n);
 });
