@@ -13,7 +13,7 @@
  * Shared by the Lightsail desk (watcher.server.ts) and the chart replay (circle-chart.ts), so the
  * /circles page replays exactly what the desk did.
  */
-import { crossPnl, reduceAtm, type BookSnap, type CrossFrame, type CrossTune, type SessionCut, type WaveLeg } from "./cross-math.ts";
+import { crossPnl, reduceAtm, type BookSnap, type CrossFrame, type CrossTune, type EntryGate, type SessionCut, type WaveLeg } from "./cross-math.ts";
 
 const MINUTE = 60_000;
 
@@ -83,6 +83,8 @@ export type FollowInput = {
   frame: CrossFrame;
   tune: CrossTune;
   ready?: (leg: WaveLeg) => boolean;
+  /** Optional entry filter (breadth.ts); can only skip entries. */
+  gate?: EntryGate;
 };
 
 export type FollowOutput = { book: BookSnap; state: FollowState; switched: boolean };
@@ -120,7 +122,7 @@ export function followStep(input: FollowInput): FollowOutput {
       if (leg && !shown.some((row) => row.contract.securityId === id)) shown.push(leg);
     }
   }
-  let next = reduceAtm(input.book, shown, input.lot, input.expiry, anchor, input.now, input.cut, input.frame, input.tune);
+  let next = reduceAtm(input.book, shown, input.lot, input.expiry, anchor, input.now, input.cut, input.frame, input.tune, input.gate);
   // Belt and braces: an entry stamped before the current strike became ATM is never kept.
   const before = new Set(input.book.trades.map((trade) => trade.id));
   const late = next.trades.filter((trade) => !before.has(trade.id) && trade.entryTs < state.since);

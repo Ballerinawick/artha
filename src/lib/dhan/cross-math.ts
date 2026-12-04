@@ -56,6 +56,10 @@ export type CrossTune = {
   exit?: ExitTune;
 };
 
+/** Optional entry filter (the desk adds it, see breadth.ts). It can only REMOVE an entry: false skips that
+ *  circle. Exits, the open trade and orders are untouched. Kept out of CrossTune, which is sent to the browser. */
+export type EntryGate = (hit: Hit) => boolean;
+
 /**
  * Exit watcher ("watch", the default): from the moment of entry, on every 1-second print (and every
  * close), track the peak lead of the held leg over the other leg. Exit as soon as the lead has fallen
@@ -271,6 +275,7 @@ export function reduceAtm(
   cut: SessionCut = CASH_CUT,
   frame: CrossFrame = "1m",
   tune: CrossTune = DEFAULT_TUNE,
+  gate?: EntryGate,
 ): BookSnap {
   const seen = new Set(book.seen);
   let trades = book.trades;
@@ -328,6 +333,7 @@ export function reduceAtm(
       (watching ? hit.crossT != null && hit.crossT <= last && reversesHeld(trades, hit, last) : hit.crossT === last && reversesLast(trades, hit, last));
     const tooSoon = frame === "close" ? (hit.crossT ?? hit.t) <= last && !reversal : hit.t < last + (frame === "live" ? LIVE_COOLDOWN_MS : 0);
     if (!canEnter(hit.t, cut) || tooSoon) continue;
+    if (gate && !gate(hit)) continue;
     const opened = openFrom(hit, lot, expiry, frame);
     if (!opened) continue;
     total += 1;
