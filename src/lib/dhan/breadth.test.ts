@@ -40,3 +40,22 @@ test("a skipped circle is reported (for the desk log and the /circles legend)", 
   assert.equal(gate(hit(false)), true);
   assert.equal(seen.length, 1);
 });
+
+test("49 other Nifty 50 futures: counts every readable one, e.g. 31/49 moved the same way", () => {
+  const up = bars(100, 101), down = bars(100, 99);
+  const others = [...Array(31).fill(up), ...Array(18).fill(down)];
+  const seen: { aligned: number; all: number }[] = [];
+  const gate = breadthGate({ mode: "contra", mins: 5, maxAligned: 0.4 }, () => others, (s) => seen.push(s))!;
+  assert.equal(gate(hit(true)), false);
+  assert.deepEqual([seen[0]!.aligned, seen[0]!.all], [31, 49]);
+  assert.equal(gate(hit(false)), true); // 18/49 = 37% for a PE: isolated, take
+});
+
+test("futures with under 5 minutes of history are not counted; under 3 readable passes through", () => {
+  const up = bars(100, 101), down = bars(100, 99);
+  const fresh = [{ t: T - 2 * 60_000, c: 50 }, { t: T - 1 * 60_000, c: 51 }]; // subscribed 2 minutes ago
+  const gate = breadthGate({ mode: "contra", mins: 5, maxAligned: 0.4 }, () => [up, down, down, ...Array(40).fill(fresh)])!;
+  assert.equal(gate(hit(true)), true); // 1/3 readable moved up: take
+  const few = breadthGate({ mode: "contra", mins: 5, maxAligned: 0.4 }, () => [up, up, ...Array(40).fill(fresh)])!;
+  assert.equal(few(hit(true)), true); // only 2 readable: no information, take
+});

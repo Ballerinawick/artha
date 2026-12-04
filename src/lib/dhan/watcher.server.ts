@@ -38,8 +38,8 @@ import { breadthConfig, breadthGate } from "./breadth";
 import { observeOrders, recordTick } from "./tick-history.server";
 import { feedMessages, type ChainStrike } from "./tick-history";
 import { circleTimeOf, followStep, startState, windowStrikes, type FollowState } from "./atm-follow";
-import { stockList, type StockBook } from "./stock-desk";
-import { loadStockBooks } from "./stock-desk.server";
+import { breadthSymbols, NIFTY50, stockList, type StockBook } from "./stock-desk";
+import { loadBreadthFutures, loadStockBooks } from "./stock-desk.server";
 import { contractIsLive } from "./week";
 
 setDefaultResultOrder("ipv4first");
@@ -124,6 +124,14 @@ let niftyBook: BookSnap = freshBook();
 let expiry = "";
 /** Stock runs of the current session (also in activeRuns: they reach the order path through the gate). */
 let stockRuns: Run[] = [];
+/**
+ * Breadth-only futures: the current-month future of every Nifty 50 stock the desk does not trade. Watch-only:
+ * subscribed, minute bars kept for the isolated-cross gate, minutes stored in tick_minute. They are NOT runs,
+ * so they have no options, no paper book, no /settings switch, no chip and never reach the order path.
+ */
+type WatchFut = { symbol: string; expiry: string; leg: Leg };
+let breadthFuts: WatchFut[] = [];
+let breadthById = new Map<string, WatchFut>();
 
 function watchId(symbol: string, securityId: string) {
   if (!securityId) return;
@@ -291,6 +299,8 @@ async function openSession(env: DhanEnv) {
   await restore(nifty);
   // Stock options. A failure here never stops the index desk.
   const stocks = await loadStocks();
+  breadthFuts = await loadBreadth(stocks);
+  breadthById = new Map(breadthFuts.map((f) => [f.leg.contract.securityId, f]));
   niftyBook = nifty.book;
   await refreshSettings();
   startSettingsPoll();
@@ -338,6 +348,8 @@ async function openSession(env: DhanEnv) {
   } finally {
     activeRuns = [];
     stockRuns = [];
+    breadthFuts = [];
+    breadthById = new Map();
   }
   await flushTicks();
   await persistBooks(all);
@@ -356,6 +368,26 @@ async function loadStocks(): Promise<Run[]> {
     return runs;
   } catch (err) {
     console.warn(`${stamp()} [desk] stock desk off this session: ${err instanceof Error ? err.message : String(err)}`);
+    return [];
+  }
+}
+
+/** Watch-only futures of the Nifty 50 stocks not traded (breadth). A failure never stops a desk. */
+async function loadBreadth(stocks: Run[]): Promise<WatchFut[]> {
+  if (!stocks.length) return [];
+  const symbols = breadthSymbols(stocks.map((run) => run.symbol));
+  try {
+    const futs = await within(loadBreadthFutures(symbols), 60_000, "Dhan's instrument list (breadth futures)");
+    const missing = symbols.filter((sym) => !futs.has(sym));
+    const out = [...futs.values()].map((f) => ({
+      symbol: f.symbol,
+      expiry: f.expiry,
+      leg: { kind: "FUT" as const, strike: 0, contract: { securityId: f.securityId, type: "FUT", strike: 0 }, ltp: 0, bars: [], prints: [] },
+    }));
+    console.log(`${stamp()} [desk] breadth futures (watch only, never traded): ${out.length} of ${symbols.length}${missing.length ? `; not found: ${missing.join(", ")}` : ""}`);
+    return out;
+  } catch (err) {
+    console.warn(`${stamp()} [desk] breadth futures off this session: ${err instanceof Error ? err.message : String(err)}`);
     return [];
   }
 }
@@ -512,7 +544,8 @@ async function feed(env: DhanEnv, _creds: Creds, runs: Run[]) {
             opening = false;
             pause = 3000;
             syncLegs(runs, null);
-            const ids = [...new Set(runs.flatMap((run) => [...run.legs.keys()]))];
+            // Desk legs, then the watch-only breadth futures (subscribed and recorded, never traded).
+            const ids = [...new Set([...runs.flatMap((run) => [...run.legs.keys()]), ...breadthFuts.map((f) => f.leg.contract.securityId)])];
             const list = [
               { ExchangeSegment: "IDX_I", SecurityId: "13" },
               ...ids.map((id) => ({ ExchangeSegment: "NSE_FNO", SecurityId: id })),
@@ -633,6 +666,22 @@ function onTicks(ticks: FeedTick[], runs: Run[], env: DhanEnv) {
       // Chart history: memory only, never throws, written later on its own connection.
       recordTick(run.symbol, leg.contract.securityId, leg.kind, leg.strike, ts, tick.ltp, tick.bid, tick.ask);
     }
+    const watch = breadthById.get(tick.securityId);
+    if (watch) {
+      // Breadth-only future: minute bars for the gate, and its minutes stored like any future. Nothing else.
+      const leg = watch.leg;
+      leg.ltp = tick.ltp;
+      const ts = tick.ts || Date.now();
+      const bucket = Math.floor(ts / 60_000) * 60_000;
+      const last = leg.bars[leg.bars.length - 1];
+      if (!last || last.t !== bucket) {
+        leg.bars.push({ t: bucket, c: tick.ltp });
+        if (leg.bars.length > 400) leg.bars.shift();
+      } else {
+        last.c = tick.ltp;
+      }
+      recordTick(watch.symbol, leg.contract.securityId, "FUT", 0, ts, tick.ltp, tick.bid, tick.ask);
+    }
   }
   if (tickBuf.length > 5000) tickBuf.splice(0, tickBuf.length - 5000);
   queueStep(runs, env);
@@ -640,7 +689,7 @@ function onTicks(ticks: FeedTick[], runs: Run[], env: DhanEnv) {
 
 const PRINT_CAP = 10_800;
 let stepQueued = false;
-/** Every desk, for the isolated-cross gate (breadth.ts) to read the other stocks' futures. */
+/** Every desk, for the isolated-cross gate (breadth.ts) to read the other Nifty 50 stocks' futures. */
 let deskRuns: Run[] = [];
 
 /** The optional isolated-cross entry gate (stocks only; undefined = OFF unless ARTHA_BREADTH_GATE=contra). */
@@ -648,8 +697,12 @@ function gateFor(run: Run) {
   if (run.kind !== "stock") return undefined;
   return breadthGate(
     breadthConfig(),
-    () => deskRuns.filter((r) => r.kind === "stock" && r.symbol !== run.symbol).map((r) => r.legs.get(r.futureId)?.bars ?? []),
-    (skip) => console.log(`${stamp()} [desk] ${run.symbol} isolated-cross gate skipped ${skip.side} ${skip.strike} circle at ${hms(skip.t)}: ${skip.aligned}/${skip.all} other stocks moved the same way (paper entry skipped, no order)`),
+    // Every readable Nifty 50 future except this stock's: the traded stocks' futures plus the watch-only ones.
+    () => [
+      ...deskRuns.filter((r) => r.kind === "stock" && r.symbol !== run.symbol && NIFTY50.includes(r.symbol)).map((r) => r.legs.get(r.futureId)?.bars ?? []),
+      ...breadthFuts.filter((f) => f.symbol !== run.symbol).map((f) => f.leg.bars),
+    ],
+    (skip) => console.log(`${stamp()} [desk] ${run.symbol} isolated-cross gate skipped ${skip.side} ${skip.strike} circle at ${hms(skip.t)}: ${skip.aligned}/${skip.all} other Nifty 50 stocks moved the same way (paper entry skipped, no order)`),
   );
 }
 const STOCK_STEP_MS = 500;

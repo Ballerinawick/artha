@@ -860,7 +860,7 @@ function Legend({ tune, frame, history, cut, server, breadth, skipped }: { tune?
       ) : null}
       {breadth?.mode === "contra" ? (
         <span className="text-warn">
-          Isolated-cross gate ON: a circle is skipped (paper entry only) when more than {Math.round(breadth.maxAligned * 100)}% of the other stocks' futures moved the same way over the last {breadth.mins} min.{" "}
+          Isolated-cross gate ON: a circle is skipped (paper entry only) when more than {Math.round(breadth.maxAligned * 100)}% of the other Nifty 50 stocks' futures moved the same way over the last {breadth.mins} min.{" "}
           {skipped?.length
             ? `Skipped today: ${skipped.map((s) => `${clock(s.t)} ${s.side} ${s.strike} (${s.aligned}/${s.all} moved the same way)`).join(" · ")}`
             : server

@@ -1,7 +1,9 @@
 /**
  * Isolated-cross gate (research "contraBr5", edge1 study, Dec 4 2026). OFF unless ARTHA_BREADTH_GATE=contra.
  *
- * At a stock's confirmed circle, look at the OTHER stocks' futures over the last `mins` completed minutes.
+ * At a stock's confirmed circle, look at the OTHER Nifty 50 stocks' futures (the traded stocks' futures plus the
+ * watch-only breadth futures, stock-desk.ts NIFTY50) over the last `mins` completed minutes. Futures with less
+ * history than that are simply not counted.
  * "Aligned" = the share of them that moved the same way as the leg we would buy (up for CE, down for PE).
  * The circle is taken only when aligned <= maxAligned: the cross is the stock's own move, not a late echo of a
  * market-wide push (on 11-30..12-04 those echoes were the worst trades). Fewer than 3 readable futures -> take
