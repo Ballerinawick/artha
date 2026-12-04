@@ -2,6 +2,7 @@ import { createServerFn } from "@tanstack/react-start";
 import type { CrossFrame, CrossTrade, CrossTune, SessionCut } from "./cross-math";
 import { peakFromMinutes, type LiveFill, type PaperTrade, type TapeLeg } from "./circle-chart";
 import { stockList } from "./stock-desk";
+import type { BreadthConfig, BreadthSkip } from "./breadth";
 
 export type CircleDay = {
   symbol: string;
@@ -24,7 +25,9 @@ export type CircleDay = {
   cut: SessionCut;
   /** The desk replay run on the server with every stored 1 s price (exit watcher included). Null when
    *  it could not run; the page then replays the minute closes itself. */
-  replay: { trades: CrossTrade[]; at: number } | null;
+  replay: { trades: CrossTrade[]; at: number; skipped?: BreadthSkip[] } | null;
+  /** Isolated-cross entry gate (breadth.ts, ARTHA_BREADTH_GATE). Stocks only; off by default. */
+  breadth?: BreadthConfig;
   history: { enabled: boolean; queued: number; dropped: number; written: number; keepDays: number };
   serverNow: number;
 };
@@ -230,20 +233,22 @@ export const loadCircleDay = createServerFn({ method: "POST" })
       frame: crossFrame(),
       cut,
       replay,
+      breadth: (await import("./breadth")).breadthConfig(),
       history: store.historyStatus(),
       serverNow: Date.now(),
     };
   });
 
-type ReplayCache = Map<string, { at: number; value: { trades: CrossTrade[]; at: number } }>;
-const replayRef = globalThis as typeof globalThis & { __arthaReplay?: ReplayCache; __arthaReplayBusy?: Map<string, Promise<{ trades: CrossTrade[]; at: number }>> };
+type ReplayValue = { trades: CrossTrade[]; at: number; skipped?: BreadthSkip[] };
+type ReplayCache = Map<string, { at: number; value: ReplayValue }>;
+const replayRef = globalThis as typeof globalThis & { __arthaReplay?: ReplayCache; __arthaReplayBusy?: Map<string, Promise<ReplayValue>> };
 
 /**
  * The desk replay of one symbol and day with every stored 1 s price, so the exit watcher sees the same
  * seconds it saw live. Cached (today 30 s, past days 30 min) and one run per key at a time: it runs in
  * the desk's process, so it must stay rare and short (one step per minute close, about 375 a day).
  */
-async function serverReplay(symbol: string, day: string, lot: number, expiry: string, cut: SessionCut): Promise<{ trades: CrossTrade[]; at: number }> {
+async function serverReplay(symbol: string, day: string, lot: number, expiry: string, cut: SessionCut): Promise<ReplayValue> {
   const cache: ReplayCache = (replayRef.__arthaReplay ??= new Map());
   const busy = (replayRef.__arthaReplayBusy ??= new Map());
   const key = `${symbol}|${day}`;
@@ -275,15 +280,48 @@ async function serverReplay(symbol: string, day: string, lot: number, expiry: st
     for (const row of rows) add(String(row.security_id), row.kind, Number(row.strike), { t: Number(row.t), close: Number(row.close), px: row.px }, false);
     for (const row of store.unsavedMinutes(symbol, day)) if (!row.watch) add(row.securityId, row.kind, row.strike, { t: row.t, close: row.close, px: row.px }, true);
     for (const leg of legs.values()) leg.minutes.sort((a, b) => a.t - b.t);
+    // Isolated-cross gate (stocks only, off by default): the same rule the desk applies, read from the
+    // other stocks' stored future minutes, so the chart's trades match the paper desk.
+    const { breadthConfig, breadthGate } = await import("./breadth");
+    const skipped: BreadthSkip[] = [];
+    let gate: ReturnType<typeof breadthGate>;
+    const cfg = breadthConfig();
+    if (cfg.mode !== "off" && symbol !== "NIFTY") {
+      const others = await otherFutures(store, symbol, day);
+      gate = breadthGate(cfg, () => others, (skip) => skipped.push(skip));
+    }
     const at = Date.now();
-    const { book } = replayDay([...legs.values()], { lot: lot || 1, expiry, tune: crossTune(), cut, until: today ? at : undefined });
-    const value = { trades: book.trades, at };
+    const { book } = replayDay([...legs.values()], { lot: lot || 1, expiry, tune: crossTune(), cut, until: today ? at : undefined, gate });
+    const value: ReplayValue = { trades: book.trades, at, ...(gate ? { skipped } : {}) };
     cache.set(key, { at, value });
     if (cache.size > 40) cache.delete(cache.keys().next().value!);
     return value;
   })().finally(() => busy.delete(key));
   busy.set(key, work);
   return work;
+}
+
+/** The other stocks' future minute closes for one day (read-only), one contract per stock (the most recorded). */
+async function otherFutures(store: typeof import("./tick-history.server"), symbol: string, day: string): Promise<{ t: number; c: number }[][]> {
+  const rows = await store.historyQuery<{ symbol: string; security_id: number | string; t: number; close: number }>(
+    `select symbol, security_id, t::float8 as t, close from tick_minute
+      where day = $1 and kind = 'FUT' and not watch and symbol <> $2 and symbol <> 'NIFTY' order by t`,
+    [day, symbol],
+  );
+  const byId = new Map<string, { symbol: string; bars: Map<number, number> }>();
+  const put = (sym: string, id: string, t: number, c: number) => {
+    const row = byId.get(id) ?? { symbol: sym, bars: new Map<number, number>() };
+    row.bars.set(t, c);
+    byId.set(id, row);
+  };
+  for (const row of rows) put(row.symbol, String(row.security_id), Number(row.t), Number(row.close));
+  for (const sym of deskSymbols()) {
+    if (sym === symbol || sym === "NIFTY") continue;
+    for (const row of store.unsavedMinutes(sym, day)) if (row.kind === "FUT" && !row.watch) put(sym, row.securityId, row.t, row.close);
+  }
+  const best = new Map<string, Map<number, number>>();
+  for (const { symbol: sym, bars } of byId.values()) if (!best.has(sym) || bars.size > best.get(sym)!.size) best.set(sym, bars);
+  return [...best.values()].map((bars) => [...bars.entries()].sort((a, b) => a[0] - b[0]).map(([t, c]) => ({ t, c })));
 }
 
 /** Peak LTP of each trade's bought leg (entry -> exit or now): stored seconds (one read-only query) plus

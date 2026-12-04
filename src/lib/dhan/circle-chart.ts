@@ -3,7 +3,7 @@
  *  Pure: used by the page (live) and by tests. Nothing here places or changes an order. */
 
 import { followStep, type FollowState } from "./atm-follow.ts";
-import { crossPnl, EMPTY_BOOK, type BookSnap, type CrossTrade, type CrossTune, type SessionCut, type WaveLeg } from "./cross-math.ts";
+import { crossPnl, EMPTY_BOOK, type BookSnap, type CrossTrade, type CrossTune, type EntryGate, type SessionCut, type WaveLeg } from "./cross-math.ts";
 import { SERVER_CUT } from "./session-clock.ts";
 import { istClock } from "../market/hours.ts";
 import type { LegKind } from "./tick-history.ts";
@@ -110,7 +110,7 @@ function waveLegs(legs: TapeLeg[]): WaveLeg[] {
  */
 export function replayDay(
   input: TapeLeg[],
-  opts: { lot: number; expiry: string; tune: CrossTune; until?: number; cut?: SessionCut },
+  opts: { lot: number; expiry: string; tune: CrossTune; until?: number; cut?: SessionCut; gate?: EntryGate },
 ): { book: BookSnap; steps: Step[] } {
   // Only what the desk itself followed: chart-only neighbour strikes must not change the replay.
   const legs = sorted(input.filter((leg) => !leg.watch));
@@ -143,6 +143,7 @@ export function replayDay(
       frame: "close",
       tune: opts.tune,
       ready: (leg) => (firstAt.get(leg.contract.securityId) ?? Number.POSITIVE_INFINITY) <= m,
+      gate: opts.gate,
     });
     book = out.book;
     state = out.state;

@@ -537,7 +537,7 @@ export function CircleChart() {
         ) : null}
       </div>
 
-      <Legend tune={data?.tune} frame={data?.frame} history={data?.history} cut={data?.cut} server={!!model?.server} />
+      <Legend tune={data?.tune} frame={data?.frame} history={data?.history} cut={data?.cut} server={!!model?.server} breadth={data?.symbol === "NIFTY" ? undefined : data?.breadth} skipped={data?.replay?.skipped} />
 
       <TradesByCircle
         trades={data?.allTrades ?? []}
@@ -830,7 +830,7 @@ function CheckRow({ row, onPick }: { row: Check; onPick: () => void }) {
   );
 }
 
-function Legend({ tune, frame, history, cut, server }: { tune?: CircleDay["tune"]; frame?: CircleDay["frame"]; history?: CircleDay["history"]; cut?: CircleDay["cut"]; server?: boolean }) {
+function Legend({ tune, frame, history, cut, server, breadth, skipped }: { tune?: CircleDay["tune"]; frame?: CircleDay["frame"]; history?: CircleDay["history"]; cut?: CircleDay["cut"]; server?: boolean; breadth?: CircleDay["breadth"]; skipped?: NonNullable<CircleDay["replay"]>["skipped"] }) {
   const hhmm = (m: number) => `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
   const exit = tune?.exit;
   return (
@@ -856,6 +856,16 @@ function Legend({ tune, frame, history, cut, server }: { tune?: CircleDay["tune"
             : ""}
           {cut ? ` · entries ${hhmm(cut.firstEntry ?? 555)}–${hhmm(cut.lastEntry)}, square-off ${hhmm(cut.flat)}` : ""}
           {server ? " · replay with 1 s prices (server)" : " · replay on closes"}
+        </span>
+      ) : null}
+      {breadth?.mode === "contra" ? (
+        <span className="text-warn">
+          Isolated-cross gate ON: a circle is skipped (paper entry only) when more than {Math.round(breadth.maxAligned * 100)}% of the other stocks' futures moved the same way over the last {breadth.mins} min.{" "}
+          {skipped?.length
+            ? `Skipped today: ${skipped.map((s) => `${clock(s.t)} ${s.side} ${s.strike} (${s.aligned}/${s.all} moved the same way)`).join(" · ")}`
+            : server
+              ? "No circle skipped on this day."
+              : ""}
         </span>
       ) : null}
       {history ? (

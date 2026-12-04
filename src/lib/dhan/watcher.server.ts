@@ -34,6 +34,7 @@ import { deskCut, deskPhase, msUntilSession, ordersAllowed, type DeskPhase } fro
 import { maxLots, realOrderGate, realQty, tradedSymbols } from "./order-gate";
 import { currentSettings, refreshSettings, settingsFresh, startSettingsPoll } from "./desk-settings.server";
 import { parseFeed, type FeedTick } from "./ticks";
+import { breadthConfig, breadthGate } from "./breadth";
 import { observeOrders, recordTick } from "./tick-history.server";
 import { feedMessages, type ChainStrike } from "./tick-history";
 import { circleTimeOf, followStep, startState, windowStrikes, type FollowState } from "./atm-follow";
@@ -639,6 +640,18 @@ function onTicks(ticks: FeedTick[], runs: Run[], env: DhanEnv) {
 
 const PRINT_CAP = 10_800;
 let stepQueued = false;
+/** Every desk, for the isolated-cross gate (breadth.ts) to read the other stocks' futures. */
+let deskRuns: Run[] = [];
+
+/** The optional isolated-cross entry gate (stocks only; undefined = OFF unless ARTHA_BREADTH_GATE=contra). */
+function gateFor(run: Run) {
+  if (run.kind !== "stock") return undefined;
+  return breadthGate(
+    breadthConfig(),
+    () => deskRuns.filter((r) => r.kind === "stock" && r.symbol !== run.symbol).map((r) => r.legs.get(r.futureId)?.bars ?? []),
+    (skip) => console.log(`${stamp()} [desk] ${run.symbol} isolated-cross gate skipped ${skip.side} ${skip.strike} circle at ${hms(skip.t)}: ${skip.aligned}/${skip.all} other stocks moved the same way (paper entry skipped, no order)`),
+  );
+}
 const STOCK_STEP_MS = 500;
 const stockStepAt = new Map<string, number>();
 
@@ -661,6 +674,7 @@ function followRun(run: Run, now: number) {
     frame: crossFrame(),
     tune: crossTune(),
     ready: (leg) => leg.ltp > 0,
+    gate: gateFor(run),
   });
   run.follow = out.state;
   if (out.state.strike !== before) {
@@ -672,6 +686,7 @@ function followRun(run: Run, now: number) {
 function queueStep(runs: Run[], env: DhanEnv) {
   if (stepQueued) return;
   stepQueued = true;
+  deskRuns = runs;
   setImmediate(() => {
     stepQueued = false;
     phase = deskPhase();
