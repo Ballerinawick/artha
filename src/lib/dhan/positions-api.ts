@@ -8,6 +8,8 @@ export type PositionsDay = {
   rows: PositionRow[];
   /** nifty_trade has a strategy column (a missing one is read as "gate"). */
   hasStrategy: boolean;
+  /** nifty_trade has the dte and day_type columns (cycle-speed rows). */
+  hasDayType: boolean;
   /** False when prices could not be read (every row is then "est." or has no mark). */
   quotesOk: boolean;
   serverNow: number;
@@ -21,7 +23,7 @@ function clean(input: { day?: string } | undefined): { day: string } {
   return { day };
 }
 
-let strategyColumn: { at: number; has: boolean } | null = null;
+let strategyColumn: { at: number; has: boolean; dayType: boolean } | null = null;
 
 /**
  * Paper positions and trades of one day, read-only (SELECT only). Source: nifty_trade (the paper book, saved by the
@@ -37,29 +39,36 @@ export const loadPositions = createServerFn({ method: "POST" })
 
     // The strategy column is added by another branch; use it only when it exists. A "yes" is cached, a "no" for 30 s.
     let hasStrategy = false;
+    let hasDayType = false;
     try {
-      if (strategyColumn && (strategyColumn.has || Date.now() - strategyColumn.at < 30_000)) hasStrategy = strategyColumn.has;
-      else {
-        const found = await store.historyQuery<{ n: number }>(
-          "select count(*)::int as n from information_schema.columns where table_name = 'nifty_trade' and column_name = 'strategy'",
+      if (strategyColumn && (strategyColumn.has || Date.now() - strategyColumn.at < 30_000)) {
+        hasStrategy = strategyColumn.has;
+        hasDayType = strategyColumn.dayType;
+      } else {
+        const found = await store.historyQuery<{ name: string }>(
+          "select column_name as name from information_schema.columns where table_name = 'nifty_trade' and column_name in ('strategy', 'dte', 'day_type')",
         );
-        hasStrategy = Number(found[0]?.n) > 0;
-        strategyColumn = { at: Date.now(), has: hasStrategy };
+        const names = new Set(found.map((r) => String(r.name)));
+        hasStrategy = names.has("strategy");
+        hasDayType = names.has("dte") && names.has("day_type");
+        strategyColumn = { at: Date.now(), has: hasStrategy, dayType: hasDayType };
       }
     } catch {
       hasStrategy = false;
+      hasDayType = false;
     }
 
     type Row = {
       id: string; symbol: string; strategy: string | null; kind: string; strike: number; security_id: string; entry_ts: number; exit_ts: number | null;
       entry: number; exit: number | null; status: string; exit_why: string | null; lots: number; lot: number;
+      dte: number | null; day_type: string | null;
     };
     let rows: Row[] = [];
     let days: string[] = [];
     try {
       rows = await store.historyQuery<Row>(
         `select id, symbol, ${hasStrategy ? "strategy" : "null::text as strategy"}, kind, strike, security_id, entry_ts::float8 as entry_ts, exit_ts::float8 as exit_ts,
-                entry, exit, status, exit_why, lots, lot
+                entry, exit, status, exit_why, lots, lot, ${hasDayType ? "dte, day_type" : "null::int as dte, null::text as day_type"}
            from nifty_trade where day = $1 and kind in ('CE', 'PE') order by entry_ts`,
         [day],
       );
@@ -85,6 +94,8 @@ export const loadPositions = createServerFn({ method: "POST" })
       exit: r.exit == null ? null : Number(r.exit),
       status: String(r.status),
       exitWhy: r.exit_why,
+      dte: r.dte == null ? null : Number(r.dte),
+      dayType: r.day_type,
     }));
 
     // Minutes needed: the entry and exit minute of every trade, plus the newest minute of each open one.
@@ -139,5 +150,5 @@ export const loadPositions = createServerFn({ method: "POST" })
         latest.get(t.securityId),
       ),
     );
-    return { day, days, rows: out, hasStrategy, quotesOk, serverNow: Date.now() };
+    return { day, days, rows: out, hasStrategy, hasDayType, quotesOk, serverNow: Date.now() };
   });

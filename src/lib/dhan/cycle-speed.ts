@@ -46,6 +46,57 @@ export const CYCLE_TUNE = {
   quoteMaxAgeMs: 30_000,
 } as const;
 
+export type DayType = "normal" | "expiry-week" | "expiry-day";
+export type DayProfile = {
+  dte: number;
+  dayType: DayType;
+  /** Trail give-back, % of the widening above the entry gap. */
+  givePct: number;
+  /** Longest a trade (A or B) may stay open; null = no limit. */
+  maxHoldMs: number | null;
+  /** No new A or B entry at or after this IST minute-of-day. */
+  lastEntryMin: number;
+};
+
+/** Weekdays in (today, expiry] that are not in `holidays` (YYYY-MM-DD). 0 on the expiry day itself.
+ *  The repo has no NSE holiday list, so unless ARTHA_HOLIDAYS names some, every weekday counts as a trading day. */
+export function tradingDaysLeft(today: string, expiry: string, holidays: ReadonlySet<string> = new Set()): number {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(today) || !/^\d{4}-\d{2}-\d{2}$/.test(expiry) || expiry <= today) return 0;
+  let n = 0;
+  const end = Date.parse(`${expiry}T00:00:00Z`);
+  for (let t = Date.parse(`${today}T00:00:00Z`) + 86_400_000; t <= end; t += 86_400_000) {
+    const d = new Date(t);
+    const wd = d.getUTCDay();
+    if (wd === 0 || wd === 6 || holidays.has(d.toISOString().slice(0, 10))) continue;
+    n += 1;
+  }
+  return n;
+}
+
+export function holidaysFrom(env: Record<string, string | undefined> = process.env): Set<string> {
+  return new Set((env.ARTHA_HOLIDAYS ?? "").split(",").map((x) => x.trim()).filter((x) => /^\d{4}-\d{2}-\d{2}$/.test(x)));
+}
+
+export function dayTypeOf(dte: number): DayType {
+  return dte <= 0 ? "expiry-day" : dte <= 2 ? "expiry-week" : "normal";
+}
+
+/**
+ * The rules cycle-speed uses on a day, by trading days left to the instrument's option expiry (cycle-speed only;
+ * the circle desk never reads this). UNTUNED: values as the owner asked, not fitted.
+ *   normal      (DTE >= 3): CYCLE_TUNE as is (give-back 35 %, last entry 15:00, no max hold)
+ *   expiry-week (DTE 1-2) : give-back 30 %
+ *   expiry-day  (DTE 0)   : give-back 25 %, max hold 10 min per trade ("dte-maxhold"), no new entry from 13:30 IST
+ * Square-off stays at 15:15 on every day type.
+ */
+export function dayProfile(dte: number): DayProfile {
+  const d = Number.isFinite(dte) ? Math.max(0, Math.floor(dte)) : 99;
+  const type = dayTypeOf(d);
+  if (type === "expiry-day") return { dte: d, dayType: type, givePct: 25, maxHoldMs: 10 * 60_000, lastEntryMin: 13 * 60 + 30 };
+  if (type === "expiry-week") return { dte: d, dayType: type, givePct: 30, maxHoldMs: null, lastEntryMin: CYCLE_TUNE.lastEntryMin };
+  return { dte: d, dayType: type, givePct: CYCLE_TUNE.givePct, maxHoldMs: null, lastEntryMin: CYCLE_TUNE.lastEntryMin };
+}
+
 /** Dhan ₹20/order + statutory, the same model as the leg2 research. buy/sell values in ₹. */
 export function statutory(buyVal: number, sellVal: number): number {
   const brok = 40, txn = 0.0003503 * (buyVal + sellVal), sebi = 1e-6 * (buyVal + sellVal);
@@ -80,6 +131,9 @@ export type CycleTrade = {
   pnlReal?: number;
   costReal?: number;
   reason: string;
+  /** Trading days to the option expiry when the trade was opened, and the day type that picked its rules. */
+  dte?: number;
+  dayType?: DayType;
 };
 
 type Cycle = {
@@ -117,8 +171,10 @@ export class CycleEngine {
   peakGap = 0;
   entryGap = 0;
   trades: CycleTrade[] = [];
+  profile: DayProfile = dayProfile(99);
   private seq = 0;
   constructor(symbol: string, lot: number) { this.symbol = symbol; this.lot = lot; }
+  setProfile(p: DayProfile) { this.profile = p; }
 
   step(o: Obs, priceOf: (id: string) => LegQuote | undefined): CycleTrade[] {
     const T = CYCLE_TUNE;
@@ -131,6 +187,7 @@ export class CycleEngine {
       if (held && held.ltp > 0) {
         let why: string | null = null;
         if (o.minute >= T.flatMin) why = "flat";
+        else if (this.profile.maxHoldMs != null && o.t - tr.entryTs >= this.profile.maxHoldMs) why = "dte-maxhold";
         else if (held.ltp <= tr.entryLtp * (1 - T.stopPct / 100) && (tr.leg === "B" || !this.armed(tr))) why = "stopped";
         else if (tr.leg === "A" && this.cyc && this.cyc.topId === tr.securityId) {
           const top = priceOf(this.cyc.topId)?.ltp ?? 0, bot = priceOf(this.cyc.botId)?.ltp ?? 0;
@@ -138,7 +195,7 @@ export class CycleEngine {
             const gap = top - bot;
             this.peakGap = Math.max(this.peakGap, gap);
             const widen = this.peakGap - this.entryGap;
-            if (this.armed(tr) && gap <= this.peakGap - (T.givePct / 100) * widen) why = "max-expansion";
+            if (this.armed(tr) && gap <= this.peakGap - (this.profile.givePct / 100) * widen) why = "max-expansion";
           }
         }
         if (why) { this.close(tr, held, o.t, why); changed.push(tr); }
@@ -182,7 +239,7 @@ export class CycleEngine {
     const gap = top - bot;
     cy.maxGap = Math.max(cy.maxGap, gap);
     cy.botLow = Math.min(cy.botLow, bot);
-    const canEnter = o.minute >= T.firstEntryMin && o.minute < T.lastEntryMin;
+    const canEnter = o.minute >= T.firstEntryMin && o.minute < this.profile.lastEntryMin;
     // 4) Trade A at +decideSec after the filters
     if (!cy.decided && o.t - cy.t0 >= T.decideSec * 1000) {
       cy.decided = true;
@@ -226,6 +283,7 @@ export class CycleEngine {
       id: `${STRATEGY_ID}|${this.symbol}|${t}|${leg}|${++this.seq}`,
       strategy: STRATEGY_ID, symbol: this.symbol, leg, kind, securityId: id, strike: cy.strike, lot: this.lot,
       circleTs: cy.t0, entryTs: t, entryLtp: q.ltp, entryFill: fillPrice(q.ltp, "buy", q.quote, t), status: "open", reason,
+      dte: this.profile.dte, dayType: this.profile.dayType,
     };
     this.open = tr; this.trades.push(tr);
     return tr;

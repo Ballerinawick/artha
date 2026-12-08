@@ -120,6 +120,11 @@ function GroupTable({ title, rows, label }: { title: string; rows: { key: string
   );
 }
 
+/** "0 · expiry-day" for rows that carry it (cycle-speed); a dash for the others. */
+function dteLabel(r: PositionRow): string {
+  return r.dayType == null ? "–" : `${r.dte ?? "?"} · ${r.dayType}`;
+}
+
 function OpenTable({ rows, now, live }: { rows: PositionRow[]; now: number; live: boolean }) {
   return (
     <section className="rounded-xl border border-border bg-surface" data-testid="positions-open">
@@ -130,6 +135,7 @@ function OpenTable({ rows, now, live }: { rows: PositionRow[]; now: number; live
             <tr>
               <th className="px-2 py-1">Instrument</th>
               <th className="px-2 py-1">Strategy</th>
+              <th className="px-2 py-1">DTE / day type</th>
               <th className="px-2 py-1">Leg</th>
               <th className="px-2 py-1 text-right">Strike</th>
               <th className="px-2 py-1">Side</th>
@@ -145,7 +151,7 @@ function OpenTable({ rows, now, live }: { rows: PositionRow[]; now: number; live
           <tbody>
             {rows.length === 0 && (
               <tr>
-                <td colSpan={12} className="px-2 py-3 text-muted">{live ? "No open positions right now." : "No open positions on this day."}</td>
+                <td colSpan={13} className="px-2 py-3 text-muted">{live ? "No open positions right now." : "No open positions on this day."}</td>
               </tr>
             )}
             {rows.map((r) => {
@@ -154,6 +160,7 @@ function OpenTable({ rows, now, live }: { rows: PositionRow[]; now: number; live
                 <tr key={r.id} className="border-t border-border">
                   <td className="px-2 py-1.5 font-medium">{r.symbol}</td>
                   <td className="px-2 py-1.5">{r.strategy}</td>
+                  <td className="px-2 py-1.5 text-muted">{dteLabel(r)}</td>
                   <td className="px-2 py-1.5">{r.kind}</td>
                   <td className="px-2 py-1.5 text-right tabular-nums">{r.strike}</td>
                   <td className="px-2 py-1.5">{r.side}</td>
@@ -187,6 +194,7 @@ function TradesTable({ rows }: { rows: PositionRow[] }) {
             <tr>
               <th className="px-2 py-1">Instrument</th>
               <th className="px-2 py-1">Strategy</th>
+              <th className="px-2 py-1">DTE / day type</th>
               <th className="px-2 py-1">Leg</th>
               <th className="px-2 py-1 text-right">Strike</th>
               <th className="px-2 py-1 text-right">Qty</th>
@@ -201,13 +209,14 @@ function TradesTable({ rows }: { rows: PositionRow[] }) {
           <tbody>
             {rows.length === 0 && (
               <tr>
-                <td colSpan={11} className="px-2 py-3 text-muted">No closed trades.</td>
+                <td colSpan={12} className="px-2 py-3 text-muted">No closed trades.</td>
               </tr>
             )}
             {rows.map((r) => (
               <tr key={r.id} className="border-t border-border">
                 <td className="px-2 py-1.5 font-medium">{r.symbol}</td>
                 <td className="px-2 py-1.5">{r.strategy}</td>
+                <td className="px-2 py-1.5 text-muted">{dteLabel(r)}</td>
                 <td className="px-2 py-1.5">{r.kind}</td>
                 <td className="px-2 py-1.5 text-right tabular-nums">{r.strike}</td>
                 <td className="px-2 py-1.5 text-right tabular-nums">{r.qty}</td>
@@ -273,6 +282,7 @@ export function PositionsPanel() {
   const total = useMemo(() => summarize(rows), [rows]);
   const bySymbol = useMemo(() => groupSummary(rows, (r) => r.symbol), [rows]);
   const byStrategy = useMemo(() => groupSummary(rows, (r) => r.strategy), [rows]);
+  const byDayType = useMemo(() => groupSummary(rows.filter((r) => r.dayType != null), (r) => r.dayType ?? ""), [rows]);
   const open = useMemo(() => rows.filter((r) => r.open), [rows]);
   const closed = useMemo(() => rows.filter((r) => !r.open), [rows]);
 
@@ -314,6 +324,9 @@ export function PositionsPanel() {
             <GroupTable title="By instrument" rows={bySymbol} label="instrument" />
             <GroupTable title={data.hasStrategy ? "By strategy" : "By strategy (no strategy column yet: all trades count as gate)"} rows={byStrategy} label="strategy" />
           </div>
+          {byDayType.length > 0 && (
+            <GroupTable title="By day type (cycle-speed: expiry-day / expiry-week / normal)" rows={byDayType} label="day type" />
+          )}
           <TradesTable rows={closed} />
         </>
       )}

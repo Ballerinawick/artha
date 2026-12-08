@@ -120,3 +120,16 @@ test("missing strategy is gate; groups and totals add up", () => {
   const bySymbol = groupSummary(rows, (r) => r.symbol);
   near(bySymbol.reduce((a, g) => a + g.summary.totalApp, 0), total.totalApp);
 });
+
+test("dte and day type pass through to the row, and group by day type (rows without one are left out of that breakdown)", async () => {
+  const { buildRow, groupSummary } = await import("./positions-math.ts");
+  const base = { symbol: "NIFTY", kind: "CE" as const, strike: 25850, lots: 1, lot: 65, entryTs: 1_000, exitTs: 2_000, entry: 10, exit: 12, status: "closed" };
+  const a = buildRow({ ...base, id: "a", strategy: "cycle-speed", dte: 0, dayType: "expiry-day" }, () => undefined, undefined);
+  const b = buildRow({ ...base, id: "b", strategy: "cycle-speed", dte: 5, dayType: "normal", exit: 9 }, () => undefined, undefined);
+  const c = buildRow({ ...base, id: "c" }, () => undefined, undefined);
+  assert.equal(a.dte, 0); assert.equal(a.dayType, "expiry-day");
+  assert.equal(c.dte, null); assert.equal(c.dayType, null);
+  const groups = groupSummary([a, b, c].filter((r) => r.dayType != null), (r) => r.dayType ?? "");
+  assert.deepEqual(groups.map((g) => g.key), ["expiry-day", "normal"]);
+  assert.ok(groups[0]!.summary.totalApp > 0 && groups[1]!.summary.totalApp < 0);
+});

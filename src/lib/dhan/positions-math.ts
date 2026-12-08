@@ -94,6 +94,9 @@ export type TradeIn = {
   exit: number | null;
   status: string;
   exitWhy?: string | null;
+  /** cycle-speed only: trading days to the option expiry when opened, and the day type (null for other strategies). */
+  dte?: number | null;
+  dayType?: string | null;
 };
 
 export type PositionRow = {
@@ -124,6 +127,9 @@ export type PositionRow = {
   est: boolean;
   exitWhy: string | null;
   /** The paper book's figure. Null for an open position with no price yet. */
+  /** Trading days to expiry and day type (cycle-speed rows; null elsewhere). */
+  dte: number | null;
+  dayType: string | null;
   app: number | null;
   /** The real-cost figure (charges for both orders; an open one is "if sold now at the bid"). */
   real: number | null;
@@ -219,6 +225,8 @@ export function buildRow(trade: TradeIn, at: (ts: number) => MinuteQuote | undef
     realExit,
     est,
     exitWhy: trade.exitWhy ?? null,
+    dte: trade.dte == null ? null : Number(trade.dte),
+    dayType: trade.dayType ? String(trade.dayType) : null,
     app,
     real,
   };

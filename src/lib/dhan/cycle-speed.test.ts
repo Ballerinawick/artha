@@ -190,3 +190,64 @@ test("diagnostic line carries chain size, priced pairs, forward, centre and subs
   assert.match(line, /^\[cycle-speed\] NIFTY parity check: chain 41 strikes \(run chain\), priced pairs 3, forward 25864\.20, centre 25850, future 26075\.00, subscribed strikes \[25850,25900\]$/);
   assert.match(parityCheckLine({ symbol: "NIFTY", chain: 0, pairs: 0, forward: null, centre: null, subscribed: [], anchor: 0, source: "no chain" }), /forward n\/a, centre n\/a, future 0 \(no price yet\)/);
 });
+
+test("trading days left: weekdays after today up to the expiry; 0 on expiry day; holidays skipped", async () => {
+  const { tradingDaysLeft, dayTypeOf } = await import("./cycle-speed.ts");
+  assert.equal(tradingDaysLeft("2026-12-08", "2026-12-08"), 0); // Tuesday, NIFTY weekly expiry today
+  assert.equal(tradingDaysLeft("2026-12-07", "2026-12-08"), 1);
+  assert.equal(tradingDaysLeft("2026-12-04", "2026-12-08"), 2); // Fri -> Mon, Tue
+  assert.equal(tradingDaysLeft("2026-12-08", "2026-12-15"), 5);
+  assert.equal(tradingDaysLeft("2026-12-04", "2026-12-08", new Set(["2026-12-07"])), 1);
+  assert.equal(tradingDaysLeft("2026-12-08", "2026-12-29"), 15); // a stock's monthly expiry: normal
+  assert.equal(tradingDaysLeft("2026-12-09", "2026-12-08"), 0);
+  assert.deepEqual([0, 1, 2, 3, 5].map(dayTypeOf), ["expiry-day", "expiry-week", "expiry-week", "normal", "normal"]);
+});
+
+test("dayProfile: normal = CYCLE_TUNE; expiry-week give 30; expiry-day give 25, 10 min hold, no entries from 13:30", async () => {
+  const { dayProfile } = await import("./cycle-speed.ts");
+  assert.deepEqual(dayProfile(3), { dte: 3, dayType: "normal", givePct: 35, maxHoldMs: null, lastEntryMin: 900 });
+  assert.deepEqual(dayProfile(15), { dte: 15, dayType: "normal", givePct: CYCLE_TUNE.givePct, maxHoldMs: null, lastEntryMin: CYCLE_TUNE.lastEntryMin });
+  assert.deepEqual(dayProfile(2), { dte: 2, dayType: "expiry-week", givePct: 30, maxHoldMs: null, lastEntryMin: 900 });
+  assert.deepEqual(dayProfile(1), { dte: 1, dayType: "expiry-week", givePct: 30, maxHoldMs: null, lastEntryMin: 900 });
+  assert.deepEqual(dayProfile(0), { dte: 0, dayType: "expiry-day", givePct: 25, maxHoldMs: 600_000, lastEntryMin: 810 });
+  assert.equal(CYCLE_TUNE.flatMin, 915); // square-off is 15:15 on every day type
+});
+
+test("expiry-day: a trade is closed after 10 minutes with exit reason dte-maxhold and carries dte/day_type", async () => {
+  const { dayProfile } = await import("./cycle-speed.ts");
+  const eng = new CycleEngine("NIFTY", 65);
+  eng.setProfile(dayProfile(0));
+  // enter A at +60 s, then the gap keeps widening slowly (never gives back) and the legs hover
+  run(eng, [[0, 100, 103, 26000], [5, 104, 100, 26000], [65, 106, 99, 26020], [700, 110, 98, 26060]]);
+  const a = eng.trades.find((t) => t.leg === "A")!;
+  assert.equal(a.exitWhy, "dte-maxhold");
+  assert.ok(a.exitTs! - a.entryTs >= 600_000 && a.exitTs! - a.entryTs < 602_000);
+  assert.equal(a.dte, 0); assert.equal(a.dayType, "expiry-day");
+  // the same path on a normal day is NOT closed by time
+  const normal = new CycleEngine("NIFTY", 65);
+  normal.setProfile(dayProfile(5));
+  run(normal, [[0, 100, 103, 26000], [5, 104, 100, 26000], [65, 106, 99, 26020], [700, 110, 98, 26060]]);
+  const n = normal.trades.find((t) => t.leg === "A")!;
+  assert.notEqual(n.exitWhy, "dte-maxhold");
+  assert.equal(n.dayType, "normal");
+});
+
+test("expiry-day: no new entry from 13:30 IST, but a normal day still enters at that time", async () => {
+  const { dayProfile } = await import("./cycle-speed.ts");
+  const start = Date.UTC(2026, 11, 8, 7, 59, 50); // 13:29:50 IST: circle at +5 s, decision at 13:30:55
+  const day0 = new CycleEngine("NIFTY", 65); day0.setProfile(dayProfile(0));
+  run(day0, [[0, 100, 103, 26000], [5, 104, 100, 26000], [65, 106, 99, 26020], [90, 107, 98, 26025]], start);
+  assert.equal(day0.trades.length, 0);
+  assert.match(day0.cyc!.skipped!, /outside entry window/);
+  const normal = new CycleEngine("NIFTY", 65); normal.setProfile(dayProfile(4));
+  run(normal, [[0, 100, 103, 26000], [5, 104, 100, 26000], [65, 106, 99, 26020], [90, 107, 98, 26025]], start);
+  assert.equal(normal.trades.length, 1);
+});
+
+test("expiry-day trail gives back 25 %: exits earlier in the retrace than the 35 % normal-day trail", async () => {
+  const { dayProfile } = await import("./cycle-speed.ts");
+  const path: [number, number, number, number][] = [[0, 100, 103, 26000], [5, 104, 100, 26000], [65, 106, 99, 26020], [125, 116, 92, 26060], [160, 112, 95, 26050], [200, 108, 97, 26040]];
+  const exitAt = (dte: number) => { const e = new CycleEngine("NIFTY", 65); e.setProfile(dayProfile(dte)); run(e, path); return e.trades.find((t) => t.leg === "A")!.exitTs!; };
+  assert.ok(exitAt(0) <= exitAt(5));
+  assert.ok(exitAt(2) <= exitAt(5));
+});

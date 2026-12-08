@@ -9,7 +9,7 @@
 import { niftyQuery } from "@/lib/nifty-db.server";
 import { istDateKey } from "@/lib/market/hours";
 import { readScripWhere } from "./nifty";
-import { CycleEngine, niftyChainFromRows, parityStrike, STRATEGY_ID, type ChainRow, type CycleTrade, type LegQuote, type Quote } from "./cycle-speed";
+import { CycleEngine, dayProfile, holidaysFrom, niftyChainFromRows, parityStrike, tradingDaysLeft, STRATEGY_ID, type ChainRow, type CycleTrade, type LegQuote, type Quote } from "./cycle-speed";
 
 export type CycleLeg = { kind: string; strike: number; ltp: number };
 export type CycleRun = {
@@ -26,6 +26,7 @@ const quotes = new Map<string, Quote>();
 const engines = new Map<string, CycleEngine>();
 const parity = new Map<string, number | null>();
 const stepAt = new Map<string, number>();
+const profileDay = new Map<string, string>();
 const dirty = new Map<string, { trade: CycleTrade; expiry: string; day: string }>();
 let announced = false;
 let flushing = false;
@@ -80,6 +81,16 @@ export function cycleSpeedStep(runs: readonly CycleRun[], now = Date.now()): voi
       stepAt.set(run.symbol, now);
       let eng = engines.get(run.symbol);
       if (!eng || eng.lot !== run.lot) { eng = new CycleEngine(run.symbol, run.lot); engines.set(run.symbol, eng); }
+      // The day's rules by trading days left to this instrument's option expiry (cycle-speed only). Set at the first
+      // step of a session and again at each day roll; one log line per instrument per day.
+      if (profileDay.get(run.symbol) !== day || eng.profile.dte === 99) {
+        const dte = tradingDaysLeft(day, run.expiry, holidaysFrom());
+        const profile = dayProfile(dte);
+        eng.setProfile(profile);
+        profileDay.set(run.symbol, day);
+        const { dte: _d, dayType: _t, ...rules } = profile;
+        console.log(`[cycle-speed] ${run.symbol} expiry ${run.expiry}, ${dte} trading days left (${profile.dayType}) -> profile ${JSON.stringify(rules)}`);
+      }
       const pair = pairOf(run);
       const priceOf = (id: string): LegQuote | undefined => {
         const leg = run.legs.get(id);
@@ -118,6 +129,7 @@ export function rowsOf(items: { trade: CycleTrade; expiry: string; day: string }
     pnl: t.pnlApp ?? null, symbol: t.symbol, circle_ts: t.circleTs,
     strategy: STRATEGY_ID, leg: t.leg, entry_fill: t.entryFill, exit_fill: t.exitFill ?? null,
     pnl_real: t.pnlReal ?? null, cost_real: t.costReal ?? null,
+    dte: t.dte ?? null, day_type: t.dayType ?? null,
   }));
 }
 
@@ -139,11 +151,11 @@ async function flush(): Promise<void> {
     await niftyQuery(
       `insert into nifty_trade
          (id, day, expiry, security_id, kind, strike, entry_ts, exit_ts, entry, exit, status, reason, exit_why, lots, lot, pnl,
-          symbol, circle_ts, strategy, leg, entry_fill, exit_fill, pnl_real, cost_real)
+          symbol, circle_ts, strategy, leg, entry_fill, exit_fill, pnl_real, cost_real, dte, day_type)
        select * from unnest(
          $1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::float8[], $7::bigint[], $8::bigint[],
          $9::float8[], $10::float8[], $11::text[], $12::text[], $13::text[], $14::int[], $15::int[], $16::float8[],
-         $17::text[], $18::bigint[], $19::text[], $20::text[], $21::float8[], $22::float8[], $23::float8[], $24::float8[]
+         $17::text[], $18::bigint[], $19::text[], $20::text[], $21::float8[], $22::float8[], $23::float8[], $24::float8[], $25::int[], $26::text[]
        )
        on conflict (id) do update set
          exit_ts = excluded.exit_ts, exit = excluded.exit, status = excluded.status, exit_why = excluded.exit_why,
@@ -152,7 +164,7 @@ async function flush(): Promise<void> {
        where nifty_trade.strategy = 'cycle-speed'`,
       [col("id"), col("day"), col("expiry"), col("security_id"), col("kind"), col("strike"), col("entry_ts"), col("exit_ts"),
        col("entry"), col("exit"), col("status"), col("reason"), col("exit_why"), col("lots"), col("lot"), col("pnl"),
-       col("symbol"), col("circle_ts"), col("strategy"), col("leg"), col("entry_fill"), col("exit_fill"), col("pnl_real"), col("cost_real")],
+       col("symbol"), col("circle_ts"), col("strategy"), col("leg"), col("entry_fill"), col("exit_fill"), col("pnl_real"), col("cost_real"), col("dte"), col("day_type")],
     );
   } catch (err) {
     // Keep the newest state for the next try (a newer change for the same id wins).

@@ -79,6 +79,9 @@ alter table nifty_trade add column if not exists entry_fill double precision;
 alter table nifty_trade add column if not exists exit_fill double precision;
 alter table nifty_trade add column if not exists pnl_real double precision;
 alter table nifty_trade add column if not exists cost_real double precision;
+-- cycle-speed only: trading days to the option expiry when the trade opened, and its day type (expiry-day / expiry-week / normal).
+alter table nifty_trade add column if not exists dte integer;
+alter table nifty_trade add column if not exists day_type text;
 -- Paper books of the stock option desks (indices keep theirs in nifty_session).
 create table if not exists paper_book (
   day text not null,
