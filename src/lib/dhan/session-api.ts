@@ -275,7 +275,7 @@ export const loadExpiryMarks = createServerFn({ method: "POST" })
         lot: number;
       }>(
         `select id, kind, strike, security_id, entry_ts, exit_ts, entry, exit, status, pnl, lot
-         from nifty_trade where expiry = $1 order by entry_ts`,
+         from nifty_trade where expiry = $1 and id not like 'cycle-speed|%' order by entry_ts`,
         [data.expiry],
       );
       const marks: ChartMark[] = rows
