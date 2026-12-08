@@ -35,6 +35,8 @@ import { maxLots, realOrderGate, realQty, tradedSymbols } from "./order-gate";
 import { currentSettings, refreshSettings, settingsFresh, startSettingsPoll } from "./desk-settings.server";
 import { parseFeed, type FeedTick } from "./ticks";
 import { breadthConfig, breadthGate } from "./breadth";
+// Paper-only cycle strategy: reads prices, never orders (see cycle-speed.server.ts).
+import { cycleSpeedQuote, cycleSpeedStep } from "./cycle-speed.server";
 import { observeOrders, recordTick } from "./tick-history.server";
 import { feedMessages, type ChainStrike } from "./tick-history";
 import { circleTimeOf, followStep, startState, windowStrikes, type FollowState } from "./atm-follow";
@@ -665,6 +667,11 @@ function onTicks(ticks: FeedTick[], runs: Run[], env: DhanEnv) {
       });
       // Chart history: memory only, never throws, written later on its own connection.
       recordTick(run.symbol, leg.contract.securityId, leg.kind, leg.strike, ts, tick.ltp, tick.bid, tick.ask);
+      try {
+        cycleSpeedQuote(leg.contract.securityId, tick.bid, tick.ask, ts);
+      } catch {
+        // paper-only side strategy; never affects the desk
+      }
     }
     const watch = breadthById.get(tick.securityId);
     if (watch) {
@@ -756,6 +763,12 @@ function queueStep(runs: Run[], env: DhanEnv) {
     }
     const nifty = runs.find((run) => run.symbol === "NIFTY");
     if (nifty) niftyBook = nifty.book;
+    try {
+      // Paper-only cycle strategy beside the desk: its own engines and rows, no orders, no desk books.
+      cycleSpeedStep(runs, now);
+    } catch {
+      // never affects the desk
+    }
   });
 }
 
