@@ -8,7 +8,8 @@
  */
 import { niftyQuery } from "@/lib/nifty-db.server";
 import { istDateKey } from "@/lib/market/hours";
-import { CycleEngine, parityStrike, STRATEGY_ID, type CycleTrade, type LegQuote, type Quote } from "./cycle-speed";
+import { readScripWhere } from "./nifty";
+import { CycleEngine, niftyChainFromRows, parityStrike, STRATEGY_ID, type ChainRow, type CycleTrade, type LegQuote, type Quote } from "./cycle-speed";
 
 export type CycleLeg = { kind: string; strike: number; ltp: number };
 export type CycleRun = {
@@ -166,4 +167,13 @@ async function flush(): Promise<void> {
 /** Open and closed cycle-speed trades in memory (for a page or a log). */
 export function cycleSpeedTrades(): CycleTrade[] {
   return [...engines.values()].flatMap((e) => e.trades.map((t) => ({ ...t })));
+}
+
+/** The full weekly NIFTY chain ids of `expiry` from Dhan's instrument master (one walk, no option-chain call). */
+export async function loadNiftyWeeklyChain(expiry: string): Promise<ChainRow[]> {
+  const rows: ((name: string) => string)[] = [];
+  await readScripWhere((line) => line.startsWith("NSE,") && line.includes("OPTIDX") && line.includes(",NIFTY-"), (col, header) => {
+    rows.push((name) => col[header.indexOf(name)] ?? "");
+  });
+  return niftyChainFromRows(rows, expiry);
 }

@@ -145,3 +145,48 @@ test("re-centring has hysteresis: small drifts keep the centre, a clear move re-
   assert.equal(parityCentre(strikes, 25860, 25900), 25850); // clearly back
   assert.equal(parityCentre(strikes, null, 25850), 25850); // no priced pair: keep
 });
+
+test("fallback: with no chain, strike->ids are built from the legs the run follows (needs both CE and PE)", async () => {
+  const { chainFromLegs, parityForward, parityCentre, niftyWindow } = await import("./cycle-speed.ts");
+  const legs = new Map<string, { kind: string; strike: number }>([
+    ["1", { kind: "CE", strike: 26000 }], ["2", { kind: "PE", strike: 26000 }],
+    ["3", { kind: "CE", strike: 26050 }], ["4", { kind: "PE", strike: 26050 }],
+    ["5", { kind: "CE", strike: 26100 }], // no PE: dropped
+    ["9", { kind: "FUT", strike: 0 }],
+  ]);
+  const chain = chainFromLegs(legs.entries());
+  assert.deepEqual(chain, [{ strike: 26000, ce: "1", pe: "2" }, { strike: 26050, ce: "3", pe: "4" }]);
+  // today's 09:41 numbers: 26000 CE 13.85 / PE 149.65 -> forward 25864.20; the ladder-only chain centres on 26000
+  // (its nearest strike) and the window is still built, so nothing throws and nothing is skipped silently
+  const f = parityForward([{ strike: 26000, ce: 13.85, pe: 149.65 }])!;
+  assert.ok(Math.abs(f - 25864.2) < 1e-9);
+  const c = parityCentre(chain.map((r) => r.strike), f, null);
+  assert.equal(c, 26000);
+  assert.deepEqual(niftyWindow(chain.map((r) => r.strike), 26075, c), [26000, 26050]);
+});
+
+test("full weekly chain from instrument-master rows: only NSE OPTIDX of exactly NIFTY on that expiry, both legs", async () => {
+  const { niftyChainFromRows, parityForward, parityCentre, niftyWindow } = await import("./cycle-speed.ts");
+  const mk = (o: Record<string, string>) => (name: string) => o[name] ?? "";
+  const rows = [];
+  let id = 100;
+  for (let k = 25600; k <= 26400; k += 50) for (const t of ["CE", "PE"]) rows.push(mk({ SEM_EXM_EXCH_ID: "NSE", SEM_INSTRUMENT_NAME: "OPTIDX", SEM_TRADING_SYMBOL: `NIFTY-08Dec2026-${k}-${t}`, SEM_EXPIRY_DATE: "2026-12-08 14:30:00", SEM_SMST_SECURITY_ID: String(id++), SEM_OPTION_TYPE: t, SEM_STRIKE_PRICE: String(k) }));
+  rows.push(mk({ SEM_EXM_EXCH_ID: "NSE", SEM_INSTRUMENT_NAME: "OPTIDX", SEM_TRADING_SYMBOL: "BANKNIFTY-08Dec2026-58000-CE", SEM_EXPIRY_DATE: "2026-12-08 14:30:00", SEM_SMST_SECURITY_ID: "1", SEM_OPTION_TYPE: "CE", SEM_STRIKE_PRICE: "58000" }));
+  rows.push(mk({ SEM_EXM_EXCH_ID: "NSE", SEM_INSTRUMENT_NAME: "OPTIDX", SEM_TRADING_SYMBOL: "NIFTY-15Dec2026-26000-CE", SEM_EXPIRY_DATE: "2026-12-15 14:30:00", SEM_SMST_SECURITY_ID: "2", SEM_OPTION_TYPE: "CE", SEM_STRIKE_PRICE: "26000" }));
+  const chain = niftyChainFromRows(rows, "2026-12-08");
+  assert.equal(chain.length, 17);
+  assert.equal(chain[0]!.strike, 25600);
+  const strikes = chain.map((r) => r.strike);
+  const c = parityCentre(strikes, parityForward([{ strike: 26000, ce: 13.85, pe: 149.65 }]), null);
+  assert.equal(c, 25850);
+  const w = niftyWindow(strikes, 26075, c);
+  assert.ok(w.includes(25650) && w.includes(26100), `window ${w}`); // parity±4 reaches 25650..26050, desk ATM±2 reaches 26150
+  assert.ok(w.includes(25850) && w.includes(26150));
+});
+
+test("diagnostic line carries chain size, priced pairs, forward, centre and subscribed strikes", async () => {
+  const { parityCheckLine } = await import("./cycle-speed.ts");
+  const line = parityCheckLine({ symbol: "NIFTY", chain: 41, pairs: 3, forward: 25864.2, centre: 25850, subscribed: [25850, 25900], anchor: 26075, source: "run chain" });
+  assert.match(line, /^\[cycle-speed\] NIFTY parity check: chain 41 strikes \(run chain\), priced pairs 3, forward 25864\.20, centre 25850, future 26075\.00, subscribed strikes \[25850,25900\]$/);
+  assert.match(parityCheckLine({ symbol: "NIFTY", chain: 0, pairs: 0, forward: null, centre: null, subscribed: [], anchor: 0, source: "no chain" }), /forward n\/a, centre n\/a, future 0 \(no price yet\)/);
+});

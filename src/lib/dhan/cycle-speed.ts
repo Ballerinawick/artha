@@ -295,3 +295,43 @@ export function niftyWindow(strikes: number[], futureAnchor: number, parity: num
   if (parity != null && parity > 0) for (const s of windowStrikes(strikes, parity, parityWing)) want.add(s);
   return [...want].sort((a, b) => a - b);
 }
+
+export type ChainRow = { strike: number; ce: string; pe: string };
+
+/**
+ * Strike -> CE/PE ids from the option legs a run already follows. Used when the run has no full chain
+ * (the Dhan option-chain call gave none): the watcher can still centre a window on what it holds, and the
+ * desk's own ATM±2 keeps working. A strike needs both legs.
+ */
+export function chainFromLegs(legs: Iterable<[string, { kind: string; strike: number }]>): ChainRow[] {
+  const by = new Map<number, { ce?: string; pe?: string }>();
+  for (const [id, leg] of legs) {
+    if (leg.kind !== "CE" && leg.kind !== "PE") continue;
+    const row = by.get(leg.strike) ?? {};
+    if (leg.kind === "CE") row.ce = id; else row.pe = id;
+    by.set(leg.strike, row);
+  }
+  return [...by].filter(([, r]) => r.ce && r.pe).map(([strike, r]) => ({ strike, ce: r.ce!, pe: r.pe! })).sort((a, b) => a.strike - b.strike);
+}
+
+/** NIFTY weekly option ids of one expiry from Dhan's instrument-master rows (OPTIDX, underlying exactly NIFTY). */
+export function niftyChainFromRows(rows: ((name: string) => string)[], expiry: string): ChainRow[] {
+  const by = new Map<number, { ce?: string; pe?: string }>();
+  for (const col of rows) {
+    if (col("SEM_EXM_EXCH_ID") !== "NSE" || col("SEM_INSTRUMENT_NAME") !== "OPTIDX") continue;
+    if ((col("SEM_TRADING_SYMBOL").split("-")[0] ?? "") !== "NIFTY") continue;
+    if (col("SEM_EXPIRY_DATE").slice(0, 10) !== expiry) continue;
+    const id = col("SEM_SMST_SECURITY_ID"), type = col("SEM_OPTION_TYPE"), strike = Number(col("SEM_STRIKE_PRICE"));
+    if (!/^\d+$/.test(id) || (type !== "CE" && type !== "PE") || !(strike > 0)) continue;
+    const row = by.get(strike) ?? {};
+    if (type === "CE") row.ce = id; else row.pe = id;
+    by.set(strike, row);
+  }
+  return [...by].filter(([, r]) => r.ce && r.pe).map(([strike, r]) => ({ strike, ce: r.ce!, pe: r.pe! })).sort((a, b) => a.strike - b.strike);
+}
+
+/** The once-a-minute line that says why the parity window is (or is not) where it is. */
+export function parityCheckLine(d: { symbol: string; chain: number; pairs: number; forward: number | null; centre: number | null; subscribed: number[]; anchor: number; source: string }): string {
+  const f = d.forward == null ? "n/a" : d.forward.toFixed(2);
+  return `[cycle-speed] ${d.symbol} parity check: chain ${d.chain} strikes (${d.source}), priced pairs ${d.pairs}, forward ${f}, centre ${d.centre ?? "n/a"}, future ${d.anchor > 0 ? d.anchor.toFixed(2) : "0 (no price yet)"}, subscribed strikes [${d.subscribed.join(",")}]`;
+}
