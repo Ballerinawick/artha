@@ -37,6 +37,7 @@ import { parseFeed, type FeedTick } from "./ticks";
 import { breadthConfig, breadthGate } from "./breadth";
 // Paper-only cycle strategy: reads prices, never orders (see cycle-speed.server.ts).
 import { cycleSpeedQuote, cycleSpeedStep } from "./cycle-speed.server";
+import { niftyWindow, parityCentre, parityForward } from "./cycle-speed";
 import { observeOrders, recordTick } from "./tick-history.server";
 import { feedMessages, type ChainStrike } from "./tick-history";
 import { circleTimeOf, followStep, startState, windowStrikes, type FollowState } from "./atm-follow";
