@@ -71,6 +71,17 @@ alter table nifty_trade add column if not exists sell_order_id text;
 -- When the circle that triggered the trade formed (the close where its CE and PE changed sides).
 alter table nifty_trade add column if not exists circle_ts bigint;
 create index if not exists nifty_trade_day_idx on nifty_trade (day, symbol);
+-- Which strategy wrote the row: 'circle' = the desk (every existing row), 'cycle-speed' = the paper-only
+-- cycle strategy (cycle-speed.server.ts). pnl stays app style (LTP - 60); pnl_real = bid/ask fills + charges.
+alter table nifty_trade add column if not exists strategy text not null default 'circle';
+alter table nifty_trade add column if not exists leg text;
+alter table nifty_trade add column if not exists entry_fill double precision;
+alter table nifty_trade add column if not exists exit_fill double precision;
+alter table nifty_trade add column if not exists pnl_real double precision;
+alter table nifty_trade add column if not exists cost_real double precision;
+-- cycle-speed only: trading days to the option expiry when the trade opened, and its day type (expiry-day / expiry-week / normal).
+alter table nifty_trade add column if not exists dte integer;
+alter table nifty_trade add column if not exists day_type text;
 -- Paper books of the stock option desks (indices keep theirs in nifty_session).
 create table if not exists paper_book (
   day text not null,
@@ -104,6 +115,40 @@ create table if not exists desk_setting (
   lots integer not null default 1 check (lots between 1 and 20),
   updated_at timestamptz not null default now()
 );
+-- Cycle log (cycle-log.ts): one row per circle-to-circle cycle of an instrument, written by the paper engine.
+-- Data only: nothing here changes a trading rule. cycle_no counts the day's cycles of the instrument.
+create table if not exists cycle_log (
+  id text primary key,
+  day text not null,
+  symbol text not null,
+  expiry text not null default '',
+  cycle_no integer,
+  start_ts bigint not null,
+  end_ts bigint,
+  status text not null,
+  end_reason text,
+  duration_sec double precision not null default 0,
+  strike double precision,
+  top_kind text,
+  gap0 double precision,
+  max_gap double precision,
+  max_gap_pct double precision,
+  t_max_sec double precision,
+  gap_speed double precision,
+  max_gap_cost double precision,
+  small boolean not null default false,
+  skipped text,
+  skipped_small boolean not null default false,
+  decided boolean not null default false,
+  dte integer,
+  day_type text,
+  events jsonb not null default '[]'::jsonb,
+  n_entries integer not null default 0,
+  n_exits integer not null default 0,
+  hold_sec double precision not null default 0,
+  updated_at timestamptz not null default now()
+);
+create index if not exists cycle_log_day_idx on cycle_log (day, symbol, start_ts);
 `;
 
 let ready: Promise<void> | null = null;

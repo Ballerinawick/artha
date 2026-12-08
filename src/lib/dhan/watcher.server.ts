@@ -35,6 +35,9 @@ import { maxLots, realOrderGate, realQty, tradedSymbols } from "./order-gate";
 import { currentSettings, refreshSettings, settingsFresh, startSettingsPoll } from "./desk-settings.server";
 import { parseFeed, type FeedTick } from "./ticks";
 import { breadthConfig, breadthGate } from "./breadth";
+// Paper-only cycle strategy: reads prices, never orders (see cycle-speed.server.ts).
+import { cycleSpeedQuote, cycleSpeedStep, loadNiftyWeeklyChain } from "./cycle-speed.server";
+import { chainFromLegs, niftyWindow, parityCentre, parityCheckLine, parityForward } from "./cycle-speed";
 import { observeOrders, recordTick } from "./tick-history.server";
 import { feedMessages, type ChainStrike } from "./tick-history";
 import { circleTimeOf, followStep, startState, windowStrikes, type FollowState } from "./atm-follow";
@@ -595,6 +598,34 @@ async function feed(env: DhanEnv, _creds: Creds, runs: Run[]) {
 const LEGS_MS = 5000;
 /** Most option legs one run may follow in a session (ATM±2 is 10; each strike move adds 2). */
 const LEG_CAP = 40;
+/** Last NIFTY parity-ATM centre of the subscription window (cycle-speed); subscriptions only. */
+const parityCentreOf = new Map<string, number>();
+
+/** Last time each run's weekly chain was (re)loaded from the instrument master, and whether a load runs now. */
+const chainLoadAt = new Map<string, number>();
+const chainLoading = new Set<string>();
+const parityDiagAt = new Map<string, number>();
+
+/** NIFTY only: when the run has fewer than 12 strikes (the option-chain call gave none or a few), read the whole
+ *  weekly chain ids from the instrument master in the background. Never blocks, never throws; retried every 2 min. */
+function ensureIndexChain(run: Run): void {
+  if (run.kind !== "index" || run.chain.length >= 12 || chainLoading.has(run.symbol)) return;
+  const now = Date.now();
+  if (now - (chainLoadAt.get(run.symbol) ?? 0) < 120_000) return;
+  chainLoadAt.set(run.symbol, now);
+  chainLoading.add(run.symbol);
+  void loadNiftyWeeklyChain(run.expiry)
+    .then((chain) => {
+      if (chain.length > run.chain.length) {
+        console.log(`${stamp()} [cycle-speed] ${run.symbol} weekly chain ${run.expiry}: ${chain.length} strikes loaded from the instrument master (the run had ${run.chain.length})`);
+        run.chain = chain;
+      } else {
+        console.log(`${stamp()} [cycle-speed] ${run.symbol} weekly chain ${run.expiry}: master gave ${chain.length} strikes, the run keeps ${run.chain.length}`);
+      }
+    })
+    .catch((err) => warnOnce("niftychain", `[cycle-speed] ${run.symbol} weekly chain from the instrument master failed: ${err instanceof Error ? err.message : String(err)}`))
+    .finally(() => chainLoading.delete(run.symbol));
+}
 
 /** Add CE and PE of ATM±2 around each run's future to the run and the feed. Never throws. */
 function syncLegs(runs: Run[], socket: WebSocket | null): void {
@@ -602,10 +633,44 @@ function syncLegs(runs: Run[], socket: WebSocket | null): void {
     const added: string[] = [];
     for (const run of runs) {
       const anchor = run.legs.get(run.futureId)?.ltp ?? 0;
-      if (!(anchor > 0) || !run.chain.length) continue;
+      const index = run.kind === "index";
+      if (index) ensureIndexChain(run);
+      // NIFTY with no (or a short) chain: use what the run follows (the ladder), so the desk's own ATM±2 and the
+      // parity window still work. Stocks keep their chain as it was.
+      const full = run.chain;
+      const chain = index && full.length < 3 ? chainFromLegs(run.legs.entries()) : full;
+      if (!(anchor > 0) || !chain.length) {
+        if (index) diagLine(run, chain.length, 0, null, parityCentreOf.get(run.symbol) ?? null, anchor, full.length ? "run chain" : "no chain", [], true);
+        continue;
+      }
       let options = [...run.legs.values()].filter((leg) => leg.kind !== "FUT").length;
-      const want = new Set(windowStrikes(run.chain.map((row) => row.strike), anchor, 2));
-      for (const row of run.chain) {
+      const strikes = chain.map((row) => row.strike);
+      let want = new Set(windowStrikes(strikes, anchor, 2));
+      let centre: number | null = null;
+      let forward: number | null = null;
+      let pricedPairs = 0;
+      if (index) {
+        // NIFTY only: also subscribe parity ATM±4, where the weekly parity forward K + CE − PE of the
+        // priced pairs puts it (cycle-speed watches that pair). The desk's own ATM±2 stays included and
+        // the desk's ATM choice (followStep) is untouched. Subscriptions only.
+        const pairs = chain.map((row) => ({ strike: row.strike, ce: run.legs.get(row.ce)?.ltp ?? 0, pe: run.legs.get(row.pe)?.ltp ?? 0 }));
+        pricedPairs = pairs.filter((p) => p.ce > 0 && p.pe > 0).length;
+        forward = parityForward(pairs);
+        const before = parityCentreOf.get(run.symbol) ?? null;
+        centre = parityCentre(strikes, forward, before);
+        if (centre != null) parityCentreOf.set(run.symbol, centre);
+        if (centre !== before && centre != null) {
+          console.log(`${stamp()} [cycle-speed] ${run.symbol} parity ATM ${before ?? "-"} -> ${centre} (forward ${forward?.toFixed(2)}; window parity±4 + desk ATM±2, subscriptions only)`);
+        }
+        want = new Set(niftyWindow(strikes, anchor, centre));
+      }
+      // Desk ATM±2 first, so the desk's own window is never crowded out by the extra parity strikes
+      // if LEG_CAP binds; then the parity±4 strikes nearest the parity centre.
+      const deskWant = new Set(windowStrikes(strikes, anchor, 2));
+      const centreNow = index ? centre ?? anchor : anchor;
+      const ordered = index ? [...chain].sort((a, b) =>
+        Number(!deskWant.has(a.strike)) - Number(!deskWant.has(b.strike)) || Math.abs(a.strike - centreNow) - Math.abs(b.strike - centreNow)) : chain;
+      for (const row of ordered) {
         if (!want.has(row.strike)) continue;
         for (const [kind, id] of [["CE", row.ce], ["PE", row.pe]] as const) {
           if (!/^\d+$/.test(id) || run.legs.has(id)) continue;
@@ -618,14 +683,28 @@ function syncLegs(runs: Run[], socket: WebSocket | null): void {
           added.push(id);
         }
       }
+      if (index) {
+        const have = [...new Set([...run.legs.values()].filter((leg) => leg.kind !== "FUT").map((leg) => leg.strike))].sort((x, y) => x - y);
+        diagLine(run, chain.length, pricedPairs, forward, centre, anchor, full.length >= 3 ? "run chain" : "ladder legs", have, false);
+      }
     }
     // Not open yet: the "open" handler subscribes every leg.
     if (added.length && socket && socket.readyState === WebSocket.OPEN) {
       for (const message of feedMessages(added.map((id) => ({ ExchangeSegment: "NSE_FNO", SecurityId: id })))) socket.send(message);
     }
   } catch (err) {
+    // console.log as well as the warning: pm2 keeps warnings in the error log, which is easy to miss.
+    console.log(`${stamp()} [cycle-speed] strike follow failed: ${err instanceof Error ? err.message : String(err)}`);
     warnOnce("legs", `[desk] strike follow skipped: ${err instanceof Error ? err.message : String(err)}`);
   }
+}
+
+/** One parity-check line per minute per instrument (always on stdout), even when the window cannot be built. */
+function diagLine(run: Run, chain: number, pairs: number, forward: number | null, centre: number | null, anchor: number, source: string, subscribed: number[], _skipped: boolean) {
+  const now = Date.now();
+  if (now - (parityDiagAt.get(run.symbol) ?? 0) < 60_000) return;
+  parityDiagAt.set(run.symbol, now);
+  console.log(`${stamp()} ${parityCheckLine({ symbol: run.symbol, chain, pairs, forward, centre, subscribed, anchor, source })}`);
 }
 
 function onTicks(ticks: FeedTick[], runs: Run[], env: DhanEnv) {
@@ -665,6 +744,11 @@ function onTicks(ticks: FeedTick[], runs: Run[], env: DhanEnv) {
       });
       // Chart history: memory only, never throws, written later on its own connection.
       recordTick(run.symbol, leg.contract.securityId, leg.kind, leg.strike, ts, tick.ltp, tick.bid, tick.ask);
+      try {
+        cycleSpeedQuote(leg.contract.securityId, tick.bid, tick.ask, ts);
+      } catch {
+        // paper-only side strategy; never affects the desk
+      }
     }
     const watch = breadthById.get(tick.securityId);
     if (watch) {
@@ -756,6 +840,12 @@ function queueStep(runs: Run[], env: DhanEnv) {
     }
     const nifty = runs.find((run) => run.symbol === "NIFTY");
     if (nifty) niftyBook = nifty.book;
+    try {
+      // Paper-only cycle strategy beside the desk: its own engines and rows, no orders, no desk books.
+      cycleSpeedStep(runs, now);
+    } catch {
+      // never affects the desk
+    }
   });
 }
 
