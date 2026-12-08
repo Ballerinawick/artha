@@ -105,3 +105,43 @@ test("hard paper: the strategy files have no order path and never read the live 
   const server = readFileSync(new URL("./cycle-speed.server.ts", import.meta.url), "utf8");
   assert.match(server, /where nifty_trade\.strategy = 'cycle-speed'/, "upsert can never overwrite a desk row");
 });
+
+test("parity forward on today's numbers: K 26000, CE 18.15, PE 157.70 -> 25860.45, nearest strike 25850 (not 26150)", async () => {
+  const { parityForward, parityCentre } = await import("./cycle-speed.ts");
+  const f = parityForward([{ strike: 26000, ce: 18.15, pe: 157.7 }])!;
+  assert.ok(Math.abs(f - 25860.45) < 1e-9);
+  const strikes = Array.from({ length: 21 }, (_, i) => 25600 + 50 * i);
+  assert.equal(parityCentre(strikes, f, null), 25850);
+});
+
+test("parity forward is the median over priced pairs and ignores unpriced ones", async () => {
+  const { parityForward } = await import("./cycle-speed.ts");
+  const f = parityForward([
+    { strike: 25900, ce: 40, pe: 80 }, // 25860
+    { strike: 26000, ce: 18.15, pe: 157.7 }, // 25860.45
+    { strike: 26100, ce: 5, pe: 244 }, // 25861
+    { strike: 26200, ce: 0, pe: 0 }, // not priced: ignored
+  ])!;
+  assert.ok(Math.abs(f - 25860.45) < 1e-9);
+  assert.equal(parityForward([{ strike: 26000, ce: 0, pe: 5 }]), null);
+});
+
+test("NIFTY window = desk ATM±2 around the future plus parity±4; desk window always included", async () => {
+  const { niftyWindow } = await import("./cycle-speed.ts");
+  const strikes = Array.from({ length: 31 }, (_, i) => 25300 + 50 * i);
+  const w = niftyWindow(strikes, 26000, 25850);
+  assert.deepEqual(w, [25650, 25700, 25750, 25800, 25850, 25900, 25950, 26000, 26050, 26100]);
+  for (const s of [25900, 25950, 26000, 26050, 26100]) assert.ok(w.includes(s));
+  assert.deepEqual(niftyWindow(strikes, 26000, null), [25900, 25950, 26000, 26050, 26100]); // no parity yet: unchanged
+});
+
+test("re-centring has hysteresis: small drifts keep the centre, a clear move re-centres", async () => {
+  const { parityCentre } = await import("./cycle-speed.ts");
+  const strikes = Array.from({ length: 31 }, (_, i) => 25300 + 50 * i);
+  assert.equal(parityCentre(strikes, 25872, 25850), 25850); // 22 pts: nearest still 25850
+  assert.equal(parityCentre(strikes, 25880, 25850), 25850); // 30 pts past 25850 = 0.6 step, gain 0.2 step < band 0.5
+  assert.equal(parityCentre(strikes, 25890, 25850), 25900); // 40 pts: gain 0.6 step -> re-centre
+  assert.equal(parityCentre(strikes, 25870, 25900), 25900); // drifting back a little: stays 25900
+  assert.equal(parityCentre(strikes, 25860, 25900), 25850); // clearly back
+  assert.equal(parityCentre(strikes, null, 25850), 25850); // no priced pair: keep
+});

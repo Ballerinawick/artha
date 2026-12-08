@@ -1,3 +1,4 @@
+import { windowStrikes } from "./atm-follow.ts";
 /**
  * cycle-speed: a SEPARATE, PAPER-ONLY strategy that runs beside the circle desk. It never creates
  * order intents, never touches the desk's books, and has no code path to the broker. Every number
@@ -251,4 +252,46 @@ export function parityStrike(pairs: { strike: number; ce: number; pe: number }[]
   }
   if (current != null && Number.isFinite(cur) && bd >= 0.8 * cur) return current;
   return best;
+}
+
+/**
+ * NIFTY subscription window for cycle-speed (the desk's own ATM is unchanged: this only decides which
+ * option legs get subscribed). Weekly parity forward from any priced pair: F = K + CE − PE; the weekly
+ * ATM is the chain strike nearest F. Keep the previous centre until another strike is closer to F by
+ * >= NIFTY_PARITY_BAND x strike step (hysteresis, like pickAtm's band 0.2).
+ */
+export const NIFTY_PARITY_WING = 4;
+export const NIFTY_PARITY_BAND = 0.5;
+
+export function parityForward(pairs: { strike: number; ce: number; pe: number }[]): number | null {
+  const fs = pairs.filter((x) => x.strike > 0 && x.ce > 0 && x.pe > 0).map((x) => x.strike + x.ce - x.pe).sort((a, b) => a - b);
+  if (!fs.length) return null;
+  const m = Math.floor(fs.length / 2);
+  return fs.length % 2 ? fs[m]! : (fs[m - 1]! + fs[m]!) / 2;
+}
+
+function stepOf(sorted: number[]): number {
+  let s = Infinity;
+  for (let i = 1; i < sorted.length; i++) { const d = sorted[i]! - sorted[i - 1]!; if (d > 0 && d < s) s = d; }
+  return Number.isFinite(s) ? s : 50;
+}
+
+export function parityCentre(strikes: number[], forward: number | null, current: number | null, band = NIFTY_PARITY_BAND): number | null {
+  if (forward == null || !(forward > 0) || !strikes.length) return current;
+  const sorted = [...new Set(strikes)].sort((a, b) => a - b);
+  let nearest = sorted[0]!;
+  for (const s of sorted) if (Math.abs(s - forward) < Math.abs(nearest - forward)) nearest = s;
+  if (current == null || !sorted.includes(current) || nearest === current) return nearest;
+  const gain = Math.abs(forward - current) - Math.abs(forward - nearest);
+  return gain >= band * stepOf(sorted) ? nearest : current;
+}
+
+/**
+ * Strikes NIFTY should subscribe: the desk's future-anchored ATM±2 (unchanged, so the old desk keeps its
+ * legs) plus parity ATM±4. Legs are only ever added by the watcher, so the set grows as the centre drifts.
+ */
+export function niftyWindow(strikes: number[], futureAnchor: number, parity: number | null, deskWing = 2, parityWing = NIFTY_PARITY_WING): number[] {
+  const want = new Set(windowStrikes(strikes, futureAnchor, deskWing));
+  if (parity != null && parity > 0) for (const s of windowStrikes(strikes, parity, parityWing)) want.add(s);
+  return [...want].sort((a, b) => a - b);
 }
