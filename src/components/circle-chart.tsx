@@ -12,8 +12,6 @@ type YWin = { lo: number; hi: number };
 type Pt = { t: number; v: number };
 type Tf = "1s" | "1m" | "5m" | "15m";
 const TFS: Tf[] = ["1s", "1m", "5m", "15m"];
-/** Bid/ask waves: two greens for the CE, two reds for the PE, apart from the close lines. */
-const WAVE = { ceBid: "#8fe3b0", ceAsk: "#1f7a4a", peBid: "#f3a59b", peAsk: "#a3271c" } as const;
 /** Smallest time window the zoom allows. */
 const MIN_SPAN = 2 * 60_000;
 
@@ -80,6 +78,7 @@ export function CircleChart() {
   const [error, setError] = useState("");
   const [hover, setHover] = useState<number | null>(null);
   const [showReplay, setShowReplay] = useState(true);
+  const [showCycles, setShowCycles] = useState(true);
   const [strikeView, setStrikeView] = useState<StrikeView>("desk");
   const [width, setWidth] = useState(900);
   const box = useRef<HTMLDivElement>(null);
@@ -196,7 +195,7 @@ export function CircleChart() {
     if (tf === "5m" || tf === "15m") {
       const ms = (tf === "5m" ? 5 : 15) * MINUTE;
       const open = dayStart(day) + (9 * 60 + 15) * MINUTE;
-      return { ...out, ce: resample(out.ce, ms, open), pe: resample(out.pe, ms, open), ceSec: [], peSec: [], waves: emptyWaves() };
+      return { ...out, ce: resample(out.ce, ms, open), pe: resample(out.pe, ms, open), ceSec: [], peSec: [] };
     }
     return out;
   }, [drawSteps, byId, view.t0, view.t1, tf, day]);
@@ -219,12 +218,15 @@ export function CircleChart() {
   const markLabel = strikeView === "desk" ? "ATM" : strikeView === "atm" ? "Market ATM" : strikeView === "lower" ? "ATM−1" : "ATM+1";
 
   const tailPts: Pt[] = tail ? [...(tail.ce != null ? [{ t: tail.t, v: tail.ce }] : []), ...(tail.pe != null ? [{ t: tail.t, v: tail.pe }] : [])] : [];
-  const wavePts = [...lines.waves.ceBid, ...lines.waves.ceAsk, ...lines.waves.peBid, ...lines.waves.peAsk];
-  const visible = [...lines.ce, ...lines.pe, ...(secOn ? [...lines.ceSec, ...lines.peSec] : []), ...wavePts, tailPts].flat().filter((p) => p.t >= view.t0 && p.t <= view.t1);
+  const visible = [...lines.ce, ...lines.pe, ...(secOn ? [...lines.ceSec, ...lines.peSec] : []), tailPts].flat().filter((p) => p.t >= view.t0 && p.t <= view.t1);
   const fills = (data?.fills ?? []).filter((f) => f.avgPrice != null && (f.fillTs ?? f.seenTs) != null);
   const paper = data?.paper ?? [];
+  const cycleCycles = showCycles ? (data?.cycleMarks?.cycles ?? []) : [];
+  const cycleTrades = showCycles ? (data?.cycleMarks?.trades ?? []) : [];
+  const nowEdge = today && data ? Math.min(view.t1, data.serverNow) : view.t1;
   const yVals = [
     ...visible.map((p) => p.v),
+    ...cycleTrades.flatMap((t) => [t.entryTs >= view.t0 && t.entryTs <= view.t1 ? (t.entryFill ?? NaN) : NaN, t.exitTs && t.exitTs >= view.t0 && t.exitTs <= view.t1 ? (t.exitFill ?? NaN) : NaN]),
     ...paper.flatMap((t) => [t.entryTs >= view.t0 && t.entryTs <= view.t1 ? t.entry : NaN, t.exitTs && t.exitTs >= view.t0 && t.exitTs <= view.t1 ? (t.exit ?? NaN) : NaN]),
   ].filter((v) => Number.isFinite(v));
   const lo = yVals.length ? Math.min(...yVals) : 0;
@@ -417,6 +419,10 @@ export function CircleChart() {
           <input type="checkbox" checked={showReplay} onChange={(e) => setShowReplay(e.target.checked)} />
           Desk replay
         </label>
+        <label className="flex items-center gap-1.5 text-xs text-muted" title="Circle points, cycle-speed entries, exits and the holding band (paper)">
+          <input type="checkbox" checked={showCycles} onChange={(e) => setShowCycles(e.target.checked)} />
+          Cycles
+        </label>
         <select
           value={strikeView}
           onChange={(e) => setStrikeView(e.target.value as StrikeView)}
@@ -480,6 +486,17 @@ export function CircleChart() {
                       fill={t.buy.type === "CE" ? "var(--color-up)" : "var(--color-down)"} fillOpacity="0.08" />
                   ))
                 : null}
+              {cycleTrades.map((t) => (
+                <rect key={`cb${t.id}`} x={x(t.entryTs)} y={PAD.t} width={Math.max(1, x(t.exitTs ?? nowEdge) - x(t.entryTs))} height={plotH}
+                  fill={t.kind === "CE" ? "var(--color-up)" : "var(--color-down)"} fillOpacity={t.exitTs == null ? 0.2 : 0.14} data-cycle-hold={t.id} />
+              ))}
+              {cycleCycles.filter((c) => c.startTs >= view.t0 && c.startTs <= view.t1).map((c) => (
+                <g key={`cc${c.id}`} data-cycle-start={c.id}>
+                  <title>{`Circle · cycle ${c.no ?? ""} from ${clock(c.startTs)}${c.endTs ? ` to ${clock(c.endTs)}` : " (running)"} · max gap ${c.maxGap.toFixed(2)} (${c.maxGapPct.toFixed(1)}%)${c.small ? " · small" : ""}${c.skipped ? ` · ${c.skipped}` : ""}`}</title>
+                  <line x1={x(c.startTs)} x2={x(c.startTs)} y1={PAD.t} y2={PAD.t + plotH} stroke={c.small ? "var(--color-subtle)" : "var(--color-fg)"} strokeOpacity={c.small ? 0.5 : 0.7} strokeDasharray="5 3" />
+                  <text x={x(c.startTs) + 3} y={PAD.t + plotH - 4} fontSize="9" fill={c.small ? "var(--color-subtle)" : "var(--color-muted)"}>◯{c.no ?? ""}</text>
+                </g>
+              ))}
               {lines.strikeMarks.map((m) => (
                 <g key={`s${m.t}`}>
                   {m.label ? <line x1={x(m.t)} x2={x(m.t)} y1={PAD.t} y2={PAD.t + plotH} stroke="var(--color-border-strong)" strokeDasharray="2 4" /> : null}
@@ -489,7 +506,6 @@ export function CircleChart() {
               ))}
               {secOn ? lines.ceSec.map((seg, i) => <path key={`cs${i}`} d={path(seg)} stroke="var(--color-up)" strokeOpacity={tf === "1s" ? 1 : 0.45} strokeWidth={tf === "1s" ? 1.6 : 1} fill="none" />) : null}
               {secOn ? lines.peSec.map((seg, i) => <path key={`ps${i}`} d={path(seg)} stroke="var(--color-down)" strokeOpacity={tf === "1s" ? 1 : 0.45} strokeWidth={tf === "1s" ? 1.6 : 1} fill="none" />) : null}
-              {(["ceBid", "ceAsk", "peBid", "peAsk"] as const).map((k) => lines.waves[k].map((seg, i) => <path key={`${k}${i}`} d={path(seg)} stroke={WAVE[k]} strokeWidth="1" strokeOpacity="0.9" fill="none" data-wave={k} />))}
               {lines.joins.ce.map(([a, b], i) => <line key={`cj${i}`} x1={x(a.t)} y1={y(a.v)} x2={x(b.t)} y2={y(b.v)} stroke="var(--color-up)" strokeOpacity="0.6" strokeWidth="1.2" strokeDasharray="3 2" />)}
               {lines.joins.pe.map(([a, b], i) => <line key={`pj${i}`} x1={x(a.t)} y1={y(a.v)} x2={x(b.t)} y2={y(b.v)} stroke="var(--color-down)" strokeOpacity="0.6" strokeWidth="1.2" strokeDasharray="3 2" />)}
               {lines.ce.map((seg, i) => (seg.length > 1 ? <path key={`c${i}`} d={path(seg)} stroke="var(--color-up)" strokeWidth={tf === "1s" ? 0.8 : 1.8} strokeOpacity={tf === "1s" ? 0.5 : 1} fill="none" /> : <circle key={`c${i}`} cx={x(seg[0]!.t)} cy={y(seg[0]!.v)} r="2" fill="var(--color-up)" />))}
@@ -514,6 +530,20 @@ export function CircleChart() {
                     <>
                       <line x1={x(t.entryTs)} y1={y(t.entry)} x2={x(t.exitTs)} y2={y(t.exit)} stroke="var(--color-fg)" strokeOpacity="0.5" strokeDasharray="3 3" />
                       <path d={tri(x(t.exitTs), y(t.exit), false)} fill="var(--color-fg)" />
+                    </>
+                  ) : null}
+                </g>
+              ))}
+              {cycleTrades.map((t) => (
+                <g key={`cm${t.id}`}>
+                  <title>{`cycle-speed ${t.leg} ${t.kind} ${t.strike} · entry ${clock(t.entryTs)} @ ${money(t.entryFill)}${t.exitTs ? ` · exit ${clock(t.exitTs)} @ ${money(t.exitFill)} (${t.exitWhy ?? ""})` : " · holding"}`}</title>
+                  {t.entryFill != null ? <path d={tri(x(t.entryTs), y(t.entryFill), true)} fill="var(--color-up)" stroke="var(--color-bg)" strokeWidth="1" /> : null}
+                  {t.entryFill != null ? <text x={x(t.entryTs) + 7} y={y(t.entryFill) - 8} fontSize="9" fill="var(--color-up)">{t.leg} in</text> : null}
+                  {t.exitTs != null && t.exitFill != null ? (
+                    <>
+                      {t.entryFill != null ? <line x1={x(t.entryTs)} y1={y(t.entryFill)} x2={x(t.exitTs)} y2={y(t.exitFill)} stroke="var(--color-fg)" strokeOpacity="0.6" strokeWidth="1.5" /> : null}
+                      <path d={tri(x(t.exitTs), y(t.exitFill), false)} fill="var(--color-down)" stroke="var(--color-bg)" strokeWidth="1" />
+                      <text x={x(t.exitTs) + 7} y={y(t.exitFill) + 14} fontSize="9" fill="var(--color-down)">{t.leg} out</text>
                     </>
                   ) : null}
                 </g>
@@ -616,11 +646,6 @@ function resample(segs: Pt[][], ms: number, open: number): Pt[][] {
   });
 }
 
-type Waves = { ceBid: Pt[][]; ceAsk: Pt[][]; peBid: Pt[][]; peAsk: Pt[][] };
-function emptyWaves(): Waves {
-  return { ceBid: [], ceAsk: [], peBid: [], peAsk: [] };
-}
-
 /** Paper trades of the day, grouped by the circle (instrument, strike, circle time) that triggered them. */
 function TradesByCircle(props: {
   trades: NonNullable<CircleDay["allTrades"]>;
@@ -684,12 +709,11 @@ function buildLines(steps: Step[], byId: Map<string, TapeLeg>, view: Win) {
   const { ce, pe, joins, marks } = atmLines(steps);
   const ceSec: Pt[][] = [];
   const peSec: Pt[][] = [];
-  const waves = emptyWaves();
   let last = "";
   for (const step of steps) {
     const key = `${step.ceId}|${step.peId}`;
     if (key !== last) {
-      for (const out of [ceSec, peSec, waves.ceBid, waves.ceAsk, waves.peBid, waves.peAsk]) out.push([]);
+      for (const out of [ceSec, peSec]) out.push([]);
       last = key;
     }
     const m = step.t - MINUTE;
@@ -704,16 +728,8 @@ function buildLines(steps: Step[], byId: Map<string, TapeLeg>, view: Win) {
     const pe = byId.get(step.peId)?.minutes.find((r) => r.t === m);
     put(ce?.px, ceSec);
     put(pe?.px, peSec);
-    put(ce?.bid, waves.ceBid);
-    put(ce?.ask, waves.ceAsk);
-    put(pe?.bid, waves.peBid);
-    put(pe?.ask, waves.peAsk);
   }
-  const keep = (segs: Pt[][]) => segs.filter((seg) => seg.length > 1);
-  return {
-    ce, pe, ceSec, peSec, joins, strikeMarks: marks,
-    waves: { ceBid: keep(waves.ceBid), ceAsk: keep(waves.ceAsk), peBid: keep(waves.peBid), peAsk: keep(waves.peAsk) },
-  };
+  return { ce, pe, ceSec, peSec, joins, strikeMarks: marks };
 }
 
 function nearestStep(steps: Step[], t: number): Step | null {
@@ -837,8 +853,7 @@ function Legend({ tune, frame, history, cut, server, breadth, skipped }: { tune?
     <div className="flex flex-wrap gap-x-5 gap-y-1 text-xs text-muted">
       <span><span className="text-up">━</span> ATM CE close · <span className="text-down">━</span> ATM PE close (thin: 1 s, when zoomed to 2 h or less)</span>
       <span>
-        Bid/ask (zoomed to 2 h or less): <span style={{ color: WAVE.ceBid }}>━</span> CE bid · <span style={{ color: WAVE.ceAsk }}>━</span> CE ask · <span style={{ color: WAVE.peBid }}>━</span> PE bid ·{" "}
-        <span style={{ color: WAVE.peAsk }}>━</span> PE ask (recorded from the ten1 deploy on; older minutes have none)
+        Cycle-speed (paper): <span className="text-fg">┆</span> circle point (cycle start) · <span className="text-up">▲</span> entry · <span className="text-down">▼</span> exit · shaded band = holding (green CE, red PE) · small cycle in grey
       </span>
       <span>Wheel or pinch: zoom · drag: pan · drag the price or time axis: stretch · Reset</span>
       <span>◯ circle: <span className="text-fg">bright</span> entered · <span className="text-warn">amber</span> confirmed, not taken · grey no entry</span>

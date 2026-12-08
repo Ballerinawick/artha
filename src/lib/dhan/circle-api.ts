@@ -3,6 +3,7 @@ import type { CrossFrame, CrossTrade, CrossTune, SessionCut } from "./cross-math
 import { peakFromMinutes, type LiveFill, type PaperTrade, type TapeLeg } from "./circle-chart";
 import { stockList } from "./stock-desk";
 import type { BreadthConfig, BreadthSkip } from "./breadth";
+import type { CycleMarks } from "./cycles-api";
 
 export type CircleDay = {
   symbol: string;
@@ -26,6 +27,8 @@ export type CircleDay = {
   /** The desk replay run on the server with every stored 1 s price (exit watcher included). Null when
    *  it could not run; the page then replays the minute closes itself. */
   replay: { trades: CrossTrade[]; at: number; skipped?: BreadthSkip[] } | null;
+  /** Circle points (cycle boundaries) and the paper cycle-speed trades of this instrument and day (marked on the chart). */
+  cycleMarks?: CycleMarks;
   /** Isolated-cross entry gate (breadth.ts, ARTHA_BREADTH_GATE). Stocks only; off by default. */
   breadth?: BreadthConfig;
   history: { enabled: boolean; queued: number; dropped: number; written: number; keepDays: number };
@@ -233,6 +236,7 @@ export const loadCircleDay = createServerFn({ method: "POST" })
       frame: crossFrame(),
       cut,
       replay,
+      cycleMarks: await (await import("./cycles-api")).readCycleMarks(store, data.day, data.symbol),
       breadth: (await import("./breadth")).breadthConfig(),
       history: store.historyStatus(),
       serverNow: Date.now(),
