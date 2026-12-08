@@ -115,6 +115,40 @@ create table if not exists desk_setting (
   lots integer not null default 1 check (lots between 1 and 20),
   updated_at timestamptz not null default now()
 );
+-- Cycle log (cycle-log.ts): one row per circle-to-circle cycle of an instrument, written by the paper engine.
+-- Data only: nothing here changes a trading rule. cycle_no counts the day's cycles of the instrument.
+create table if not exists cycle_log (
+  id text primary key,
+  day text not null,
+  symbol text not null,
+  expiry text not null default '',
+  cycle_no integer,
+  start_ts bigint not null,
+  end_ts bigint,
+  status text not null,
+  end_reason text,
+  duration_sec double precision not null default 0,
+  strike double precision,
+  top_kind text,
+  gap0 double precision,
+  max_gap double precision,
+  max_gap_pct double precision,
+  t_max_sec double precision,
+  gap_speed double precision,
+  max_gap_cost double precision,
+  small boolean not null default false,
+  skipped text,
+  skipped_small boolean not null default false,
+  decided boolean not null default false,
+  dte integer,
+  day_type text,
+  events jsonb not null default '[]'::jsonb,
+  n_entries integer not null default 0,
+  n_exits integer not null default 0,
+  hold_sec double precision not null default 0,
+  updated_at timestamptz not null default now()
+);
+create index if not exists cycle_log_day_idx on cycle_log (day, symbol, start_ts);
 `;
 
 let ready: Promise<void> | null = null;

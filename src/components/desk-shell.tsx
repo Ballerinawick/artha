@@ -1,5 +1,5 @@
 import { Link, useRouterState } from "@tanstack/react-router";
-import { CircleDot, Layers, SlidersHorizontal } from "lucide-react";
+import { CircleDot, Layers, Repeat, SlidersHorizontal } from "lucide-react";
 import type { ReactNode } from "react";
 import { cn } from "@/lib/utils";
 
@@ -7,6 +7,7 @@ import { cn } from "@/lib/utils";
 const LINKS = [
   { to: "/circles", label: "Circles", icon: CircleDot },
   { to: "/positions", label: "Positions", icon: Layers },
+  { to: "/cycles", label: "Cycles", icon: Repeat },
   { to: "/settings", label: "Settings", icon: SlidersHorizontal },
 ] as const;
 
@@ -53,7 +54,7 @@ export function DeskShell({ children }: { children: ReactNode }) {
         className="fixed inset-x-0 bottom-0 z-40 border-t border-border bg-bg pb-safe sm:hidden"
         aria-label="Sections"
       >
-        <div className="grid grid-cols-3">
+        <div className="grid grid-cols-4">
           {LINKS.map((l) => {
             const Icon = l.icon;
             const on = path === l.to;

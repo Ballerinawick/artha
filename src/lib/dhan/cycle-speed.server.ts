@@ -8,6 +8,7 @@
  */
 import { niftyQuery } from "@/lib/nifty-db.server";
 import { istDateKey } from "@/lib/market/hours";
+import { cycleLogObserve } from "./cycle-log.server";
 import { readScripWhere } from "./nifty";
 import { CycleEngine, dayProfile, holidaysFrom, niftyChainFromRows, parityStrike, tradingDaysLeft, STRATEGY_ID, type ChainRow, type CycleTrade, type LegQuote, type Quote } from "./cycle-speed";
 
@@ -101,6 +102,8 @@ export function cycleSpeedStep(runs: readonly CycleRun[], now = Date.now()): voi
       const changed = ce && pe && pair
         ? eng.step({ t: now, minute: istMinute(now), ce, pe, strike: pair.strike, future }, priceOf)
         : eng.step({ t: now, minute: istMinute(now), ce: { id: "", ltp: 0 }, pe: { id: "", ltp: 0 }, strike: 0, future }, priceOf);
+      // Cycle log (data only, never changes a rule): its own failure must not touch the strategy.
+      try { cycleLogObserve(eng, { t: now, minute: istMinute(now), ce: ce ?? { id: "", ltp: 0 }, pe: pe ?? { id: "", ltp: 0 }, strike: pair?.strike ?? 0, future }, priceOf, { day, expiry: run.expiry }); } catch { /* logging only */ }
       for (const tr of changed) {
         dirty.set(tr.id, { trade: { ...tr }, expiry: run.expiry, day });
         const money = tr.status === "closed" ? ` app ₹${tr.pnlApp?.toFixed(0)} real ₹${tr.pnlReal?.toFixed(0)} (${tr.exitWhy})` : "";
