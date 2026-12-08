@@ -71,6 +71,14 @@ alter table nifty_trade add column if not exists sell_order_id text;
 -- When the circle that triggered the trade formed (the close where its CE and PE changed sides).
 alter table nifty_trade add column if not exists circle_ts bigint;
 create index if not exists nifty_trade_day_idx on nifty_trade (day, symbol);
+-- Which strategy wrote the row: 'circle' = the desk (every existing row), 'cycle-speed' = the paper-only
+-- cycle strategy (cycle-speed.server.ts). pnl stays app style (LTP - 60); pnl_real = bid/ask fills + charges.
+alter table nifty_trade add column if not exists strategy text not null default 'circle';
+alter table nifty_trade add column if not exists leg text;
+alter table nifty_trade add column if not exists entry_fill double precision;
+alter table nifty_trade add column if not exists exit_fill double precision;
+alter table nifty_trade add column if not exists pnl_real double precision;
+alter table nifty_trade add column if not exists cost_real double precision;
 -- Paper books of the stock option desks (indices keep theirs in nifty_session).
 create table if not exists paper_book (
   day text not null,

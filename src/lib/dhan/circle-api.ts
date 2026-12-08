@@ -125,7 +125,7 @@ export const loadCircleDay = createServerFn({ method: "POST" })
       }>(
         `select id, kind, strike, security_id, entry_ts::float8 as entry_ts, exit_ts::float8 as exit_ts, entry, exit, status, exit_why,
                 buy_order_id, sell_order_id, lot, expiry, symbol, circle_ts::float8 as circle_ts, pnl
-           from nifty_trade where day = $1 order by entry_ts`,
+           from nifty_trade where day = $1 and id not like 'cycle-speed|%' order by entry_ts`,
         [data.day],
       );
       const trades = all.filter((row) => row.symbol === data.symbol);
@@ -340,7 +340,7 @@ async function withPeaks(store: typeof import("./tick-history.server"), day: str
          join tick_minute m on m.day = o.day and m.security_id::text = o.security_id::text and not m.watch
               and m.t >= floor(o.entry_ts / 60000) * 60000 and m.t <= coalesce(o.exit_ts, $2)
          cross join lateral unnest(m.px) with ordinality as u(v, s)
-        where o.day = $1 and u.v > 0
+        where o.day = $1 and u.v > 0 and o.id not like 'cycle-speed|%'
           and m.t + (u.s - 1) * 1000 > o.entry_ts and m.t + (u.s - 1) * 1000 <= coalesce(o.exit_ts, $2)
         group by o.id`,
       [day, now],
