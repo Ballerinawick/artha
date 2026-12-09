@@ -10,6 +10,11 @@ import { windowStrikes } from "./atm-follow.ts";
  *         adaptive fraction of its running max. Sell the held leg there. NO point-3 buy (v3): the bot stays flat.
  *   4/1 = the next cross: if still held, sell (point 4). The same cross is the next cycle's point 1, so it enters
  *         again at once (skip-small permitting).
+ * v4 = v3 + entry filters (V4_PARAMS below, frozen on TRAIN 12-07/12-08, checked once on HOLDOUT 12-09):
+ *   buy only once the new gap has opened to 3 dead bands, only if the future agrees over the last 30 s,
+ *   only if the instrument's typical confirmed max gap ≥ 3 × the round-trip cost, and pause entries while
+ *   more than 3 crosses happened in the last 10 min (chop). Exits unchanged (2 or 4/1, flat at 15:15). An optional
+ *   quick escape (exit point "escape") exists but is OFF: it lost money on TRAIN in every setting tried.
  * v3 "cross-expansion": buy at the cross (1), sell at the expansion (2) or the next cross (4). The cycle stays on the pair it started
  * on (an ATM move never resets it). Its point 4 is the next real cross on its own pair OR, once the ATM has moved
  * away, a real cross on the current ATM pair (whichever comes first; the switch itself is never a cross). The next
@@ -32,7 +37,47 @@ import { windowStrikes } from "./atm-follow.ts";
  */
 
 export const STRATEGY_ID = "cycle-speed";
-export const RULE_VER = "v3-cross-expansion";
+export const RULE_VER = "v4";
+
+/**
+ * v4 filters on top of v3 (all optional; null/1 = off, which is exactly v3). Named so a replay can switch each one.
+ *   entryDead    k: buy only once the gap has opened to k dead bands on the new side (1 = at the cross itself)
+ *   escapeSec/escapeDead: quick escape: exit if the gap has not reached escapeDead dead bands by escapeSec after entry
+ *   costMult     m: enter only if the instrument's typical confirmed max gap (median of recent cycles that reached
+ *                2, ₹ at the current premium) ≥ m × the round-trip cost per share
+ *   chopMin/chopMax: pause entries while more than chopMax crosses happened in the last chopMin minutes
+ *   dirSec       the future must have moved the bought leg's way over the last dirSec seconds (CE up, PE down)
+ *   maxHalfSpreadPct: skip a contract whose typical half spread (learned from quotes) is wider than this %
+ *   smallFrac    small floor = smallFrac × median history max gap % (v3: 0.5)
+ *   fixedF       fixed 2-confirmation pull-back fraction instead of the adaptive one (null = adaptive)
+ */
+export type CycleParams = {
+  entryDead: number;
+  escapeSec: number | null;
+  escapeDead: number;
+  costMult: number | null;
+  chopMin: number;
+  chopMax: number | null;
+  dirSec: number | null;
+  maxHalfSpreadPct: number | null;
+  smallFrac: number;
+  fixedF: number | null;
+};
+export const V3_PARAMS: CycleParams = {
+  entryDead: 1, escapeSec: null, escapeDead: 3, costMult: null, chopMin: 10, chopMax: null, dirSec: null, maxHalfSpreadPct: null, smallFrac: 0.5, fixedF: null,
+};
+
+/** v4: chosen on TRAIN only (best real P&L and its neighbours also best of the 57-config grid). */
+export const V4_ENTRY_DEAD = 3;
+export const V4_DIR_SEC = 30;
+export const V4_COST_MULT = 3;
+export const V4_CHOP_MIN = 10;
+export const V4_CHOP_MAX = 3;
+export const V4_PARAMS: CycleParams = {
+  ...V3_PARAMS, entryDead: V4_ENTRY_DEAD, dirSec: V4_DIR_SEC, costMult: V4_COST_MULT, chopMin: V4_CHOP_MIN, chopMax: V4_CHOP_MAX,
+};
+/** The live defaults. */
+export const DEFAULT_PARAMS: CycleParams = V4_PARAMS;
 
 /** Variant knobs for replays only (ARTHA_CE_FIXED_F = fixed 2-confirmation fraction, ARTHA_CE_SMALL_FRAC). Unset = defaults. */
 export function envNum(name: string, env: Record<string, string | undefined> = typeof process !== "undefined" ? process.env : {}): number | null {
@@ -117,7 +162,7 @@ export type LegQuote = { id: string; ltp: number; quote?: Quote };
 export type Obs = { t: number; minute: number; ce: LegQuote; pe: LegQuote; strike: number; future: number };
 
 export type EntryPoint = "1" | "3";
-export type ExitPoint = "2" | "4" | "flat";
+export type ExitPoint = "2" | "4" | "flat" | "escape";
 
 export type CycleTrade = {
   id: string;
@@ -166,6 +211,8 @@ export type Cycle = {
   /** Point 4 (the next cross on this pair). */
   endTs: number | null;
   decided: boolean; skipped?: string;
+  /** v4: point 1 waits for the gap to open (entryDead) or for nothing; true until bought or skipped. */
+  pending?: boolean;
   /** Kept for the v1 cycle log's shape. */
   fut0: number; botLow: number; aDone: boolean; bDone: boolean; k0: number;
 };
@@ -205,17 +252,17 @@ export function median(xs: readonly number[]): number {
   return s.length % 2 ? s[m]! : (s[m - 1]! + s[m]!) / 2;
 }
 /** Pull-back fraction that confirms 2/3 for a running max at history percentile q. */
-export function confirmFrac(hist: readonly number[], maxGapPct: number): number {
+export function confirmFrac(hist: readonly number[], maxGapPct: number, fixedF: number | null = null): number {
   const T = CYCLE_TUNE;
-  const fixed = envNum("ARTHA_CE_FIXED_F");
+  const fixed = fixedF ?? envNum("ARTHA_CE_FIXED_F");
   if (fixed != null && fixed > 0 && fixed < 1) return fixed;
   if (hist.length < T.histMin) return T.confDefault;
   return T.confHi - (T.confHi - T.confLo) * percentile(hist, maxGapPct);
 }
 /** Small floor in % of premium: data first, round-trip costs without history. */
-export function smallFloorPct(hist: readonly number[], prem: number, lot: number): number {
+export function smallFloorPct(hist: readonly number[], prem: number, lot: number, smallFrac: number | null = null): number {
   const T = CYCLE_TUNE;
-  if (hist.length >= T.histMin) return (envNum("ARTHA_CE_SMALL_FRAC") ?? T.smallFrac) * median(hist);
+  if (hist.length >= T.histMin) return (smallFrac ?? envNum("ARTHA_CE_SMALL_FRAC") ?? T.smallFrac) * median(hist);
   return prem > 0 ? (100 * T.smallCostsNoHist * costPerShare(prem, lot)) / prem : Infinity;
 }
 
@@ -236,10 +283,18 @@ export class CycleEngine {
   private sides = new Map<string, number>();
   private halfSpread = new Map<string, number>();
   private seq = 0;
-  constructor(symbol: string, lot: number) { this.symbol = symbol; this.lot = lot; }
+  readonly params: CycleParams;
+  /** Max gap % of recent cycles that reached a confirmed 2 (the cost-aware filter's "typical" gap). */
+  histConf: number[] = [];
+  /** Cross times (all pairs) for the chop pause, and the future's recent prices for the direction check. */
+  private crossTs: number[] = [];
+  private futs: { t: number; f: number }[] = [];
+  constructor(symbol: string, lot: number, params: Partial<CycleParams> = DEFAULT_PARAMS) {
+    this.symbol = symbol; this.lot = lot; this.params = { ...V3_PARAMS, ...params };
+  }
   setProfile(p: DayProfile) { this.profile = p; }
   /** A new trading day: drop the running cycle, the pair sides and the previous-cycle memory (the gap history stays). */
-  newDay() { this.cyc = null; this.open = null; this.prev = null; this.sides.clear(); }
+  newDay() { this.cyc = null; this.open = null; this.prev = null; this.sides.clear(); this.crossTs = []; this.futs = []; }
   seedHistory(pcts: number[]) {
     this.hist = pcts.filter((x) => Number.isFinite(x) && x > 0).slice(-CYCLE_TUNE.histMax);
   }
@@ -256,6 +311,7 @@ export class CycleEngine {
       const held = priceOf(this.open.securityId);
       if (held && held.ltp > 0) { const tr = this.open; this.close(tr, held, o.t, "flat", "flat"); changed.push(tr); }
     }
+    if (o.future > 0) { this.futs.push({ t: o.t, f: o.future }); while (this.futs.length && this.futs[0]!.t < o.t - 300_000) this.futs.shift(); }
     const atmKey = o.ce.id && o.pe.id ? keyOf(o.ce.id, o.pe.id) : "";
     const cy = this.cyc;
     if (cy) {
@@ -276,6 +332,14 @@ export class CycleEngine {
         } else {
           const gap = cy.side > 0 ? d : -d;
           if (gap > cy.maxGap) { cy.maxGap = gap; cy.tMax = o.t; cy.midAtMax = (ce + pe) / 2; }
+          // v4: a pending point-1 entry once the gap has opened to entryDead dead bands
+          if (cy.pending && cy.p23Ts == null && !this.open && gap >= this.params.entryDead * db) changed.push(...this.enter(cy, o, canEnter, priceOf));
+          // v4 quick escape: the gap never opened up after the entry
+          const P = this.params;
+          if (this.open && this.open.leg === "A" && this.open.circleTs === cy.t0 && P.escapeSec != null && o.t - this.open.entryTs >= P.escapeSec * 1000 && cy.maxGap < P.escapeDead * db) {
+            const held = priceOf(this.open.securityId);
+            if (held && held.ltp > 0) { const tr = this.open; this.close(tr, held, o.t, `escape (gap ${cy.maxGap.toFixed(2)} < ${P.escapeDead} dead bands in ${P.escapeSec} s)`, "escape"); changed.push(tr); }
+          }
           if (cy.p23Ts == null) changed.push(...this.checkPeak(cy, gap, db, o, canEnter, priceOf));
         }
       }
@@ -327,13 +391,43 @@ export class CycleEngine {
       decided: true, fut0: o.future, botLow: topIsCe ? pe : ce, aDone: false, bDone: false,
     };
     this.cyc = cy;
+    const P = this.params;
+    // chop: crosses in the last chopMin minutes (before this one)
+    const recent = this.crossTs.filter((t) => t > o.t - P.chopMin * 60_000).length;
+    this.crossTs.push(o.t);
+    while (this.crossTs.length && this.crossTs[0]! < o.t - 60 * 60_000) this.crossTs.shift();
     if (this.prev?.small) cy.skipped = `previous cycle small (max gap ${this.prev.maxGapPct.toFixed(2)}% < floor, ${this.prev.dur.toFixed(0)} s)`;
     else if (!canEnter) cy.skipped = "outside entry window";
     else if (this.open) cy.skipped = "already in a trade";
+    else if (P.chopMax != null && recent > P.chopMax) cy.skipped = `chop pause (${recent} crosses in ${P.chopMin} min)`;
+    else if (P.costMult != null && this.histConf.length >= CYCLE_TUNE.histMin) {
+      const prem = (ce + pe) / 2, expGap = (median(this.histConf) / 100) * prem, cost = costPerShare(prem, this.lot);
+      if (expGap < P.costMult * cost) cy.skipped = `cost filter (typical gap ${expGap.toFixed(2)} < ${P.costMult} × cost ${cost.toFixed(2)})`;
+    }
     if (cy.skipped) return [];
+    cy.pending = true;
+    if (cy.gap0 >= P.entryDead * deadBand(ce, pe)) return this.enter(cy, o, canEnter, priceOf);
+    return [];
+  }
+
+  /** The point-1 buy (at the cross, or once the gap has opened to entryDead dead bands), after the v4 checks. */
+  private enter(cy: Cycle, o: Obs, canEnter: boolean, priceOf: (id: string) => LegQuote | undefined): CycleTrade[] {
+    cy.pending = false;
+    const P = this.params;
+    if (!canEnter) { cy.skipped = "outside entry window"; return []; }
+    if (P.dirSec != null) {
+      const past = this.futs.find((x) => x.t >= o.t - P.dirSec! * 1000);
+      const move = past && o.future > 0 ? o.future - past.f : 0;
+      if (!(cy.side * move > 0)) { cy.skipped = `direction (future ${move >= 0 ? "+" : ""}${move.toFixed(2)} in ${P.dirSec} s vs ${cy.topKind})`; return []; }
+    }
+    if (P.maxHalfSpreadPct != null) {
+      const h = this.typicalHalfPct(cy.topId);
+      if (h != null && h > P.maxHalfSpreadPct) { cy.skipped = `spread (half ${h.toFixed(2)}% > ${P.maxHalfSpreadPct}%)`; return []; }
+    }
     const q = priceOf(cy.topId);
     if (!q || !(q.ltp > 0)) return [];
-    return [this.openTrade("A", "1", cy, cy.topKind, cy.topId, q, o.t, `point 1: cross, ${cy.topKind} on top (gap ${cy.gap0.toFixed(2)})`)];
+    const late = o.t > cy.t0 ? `, entered at ${P.entryDead} dead bands` : "";
+    return [this.openTrade("A", "1", cy, cy.topKind, cy.topId, q, o.t, `point 1: cross, ${cy.topKind} on top (gap ${cy.gap0.toFixed(2)}${late})`)];
   }
 
   /** Point 2/3: gap stopped widening and pulled back by the adaptive fraction of its running max. */
@@ -341,8 +435,8 @@ export class CycleEngine {
     const T = CYCLE_TUNE;
     if (!(cy.midAtMax > 0) || o.t <= cy.tMax) return [];
     const maxPct = (100 * cy.maxGap) / cy.midAtMax;
-    if (maxPct < smallFloorPct(this.hist, cy.midAtMax, this.lot)) return [];
-    const f = confirmFrac(this.hist, maxPct);
+    if (maxPct < smallFloorPct(this.hist, cy.midAtMax, this.lot, this.params.smallFrac)) return [];
+    const f = confirmFrac(this.hist, maxPct, this.params.fixedF);
     const pull = cy.maxGap - gap;
     if (pull < f * cy.maxGap || pull < T.confMinDead * db) return [];
     cy.p23Ts = o.t; cy.p23PeakTs = cy.tMax; cy.p23Gap = cy.maxGap; cy.gapPctile = this.hist.length >= T.histMin ? percentile(this.hist, maxPct) : null;
@@ -361,9 +455,10 @@ export class CycleEngine {
     const pct = cy.midAtMax > 0 ? (100 * cy.maxGap) / cy.midAtMax : 0;
     const dur = (t - cy.t0) / 1000;
     if (cy.gapPctile == null && this.hist.length >= CYCLE_TUNE.histMin) cy.gapPctile = percentile(this.hist, pct);
-    const floor = smallFloorPct(this.hist, cy.midAtMax, this.lot);
+    const floor = smallFloorPct(this.hist, cy.midAtMax, this.lot, this.params.smallFrac);
     this.prev = { dur, maxGapPct: pct, small: pct < floor && dur < CYCLE_TUNE.memMinDurSec };
     if (pct > 0) { this.hist.push(pct); if (this.hist.length > CYCLE_TUNE.histMax) this.hist.shift(); }
+    if (pct > 0 && cy.p23Ts != null) { this.histConf.push(pct); if (this.histConf.length > CYCLE_TUNE.histMax) this.histConf.shift(); }
     this.cyc = null;
   }
 

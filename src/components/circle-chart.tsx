@@ -554,8 +554,8 @@ export function CircleChart() {
                   {t.exitTs != null && t.exitFill != null ? (
                     <>
                       {t.entryFill != null ? <line x1={x(t.entryTs)} y1={y(t.entryFill)} x2={x(t.exitTs)} y2={y(t.exitFill)} stroke="var(--color-fg)" strokeOpacity="0.6" strokeWidth="1.5" /> : null}
-                      <path d={tri(x(t.exitTs), y(t.exitFill), false)} fill="var(--color-down)" stroke="var(--color-bg)" strokeWidth="1" />
-                      <text x={x(t.exitTs) + 7} y={y(t.exitFill) + 14} fontSize="9" fill="var(--color-down)">{t.leg} out</text>
+                      <path d={tri(x(t.exitTs), y(t.exitFill), false)} fill={t.exitPoint === "escape" ? "var(--color-warn)" : "var(--color-down)"} stroke="var(--color-bg)" strokeWidth="1" data-cycle-exit={t.exitPoint ?? ""} />
+                      <text x={x(t.exitTs) + 7} y={y(t.exitFill) + 14} fontSize="9" fill={t.exitPoint === "escape" ? "var(--color-warn)" : "var(--color-down)"}>{t.exitPoint === "escape" ? `${t.leg} escape` : `${t.leg} out`}</text>
                     </>
                   ) : null}
                 </g>
@@ -865,7 +865,7 @@ function Legend({ tune, frame, history, cut, server, breadth, skipped }: { tune?
     <div className="flex flex-wrap gap-x-5 gap-y-1 text-xs text-muted">
       <span><span className="text-up">━</span> ATM CE close · <span className="text-down">━</span> ATM PE close (thin: 1 s, when zoomed to 2 h or less)</span>
       <span>
-        Cycle-speed (paper): <span className="text-fg">┆1</span> cross (buy the rising leg) · <span className="text-warn">┆2/3</span> max gap: expansion point (sell the held leg; stays flat until the next cross) · <span className="text-fg">┆4/1</span> next cross (sell, and the next 1) · @strike when the cycle runs on another strike than the lines · <span className="text-up">▲</span> entry · <span className="text-down">▼</span> exit · solid band = cycle-speed holding (green CE, red PE) · hatched outline = desk replay holding · small cycle in grey
+        Cycle-speed (paper): <span className="text-fg">┆1</span> cross (buy the rising leg) · <span className="text-warn">┆2/3</span> max gap: expansion point (sell the held leg; stays flat until the next cross) · <span className="text-fg">┆4/1</span> next cross (sell, and the next 1) · @strike when the cycle runs on another strike than the lines · <span className="text-up">▲</span> entry · <span className="text-down">▼</span> exit · <span className="text-warn">▼ escape</span> quick escape (gap never opened) · v4 buys only after 3 dead bands with the future agreeing; chop/cost filters skip · solid band = cycle-speed holding (green CE, red PE) · hatched outline = desk replay holding · small cycle in grey
       </span>
       <span>Wheel or pinch: zoom · drag: pan · drag the price or time axis: stretch · Reset</span>
       <span>◯ circle: <span className="text-fg">bright</span> entered · <span className="text-warn">amber</span> confirmed, not taken · grey no entry</span>

@@ -1,12 +1,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { CycleEngine, CYCLE_TUNE, RULE_VER, confirmFrac, dayProfile, deadBand, median, percentile, smallFloorPct, type LegQuote, type Obs } from "./cycle-speed.ts";
+import { CycleEngine, CYCLE_TUNE, RULE_VER, confirmFrac, dayProfile, deadBand, median, percentile, smallFloorPct, V3_PARAMS, V4_PARAMS, DEFAULT_PARAMS, type LegQuote, type Obs } from "./cycle-speed.ts";
 import { CycleTracker, type CycleRec } from "./cycle-log.ts";
 
 // v2 "diamond": 1 = cross (buy the rising leg), 2/3 = max gap (sell it, buy the other), 4/1 = next cross.
 const T0 = Date.UTC(2026, 11, 9, 4, 30); // 10:00 IST
 const minOf = (t: number) => Math.floor(t / 60_000 + 330) % 1440;
-type Key = { s: number; a: [number, number]; b?: [number, number]; atm?: 1 | 2 };
+type Key = { s: number; a: [number, number]; b?: [number, number]; atm?: 1 | 2; f?: number };
 
 /** Per-second linear interpolation of two strikes' CE/PE (pair 1: ce1/pe1 at 2700, pair 2: ce2/pe2 at 2720). */
 function drive(eng: CycleEngine, keys: Key[], t0 = T0, tracker?: CycleTracker) {
@@ -23,7 +23,7 @@ function drive(eng: CycleEngine, keys: Key[], t0 = T0, tracker?: CycleTracker) {
       const b0 = k0.b ?? k0.a, b1 = k1.b ?? k1.a;
       px.set("ce2", b0[0] + (b1[0] - b0[0]) * w); px.set("pe2", b0[1] + (b1[1] - b0[1]) * w);
       const two = (k0.atm ?? 1) === 2;
-      const o: Obs = { t: now, minute: minOf(now), ce: priceOf(two ? "ce2" : "ce1")!, pe: priceOf(two ? "pe2" : "pe1")!, strike: two ? 2720 : 2700, future: 2710 };
+      const o: Obs = { t: now, minute: minOf(now), ce: priceOf(two ? "ce2" : "ce1")!, pe: priceOf(two ? "pe2" : "pe1")!, strike: two ? 2720 : 2700, future: (k0.f ?? 2710) + ((k1.f ?? 2710) - (k0.f ?? 2710)) * w };
       eng.step(o, priceOf);
       if (tracker) for (const r of tracker.observe(eng, o, priceOf, { day: "2026-12-09", expiry: "2026-12-29" })) recs.set(r.id, r);
     }
@@ -41,7 +41,7 @@ const DIAMOND: Key[] = [
 ];
 
 test("v3: 1 buys the rising leg at the cross (no delay), 2 sells at the max gap and stays flat, the next cross is the new 1", () => {
-  const eng = new CycleEngine("TCS", 225);
+  const eng = new CycleEngine("TCS", 225, V3_PARAMS);
   drive(eng, DIAMOND);
   const [a, b, a2] = eng.trades;
   assert.equal(eng.trades.length, 2, JSON.stringify(eng.trades.map((t) => [t.leg, t.kind, t.entryPoint, t.exitPoint])));
@@ -67,21 +67,21 @@ test("v3: 1 buys the rising leg at the cross (no delay), 2 sells at the max gap 
 test("cross dead band: tick flicker inside max(₹0.10, 0.3 % of premium) is not a cross", () => {
   assert.equal(deadBand(100, 100), 0.3);
   assert.equal(deadBand(10, 10), 0.1);
-  const eng = new CycleEngine("TCS", 225);
+  const eng = new CycleEngine("TCS", 225, V3_PARAMS);
   drive(eng, [{ s: 0, a: [100, 101] }, { s: 10, a: [100, 100.8] }, { s: 11, a: [100.2, 100] }, { s: 12, a: [99.9, 100] }, { s: 13, a: [100.25, 100] }, { s: 30, a: [99.5, 100.5] }]);
   assert.equal(eng.cyc, null);
   assert.equal(eng.trades.length, 0);
 });
 
 test("no speed filter: the cross is bought even when the future moves against it", () => {
-  const eng = new CycleEngine("TCS", 225);
+  const eng = new CycleEngine("TCS", 225, V3_PARAMS);
   drive(eng, [{ s: 0, a: [100, 103] }, { s: 5, a: [104, 100] }, { s: 20, a: [104, 100] }]);
   assert.equal(eng.trades.length, 1);
   assert.equal(eng.cyc!.skipped, undefined);
 });
 
 test("an ATM change never resets the cycle: point 4 comes from the cycle's own pair, the next 1 from a real cross on the new ATM pair", () => {
-  const eng = new CycleEngine("TCS", 225);
+  const eng = new CycleEngine("TCS", 225, V3_PARAMS);
   const recs = drive(eng, [
     { s: 0, a: [100, 103], b: [92, 111] },
     { s: 5, a: [104, 100], b: [95, 108] }, // cross on 2700: point 1
@@ -120,17 +120,17 @@ test("2/3 fraction adapts to the instrument's gap history; small floor = 0.5 × 
 
 test("2/3 waits longer when the gap is small for this instrument, and confirms sooner when it is large", () => {
   const path: Key[] = [{ s: 0, a: [100, 103] }, { s: 5, a: [104, 100] }, { s: 65, a: [110, 96] }, { s: 125, a: [100, 103] }];
-  const exitAt = (hist: number[]) => { const e = new CycleEngine("TCS", 225); e.seedHistory(hist); drive(e, path); return e.trades[0]!.exitTs!; };
+  const exitAt = (hist: number[]) => { const e = new CycleEngine("TCS", 225, V3_PARAMS); e.seedHistory(hist); drive(e, path); return e.trades[0]!.exitTs!; };
   const big = exitAt([2, 3, 4, 5, 6, 7, 8, 9]); // 14 ₹ ≈ 13.7 %: above all history -> 20 % pull-back
   const small = exitAt([20, 25, 30, 35, 40, 45, 50, 55]); // 13.7 % is below all history: floor 18.75 % never met -> no switch
   assert.ok(big < T0 + 85_000, "large gap: quick confirmation");
-  const e = new CycleEngine("TCS", 225); e.seedHistory([20, 25, 30, 35, 40, 45, 50, 55]); drive(e, path);
+  const e = new CycleEngine("TCS", 225, V3_PARAMS); e.seedHistory([20, 25, 30, 35, 40, 45, 50, 55]); drive(e, path);
   assert.equal(e.trades[0]!.exitPoint, "4", "small for this instrument: held to the next cross, no switch on noise");
   assert.ok(small > big);
 });
 
 test("skip-small memory: after a short, shallow cycle the next point 1 is not bought, and nothing is bought at the expansion", () => {
-  const eng = new CycleEngine("TCS", 225);
+  const eng = new CycleEngine("TCS", 225, V3_PARAMS);
   eng.seedHistory([4, 5, 6, 7, 8, 9]); // floor = 0.5 × 6.5 = 3.25 %
   drive(eng, [
     { s: 0, a: [100, 103] },
@@ -146,14 +146,14 @@ test("skip-small memory: after a short, shallow cycle the next point 1 is not bo
 });
 
 test("entries 09:30-15:00 (13:30 on the expiry day), flat at 15:15", () => {
-  const early = new CycleEngine("TCS", 225);
+  const early = new CycleEngine("TCS", 225, V3_PARAMS);
   drive(early, [{ s: 0, a: [100, 103] }, { s: 5, a: [104, 100] }, { s: 20, a: [105, 99] }], Date.UTC(2026, 11, 9, 3, 50)); // 09:20
   assert.equal(early.trades.length, 0);
-  const late = new CycleEngine("TCS", 225);
+  const late = new CycleEngine("TCS", 225, V3_PARAMS);
   drive(late, [{ s: 0, a: [100, 103] }, { s: 5, a: [104, 100] }, { s: 1100, a: [104.5, 100.2] }], Date.UTC(2026, 11, 9, 9, 28, 50)); // 14:58:50
   assert.equal(late.trades.length, 1);
   assert.equal(late.trades[0]!.exitPoint, "flat");
-  const exp = new CycleEngine("NIFTY", 65); exp.setProfile(dayProfile(0));
+  const exp = new CycleEngine("NIFTY", 65, V3_PARAMS); exp.setProfile(dayProfile(0));
   drive(exp, [{ s: 0, a: [100, 103] }, { s: 15, a: [100.5, 102.5] }, { s: 30, a: [104, 100] }, { s: 40, a: [105, 99] }], Date.UTC(2026, 11, 8, 7, 59, 50)); // cross after 13:30:05
   assert.ok(exp.cyc && exp.cyc.t0 >= Date.UTC(2026, 11, 8, 8, 0), "the cross itself is after 13:30");
   assert.equal(exp.trades.length, 0);
@@ -162,7 +162,7 @@ test("entries 09:30-15:00 (13:30 on the expiry day), flat at 15:15", () => {
 });
 
 test("cycle log: P1, P2/3 (peak and confirmation), P4, previous gap and history percentile", () => {
-  const eng = new CycleEngine("TCS", 225);
+  const eng = new CycleEngine("TCS", 225, V3_PARAMS);
   eng.seedHistory([5, 10, 15, 20, 25, 30]);
   const recs = drive(eng, DIAMOND, T0, new CycleTracker("TCS", 225));
   const [c1, c2] = recs;
@@ -180,7 +180,7 @@ test("cycle log: P1, P2/3 (peak and confirmation), P4, previous gap and history 
 });
 
 test("trend: the old pair never crosses back, so a real cross on the new ATM pair is point 4/1 (the switch itself is not)", () => {
-  const eng = new CycleEngine("TCS", 225);
+  const eng = new CycleEngine("TCS", 225, V3_PARAMS);
   drive(eng, [
     { s: 0, a: [100, 103], b: [92, 111] },
     { s: 5, a: [104, 100], b: [95, 108] }, // cross on 2700: point 1 (CE)
@@ -193,4 +193,50 @@ test("trend: the old pair never crosses back, so a real cross on the new ATM pai
   assert.ok(p4.exitTs! > T0 + 70_000 && p4.exitTs! < T0 + 90_000, "at the 2720 cross (~80 s), not at the switch (60 s)");
   const next = eng.trades.filter((t) => t.entryPoint === "1").at(-1)!;
   assert.equal(next.strike, 2720); assert.equal(next.kind, "PE"); assert.equal(next.entryTs, p4.exitTs);
+});
+
+// ---- v4 entry filters (each tested alone on top of V3_PARAMS) ----
+test("v4 defaults: rule_ver v4, V4_PARAMS live (k=3, dir 30 s, cost ×3, chop >3 in 10 min), escape off", () => {
+  assert.equal(RULE_VER, "v4");
+  assert.equal(DEFAULT_PARAMS, V4_PARAMS);
+  assert.deepEqual([V4_PARAMS.entryDead, V4_PARAMS.dirSec, V4_PARAMS.costMult, V4_PARAMS.chopMin, V4_PARAMS.chopMax, V4_PARAMS.escapeSec], [3, 30, 3, 10, 3, null]);
+});
+
+test("v4 entryDead: point 1 is still the cross, but the buy waits until the gap has opened 3 dead bands", () => {
+  const slow: Key[] = [{ s: 0, a: [100, 101] }, { s: 20, a: [102, 99] }, { s: 40, a: [102, 99] }]; // gap +0.2/s, crosses at 5 s
+  const v3 = new CycleEngine("TCS", 225, V3_PARAMS); drive(v3, slow);
+  const v4 = new CycleEngine("TCS", 225, { ...V3_PARAMS, entryDead: 3 }); drive(v4, slow);
+  const a3 = v3.trades[0]!, a4 = v4.trades[0]!;
+  assert.equal(a4.entryPoint, "1"); assert.equal(a4.kind, "CE"); assert.equal(a4.circleTs, a3.circleTs);
+  assert.ok(a4.entryTs - a3.entryTs >= 2000, "later than the cross: " + (a4.entryTs - a3.entryTs));
+  assert.ok(a4.entryLtp - 0 > a3.entryLtp);
+});
+
+test("v4 direction: no buy when the future is flat or against the leg; buys CE when it rises", () => {
+  const flat = new CycleEngine("TCS", 225, { ...V3_PARAMS, dirSec: 30 }); drive(flat, DIAMOND);
+  assert.ok(!flat.trades.some((t) => t.kind === "CE"), "flat future: CE cross not bought");
+  const up = new CycleEngine("TCS", 225, { ...V3_PARAMS, dirSec: 30 });
+  drive(up, DIAMOND.map((k) => ({ ...k, f: 2700 + (k.s <= 125 ? k.s : 250 - k.s) / 5 })));
+  assert.equal(up.trades[0]?.kind, "CE");
+});
+
+test("v4 quick escape: the gap never opens to escapeDead dead bands -> exit after escapeSec, exit point 'escape'", () => {
+  const eng = new CycleEngine("TCS", 225, { ...V3_PARAMS, escapeSec: 20, escapeDead: 5 });
+  drive(eng, [{ s: 0, a: [100, 103] }, { s: 5, a: [101.6, 100.6] }, { s: 90, a: [101.6, 100.6] }, { s: 120, a: [100, 103] }]);
+  const a = eng.trades[0]!;
+  assert.equal(a.exitPoint, "escape"); assert.match(a.exitWhy!, /^escape/);
+  assert.ok(Math.abs(a.exitTs! - a.entryTs - 20_000) <= 1000);
+  const off = new CycleEngine("TCS", 225, V3_PARAMS);
+  drive(off, [{ s: 0, a: [100, 103] }, { s: 5, a: [101.6, 100.6] }, { s: 90, a: [101.6, 100.6] }, { s: 120, a: [100, 103] }]);
+  assert.notEqual(off.trades[0]!.exitPoint, "escape");
+});
+
+test("v4 chop pause: more than chopMax crosses in chopMin minutes -> new cycles are not bought", () => {
+  const zig: Key[] = [];
+  for (let i = 0; i <= 16; i++) zig.push({ s: i * 30, a: i % 2 ? [106, 100] : [100, 106] });
+  const v3 = new CycleEngine("TCS", 225, V3_PARAMS); drive(v3, zig);
+  const chop = new CycleEngine("TCS", 225, { ...V3_PARAMS, chopMax: 3 }); drive(chop, zig);
+  assert.ok(v3.trades.length >= 8, String(v3.trades.length));
+  assert.ok(chop.trades.length <= 3 + 1, String(chop.trades.length));
+  assert.ok(chop.trades.every((t) => t.entryTs < T0 + 4 * 30_000 + 5000));
 });

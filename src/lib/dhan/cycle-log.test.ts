@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { CycleEngine, type LegQuote, type Obs } from "./cycle-speed.ts";
+import { CycleEngine, V3_PARAMS, type LegQuote, type Obs } from "./cycle-speed.ts";
 import { CycleTracker, cycleRowOf, isSmall, summarizeDays, type CycleRec } from "./cycle-log.ts";
 
 const T0 = Date.UTC(2026, 11, 8, 4, 30); // 10:00 IST
@@ -9,7 +9,7 @@ const minOf = (t: number) => Math.floor(t / 60_000 + 330) % 1440;
 
 /** Same driver as cycle-speed.test.ts, with a tracker observing the engine after every step. */
 function run(keys: [number, number, number, number][], t0 = T0, endMinute?: number) {
-  const eng = new CycleEngine("NIFTY", 65);
+  const eng = new CycleEngine("NIFTY", 65, V3_PARAMS);
   const tracker = new CycleTracker("NIFTY", 65);
   const recs = new Map<string, CycleRec>();
   const px = new Map<string, number>();
@@ -44,7 +44,7 @@ const FULL: [number, number, number, number][] = [
 
 test("the tracker only reads the engine: the same trades happen with and without it", () => {
   const { eng } = run(FULL);
-  const plain = new CycleEngine("NIFTY", 65);
+  const plain = new CycleEngine("NIFTY", 65, V3_PARAMS);
   const px = new Map<string, number>();
   let now = T0;
   const priceOf = (id: string): LegQuote | undefined => { const ltp = px.get(id); return ltp == null ? undefined : { id, ltp, quote: { bid: ltp - 0.1, ask: ltp + 0.1, t: now } }; };
