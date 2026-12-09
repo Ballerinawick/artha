@@ -6,12 +6,11 @@ import { windowStrikes } from "./atm-follow.ts";
  * The owner's model (hand drawing, 2026-12-09), on one CE/PE pair, gap = top leg − bottom leg:
  *   1   = an actual CE/PE cross (sign change of CE − PE beyond a tiny dead band). Buy the leg now on top
  *         (the one that started rising). No delay, no speed filter.
- *   2/3 = the widest gap (max expansion), confirmed when the gap has stopped widening and pulled back by an
- *         adaptive fraction of its running max. At that moment: sell the held leg (its peak, point 2) and buy
- *         the other leg (its low, point 3).
- *   4/1 = the next cross on the SAME pair: sell the held leg (point 4). The same cross is the next cycle's
- *         point 1, so it enters again at once (skip-small permitting).
- * Always in one leg from cross to cross, switching once at the max gap. The cycle stays on the pair it started
+ *   2   = the widest gap (max expansion), confirmed when the gap has stopped widening and pulled back by an
+ *         adaptive fraction of its running max. Sell the held leg there. NO point-3 buy (v3): the bot stays flat.
+ *   4/1 = the next cross: if still held, sell (point 4). The same cross is the next cycle's point 1, so it enters
+ *         again at once (skip-small permitting).
+ * v3 "cross-expansion": buy at the cross (1), sell at the expansion (2) or the next cross (4). The cycle stays on the pair it started
  * on (an ATM move never resets it). Its point 4 is the next real cross on its own pair OR, once the ATM has moved
  * away, a real cross on the current ATM pair (whichever comes first; the switch itself is never a cross). The next
  * point 1 is on the pair that crossed.
@@ -24,7 +23,7 @@ import { windowStrikes } from "./atm-follow.ts";
  *     running max (0.50 when small for this instrument, 0.20 when it is the largest seen); f = 0.35 with
  *     < 5 cycles of history. Also at least 2 dead bands in ₹ (one tick never confirms).
  *   - skip the point-1 entry when the PREVIOUS cycle was small: max gap < small floor AND it lasted < 180 s.
- *     A skipped cycle still buys at point 3 when its own max gap reached the floor.
+ *     The skipped cycle is tracked (its 2 is still marked) but not traded.
  * Entries 09:30–15:00 IST (13:30 on an expiry day), flat at 15:15.
  * Fills: buy at ask / sell at bid of the latest quote (≤ 30 s old), else LTP ± half the typical spread seen on
  * that contract (else ± 0.5 %); such a fill is marked est. Two P&Ls per trade:
@@ -33,7 +32,13 @@ import { windowStrikes } from "./atm-follow.ts";
  */
 
 export const STRATEGY_ID = "cycle-speed";
-export const RULE_VER = "v2-diamond";
+export const RULE_VER = "v3-cross-expansion";
+
+/** Variant knobs for replays only (ARTHA_CE_FIXED_F = fixed 2-confirmation fraction, ARTHA_CE_SMALL_FRAC). Unset = defaults. */
+export function envNum(name: string, env: Record<string, string | undefined> = typeof process !== "undefined" ? process.env : {}): number | null {
+  const v = Number(env[name]);
+  return env[name] != null && env[name] !== "" && Number.isFinite(v) ? v : null;
+}
 
 export const CYCLE_TUNE = {
   /** Cross dead band: max(₹ deadMin, deadPct % of the average CE/PE premium). */
@@ -64,7 +69,7 @@ export type DayType = "normal" | "expiry-week" | "expiry-day";
 export type DayProfile = {
   dte: number;
   dayType: DayType;
-  /** No new entry (point 1 or point 3) at or after this IST minute-of-day. */
+  /** No new entry (point 1) at or after this IST minute-of-day. */
   lastEntryMin: number;
 };
 
@@ -119,7 +124,7 @@ export type CycleTrade = {
   strategy: typeof STRATEGY_ID;
   ruleVer: typeof RULE_VER;
   symbol: string;
-  /** A = bought at point 1, B = bought at point 3. */
+  /** A = bought at point 1 (v2's B = bought at point 3 is no longer opened in v3). */
   leg: "A" | "B";
   kind: "CE" | "PE";
   securityId: string;
@@ -202,13 +207,15 @@ export function median(xs: readonly number[]): number {
 /** Pull-back fraction that confirms 2/3 for a running max at history percentile q. */
 export function confirmFrac(hist: readonly number[], maxGapPct: number): number {
   const T = CYCLE_TUNE;
+  const fixed = envNum("ARTHA_CE_FIXED_F");
+  if (fixed != null && fixed > 0 && fixed < 1) return fixed;
   if (hist.length < T.histMin) return T.confDefault;
   return T.confHi - (T.confHi - T.confLo) * percentile(hist, maxGapPct);
 }
 /** Small floor in % of premium: data first, round-trip costs without history. */
 export function smallFloorPct(hist: readonly number[], prem: number, lot: number): number {
   const T = CYCLE_TUNE;
-  if (hist.length >= T.histMin) return T.smallFrac * median(hist);
+  if (hist.length >= T.histMin) return (envNum("ARTHA_CE_SMALL_FRAC") ?? T.smallFrac) * median(hist);
   return prem > 0 ? (100 * T.smallCostsNoHist * costPerShare(prem, lot)) / prem : Infinity;
 }
 
@@ -344,11 +351,8 @@ export class CycleEngine {
       const held = priceOf(this.open.securityId);
       if (held && held.ltp > 0) { const tr = this.open; this.close(tr, held, o.t, "point-2", "2"); out.push(tr); }
     }
-    if (canEnter && !this.open) {
-      const q = priceOf(cy.botId);
-      const kind = cy.topKind === "CE" ? "PE" : "CE";
-      if (q && q.ltp > 0) out.push(this.openTrade("B", "3", cy, kind, cy.botId, q, o.t, `point 3: max gap ${cy.maxGap.toFixed(2)} (${maxPct.toFixed(1)}%) pulled back ${(100 * pull / cy.maxGap).toFixed(0)}% (needs ${(100 * f).toFixed(0)}%)`));
-    }
+    // v3: no point-3 buy. The bot stays flat until the next cross (the new point 1).
+    void canEnter;
     return out;
   }
 
