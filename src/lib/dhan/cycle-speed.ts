@@ -1,44 +1,58 @@
 import { windowStrikes } from "./atm-follow.ts";
 /**
- * cycle-speed: a SEPARATE, PAPER-ONLY strategy that runs beside the circle desk. It never creates
- * order intents, never touches the desk's books, and has no code path to the broker. Every number
- * below is UNTUNED: copied from the leg2 research (NB-16/17/18), not fitted for this build.
- * That research found this cycle idea LOSES after realistic costs; it runs so the user can watch it.
+ * cycle-speed v2 "diamond": a SEPARATE, PAPER-ONLY strategy that runs beside the circle desk. It never creates
+ * order intents, never touches the desk's books, and has no code path to the broker.
  *
- * Cycle on one CE/PE pair (1 s LTPs), gap = top leg − bottom leg:
- *   1. circle (time 0): the legs swap sides with hysteresis h = 1.5 % of the average premium
- *      (the NB-16 walk-forward setting). The leg now ahead is "top" (the one starting to rise).
- *   Speed filter at +60 s (NB-17 frozen rule "c60"): enter only if
- *      gap ≤ 4.27 round-trip costs (gapCost)  AND  future moved the circle's way ≥ 8.44e-6 /s (futSpd).
- *   Memory filter ("no small cycle"): skip when the previous finished cycle on this pair lasted
- *      < 180 s AND its max gap was < 2 round-trip costs (the NB-16 "fake start" + "sideways" labels).
- *   Trade A: buy the top leg at +60 s. Exit at the dynamic max expansion (point 2): once the gap has
- *      widened ≥ 1 round-trip cost above the entry gap (armed), sell when the gap gives back 35 % of
- *      that widening (NB-18 exit grid middle). Before arming: stop if the top leg falls 5 % below
- *      entry (NB-16 fake stop) or at the next circle.
- *   Trade B (point 3): after A exits, buy the BOTTOM leg once it has turned up ≥ 3 % from its low
- *      AND the gap has shrunk to ≤ 75 % of the cycle's max gap. Exit at the next circle (point 4,
- *      which is also the next entry candidate), or a 5 % stop, or the square-off.
- *   Entries 09:30–15:00 IST, flat at 15:15. One open trade per symbol.
- * Fills: buy at ask / sell at bid of the latest quote (≤ 30 s old), else LTP ± 0.5 %. Two P&Ls per trade:
+ * The owner's model (hand drawing, 2026-12-09), on one CE/PE pair, gap = top leg − bottom leg:
+ *   1   = an actual CE/PE cross (sign change of CE − PE beyond a tiny dead band). Buy the leg now on top
+ *         (the one that started rising). No delay, no speed filter.
+ *   2/3 = the widest gap (max expansion), confirmed when the gap has stopped widening and pulled back by an
+ *         adaptive fraction of its running max. At that moment: sell the held leg (its peak, point 2) and buy
+ *         the other leg (its low, point 3).
+ *   4/1 = the next cross on the SAME pair: sell the held leg (point 4). The same cross is the next cycle's
+ *         point 1, so it enters again at once (skip-small permitting).
+ * Always in one leg from cross to cross, switching once at the max gap. The cycle stays on the pair it started
+ * on (an ATM move never resets it). Its point 4 is the next real cross on its own pair OR, once the ATM has moved
+ * away, a real cross on the current ATM pair (whichever comes first; the switch itself is never a cross). The next
+ * point 1 is on the pair that crossed.
+ *
+ * "Extra sense" (data, per instrument): the max gaps (% of the average premium) of recent finished cycles,
+ * seeded from cycle_log and kept in memory.
+ *   - small floor   = 0.5 × median of that history (with < 5 cycles: 2 round-trip costs).
+ *   - 2/3 may only confirm once the running max gap ≥ the small floor (no switch on noise).
+ *   - pull-back to confirm 2/3 = f × running max, f = 0.50 − 0.30 × q, q = the history percentile of the
+ *     running max (0.50 when small for this instrument, 0.20 when it is the largest seen); f = 0.35 with
+ *     < 5 cycles of history. Also at least 2 dead bands in ₹ (one tick never confirms).
+ *   - skip the point-1 entry when the PREVIOUS cycle was small: max gap < small floor AND it lasted < 180 s.
+ *     A skipped cycle still buys at point 3 when its own max gap reached the floor.
+ * Entries 09:30–15:00 IST (13:30 on an expiry day), flat at 15:15.
+ * Fills: buy at ask / sell at bid of the latest quote (≤ 30 s old), else LTP ± half the typical spread seen on
+ * that contract (else ± 0.5 %); such a fill is marked est. Two P&Ls per trade:
  *   pnlReal = (exitFill − entryFill) × qty − statutory(…)   (₹20/order, STT 0.15 % sells, NSE, SEBI, stamp, GST)
  *   pnlApp  = (exitLtp − entryLtp) × qty − ₹60             (the desk's own paper style)
  */
 
 export const STRATEGY_ID = "cycle-speed";
+export const RULE_VER = "v2-diamond";
 
 export const CYCLE_TUNE = {
-  hystPct: 1.5,
-  decideSec: 60,
-  maxGapCost: 4.27,
-  minFutSpd: 8.44e-6,
+  /** Cross dead band: max(₹ deadMin, deadPct % of the average CE/PE premium). */
+  deadMin: 0.1,
+  deadPct: 0.3,
+  /** 2/3 pull-back fraction: confHi at history percentile 0 down to confLo at percentile 1; confDefault without history. */
+  confHi: 0.5,
+  confLo: 0.2,
+  confDefault: 0.35,
+  /** Pull-back must also be at least this many dead bands in ₹. */
+  confMinDead: 2,
+  /** History of finished cycles' max gap % (per instrument). */
+  histMin: 5,
+  histMax: 40,
+  /** Small floor = smallFrac × median history max gap %; without history smallCostsNoHist round-trip costs. */
+  smallFrac: 0.5,
+  smallCostsNoHist: 2,
+  /** Previous cycle "small" for the skip also needs it to be shorter than this. */
   memMinDurSec: 180,
-  memMinGapCost: 2,
-  armCost: 1,
-  givePct: 35,
-  stopPct: 5,
-  turnPct: 3,
-  shrinkTo: 0.75,
   firstEntryMin: 9 * 60 + 30,
   lastEntryMin: 15 * 60,
   flatMin: 15 * 60 + 15,
@@ -50,11 +64,7 @@ export type DayType = "normal" | "expiry-week" | "expiry-day";
 export type DayProfile = {
   dte: number;
   dayType: DayType;
-  /** Trail give-back, % of the widening above the entry gap. */
-  givePct: number;
-  /** Longest a trade (A or B) may stay open; null = no limit. */
-  maxHoldMs: number | null;
-  /** No new A or B entry at or after this IST minute-of-day. */
+  /** No new entry (point 1 or point 3) at or after this IST minute-of-day. */
   lastEntryMin: number;
 };
 
@@ -81,20 +91,12 @@ export function dayTypeOf(dte: number): DayType {
   return dte <= 0 ? "expiry-day" : dte <= 2 ? "expiry-week" : "normal";
 }
 
-/**
- * The rules cycle-speed uses on a day, by trading days left to the instrument's option expiry (cycle-speed only;
- * the circle desk never reads this). UNTUNED: values as the owner asked, not fitted.
- *   normal      (DTE >= 3): CYCLE_TUNE as is (give-back 35 %, last entry 15:00, no max hold)
- *   expiry-week (DTE 1-2) : give-back 30 %
- *   expiry-day  (DTE 0)   : give-back 25 %, max hold 10 min per trade ("dte-maxhold"), no new entry from 13:30 IST
- * Square-off stays at 15:15 on every day type.
- */
+/** v2: the day type only moves the last entry (13:30 IST on the expiry day). The give-back trail and the
+ *  max hold of v1 are gone (the 2/3 peak detector and the next cross replace them). Square-off 15:15 always. */
 export function dayProfile(dte: number): DayProfile {
   const d = Number.isFinite(dte) ? Math.max(0, Math.floor(dte)) : 99;
   const type = dayTypeOf(d);
-  if (type === "expiry-day") return { dte: d, dayType: type, givePct: 25, maxHoldMs: 10 * 60_000, lastEntryMin: 13 * 60 + 30 };
-  if (type === "expiry-week") return { dte: d, dayType: type, givePct: 30, maxHoldMs: null, lastEntryMin: CYCLE_TUNE.lastEntryMin };
-  return { dte: d, dayType: type, givePct: CYCLE_TUNE.givePct, maxHoldMs: null, lastEntryMin: CYCLE_TUNE.lastEntryMin };
+  return { dte: d, dayType: type, lastEntryMin: type === "expiry-day" ? 13 * 60 + 30 : CYCLE_TUNE.lastEntryMin };
 }
 
 /** Dhan ₹20/order + statutory, the same model as the leg2 research. buy/sell values in ₹. */
@@ -106,13 +108,18 @@ export const APP_BROKERAGE = 60;
 
 export type Quote = { bid: number; ask: number; t: number };
 export type LegQuote = { id: string; ltp: number; quote?: Quote };
-/** One 1-second observation of the pair this strategy watches (ids may change when the ATM moves). */
+/** One 1-second observation of the current ATM pair (ids change when the ATM moves). */
 export type Obs = { t: number; minute: number; ce: LegQuote; pe: LegQuote; strike: number; future: number };
+
+export type EntryPoint = "1" | "3";
+export type ExitPoint = "2" | "4" | "flat";
 
 export type CycleTrade = {
   id: string;
   strategy: typeof STRATEGY_ID;
+  ruleVer: typeof RULE_VER;
   symbol: string;
+  /** A = bought at point 1, B = bought at point 3. */
   leg: "A" | "B";
   kind: "CE" | "PE";
   securityId: string;
@@ -122,174 +129,261 @@ export type CycleTrade = {
   entryTs: number;
   entryLtp: number;
   entryFill: number;
+  entryPoint: EntryPoint;
   exitTs?: number;
   exitLtp?: number;
   exitFill?: number;
   exitWhy?: string;
+  exitPoint?: ExitPoint;
+  /** A fill came from LTP ± typical half spread (no fresh bid/ask). */
+  fillEst: boolean;
   status: "open" | "closed";
   pnlApp?: number;
   pnlReal?: number;
   costReal?: number;
   reason: string;
-  /** Trading days to the option expiry when the trade was opened, and the day type that picked its rules. */
   dte?: number;
   dayType?: DayType;
 };
 
-type Cycle = {
-  k0: number; t0: number; topId: string; botId: string; topKind: "CE" | "PE"; strike: number;
-  gap0: number; fut0: number; maxGap: number; decided: boolean; skipped?: string;
-  botLow: number; aDone: boolean; bDone: boolean;
+/** One cycle (point 1 to point 4) on the pair it started on. Read by cycle-log.ts. */
+export type Cycle = {
+  t0: number; strike: number; ceId: string; peId: string;
+  topId: string; botId: string; topKind: "CE" | "PE";
+  /** +1: CE on top, −1: PE on top. */
+  side: number;
+  gap0: number; maxGap: number; tMax: number; midAtMax: number;
+  /** Point 2/3: the time the peak was confirmed, the time of the peak itself and the gap there. */
+  p23Ts: number | null; p23PeakTs: number | null; p23Gap: number | null;
+  /** History percentile of the max gap (at 2/3, or at the end). */
+  gapPctile: number | null;
+  prevGapPct: number | null; prevDurSec: number | null;
+  /** Point 4 (the next cross on this pair). */
+  endTs: number | null;
+  decided: boolean; skipped?: string;
+  /** Kept for the v1 cycle log's shape. */
+  fut0: number; botLow: number; aDone: boolean; bDone: boolean; k0: number;
 };
-type Prev = { dur: number; maxGapCost: number } | null;
+type Prev = { dur: number; maxGapPct: number; small: boolean } | null;
 
-export function fillPrice(ltp: number, side: "buy" | "sell", q: Quote | undefined, now: number): number {
+/** Typical half spread (% of price) learned per contract; null until a quote is seen. */
+export function fillPrice(ltp: number, side: "buy" | "sell", q: Quote | undefined, now: number, typicalHalfPct: number | null = null): number {
   const T = CYCLE_TUNE;
-  if (q && q.bid > 0 && q.ask >= q.bid && now - q.t <= T.quoteMaxAgeMs) {
-    const half = Math.min(q.ask - q.bid, 0.1 * ltp) / 2;
-    const mid = (q.ask + q.bid) / 2;
+  if (quoteFresh(q, now)) {
+    const half = Math.min(q!.ask - q!.bid, 0.1 * ltp) / 2;
+    const mid = (q!.ask + q!.bid) / 2;
     const base = ltp > 0 && Math.abs(mid - ltp) / ltp >= 0.05 ? ltp : mid; // stale quote: LTP ± its half-spread
     return side === "buy" ? base + half : Math.max(0.05, base - half);
   }
-  const h = T.fallbackHalfSpreadPct / 100;
+  const h = (typicalHalfPct ?? T.fallbackHalfSpreadPct) / 100;
   return side === "buy" ? ltp * (1 + h) : Math.max(0.05, ltp * (1 - h));
 }
-/** Round-trip cost per share for a premium (used for the arm level and the gapCost / memory filters). */
+export function quoteFresh(q: Quote | undefined, now: number): boolean {
+  return !!q && q.bid > 0 && q.ask >= q.bid && now - q.t <= CYCLE_TUNE.quoteMaxAgeMs;
+}
+/** Round-trip cost per share for a premium (used for the no-history small floor). */
 export function costPerShare(prem: number, lot: number): number {
   return statutory(prem * lot, prem * lot) / lot + prem * (CYCLE_TUNE.fallbackHalfSpreadPct / 100) * 2;
 }
+/** The cross dead band in ₹ for a pair. */
+export function deadBand(ce: number, pe: number): number {
+  return Math.max(CYCLE_TUNE.deadMin, (CYCLE_TUNE.deadPct / 100) * ((ce + pe) / 2));
+}
+/** Share of the history at or below x (0..1). */
+export function percentile(hist: readonly number[], x: number): number {
+  if (!hist.length) return 0.5;
+  return hist.filter((h) => h <= x).length / hist.length;
+}
+export function median(xs: readonly number[]): number {
+  if (!xs.length) return 0;
+  const s = [...xs].sort((a, b) => a - b), m = Math.floor(s.length / 2);
+  return s.length % 2 ? s[m]! : (s[m - 1]! + s[m]!) / 2;
+}
+/** Pull-back fraction that confirms 2/3 for a running max at history percentile q. */
+export function confirmFrac(hist: readonly number[], maxGapPct: number): number {
+  const T = CYCLE_TUNE;
+  if (hist.length < T.histMin) return T.confDefault;
+  return T.confHi - (T.confHi - T.confLo) * percentile(hist, maxGapPct);
+}
+/** Small floor in % of premium: data first, round-trip costs without history. */
+export function smallFloorPct(hist: readonly number[], prem: number, lot: number): number {
+  const T = CYCLE_TUNE;
+  if (hist.length >= T.histMin) return T.smallFrac * median(hist);
+  return prem > 0 ? (100 * T.smallCostsNoHist * costPerShare(prem, lot)) / prem : Infinity;
+}
 
-/** Per-symbol cycle engine. Feed one Obs per second; it returns trades that changed this step. */
+const keyOf = (ce: string, pe: string) => ce + "|" + pe;
+
+/** Per-symbol engine. Feed one Obs per second; it returns trades that changed this step. */
 export class CycleEngine {
   readonly symbol: string;
   readonly lot: number;
-  side = 0;
-  pairKey = "";
   cyc: Cycle | null = null;
   prev: Prev = null;
   open: CycleTrade | null = null;
-  peakGap = 0;
-  entryGap = 0;
   trades: CycleTrade[] = [];
+  /** Finished cycles' max gap % (newest last), seeded from cycle_log by the server. */
+  hist: number[] = [];
   profile: DayProfile = dayProfile(99);
+  /** Side (+1 CE on top, −1 PE on top, 0 unknown) per pair, so a new point 1 is always a real sign change. */
+  private sides = new Map<string, number>();
+  private halfSpread = new Map<string, number>();
   private seq = 0;
   constructor(symbol: string, lot: number) { this.symbol = symbol; this.lot = lot; }
   setProfile(p: DayProfile) { this.profile = p; }
+  /** A new trading day: drop the running cycle, the pair sides and the previous-cycle memory (the gap history stays). */
+  newDay() { this.cyc = null; this.open = null; this.prev = null; this.sides.clear(); }
+  seedHistory(pcts: number[]) {
+    this.hist = pcts.filter((x) => Number.isFinite(x) && x > 0).slice(-CYCLE_TUNE.histMax);
+  }
+  typicalHalfPct(id: string): number | null { return this.halfSpread.get(id) ?? null; }
 
   step(o: Obs, priceOf: (id: string) => LegQuote | undefined): CycleTrade[] {
     const T = CYCLE_TUNE;
     const changed: CycleTrade[] = [];
-    const c = o.ce.ltp, p = o.pe.ltp;
-    // 1) manage an open trade on its own contract (even if the ATM pair moved)
-    if (this.open) {
-      const tr = this.open;
-      const held = priceOf(tr.securityId);
-      if (held && held.ltp > 0) {
-        let why: string | null = null;
-        if (o.minute >= T.flatMin) why = "flat";
-        else if (this.profile.maxHoldMs != null && o.t - tr.entryTs >= this.profile.maxHoldMs) why = "dte-maxhold";
-        else if (held.ltp <= tr.entryLtp * (1 - T.stopPct / 100) && (tr.leg === "B" || !this.armed(tr))) why = "stopped";
-        else if (tr.leg === "A" && this.cyc && this.cyc.topId === tr.securityId) {
-          const top = priceOf(this.cyc.topId)?.ltp ?? 0, bot = priceOf(this.cyc.botId)?.ltp ?? 0;
-          if (top > 0 && bot > 0) {
-            const gap = top - bot;
-            this.peakGap = Math.max(this.peakGap, gap);
-            const widen = this.peakGap - this.entryGap;
-            if (this.armed(tr) && gap <= this.peakGap - (this.profile.givePct / 100) * widen) why = "max-expansion";
-          }
-        }
-        if (why) { this.close(tr, held, o.t, why); changed.push(tr); }
-      }
+    for (const q of [o.ce, o.pe]) this.learn(q, o.t);
+    if (this.cyc) for (const id of [this.cyc.ceId, this.cyc.peId]) { const q = priceOf(id); if (q) this.learn(q, o.t); }
+    const canEnter = o.minute >= T.firstEntryMin && o.minute < Math.min(this.profile.lastEntryMin, T.flatMin);
+    // square-off
+    if (this.open && o.minute >= T.flatMin) {
+      const held = priceOf(this.open.securityId);
+      if (held && held.ltp > 0) { const tr = this.open; this.close(tr, held, o.t, "flat", "flat"); changed.push(tr); }
     }
-    if (!(c > 0 && p > 0)) return changed;
-    // 2) pair change (ATM moved): no circle from the switch itself
-    const key = `${o.ce.id}|${o.pe.id}`;
-    const d = c - p, thr = (T.hystPct / 100) * ((c + p) / 2);
-    if (key !== this.pairKey) {
-      this.pairKey = key;
-      this.side = Math.abs(d) >= thr ? Math.sign(d) : 0;
-      // An open trade keeps its cycle for its exit; no point-3 entry on a pair that is no longer watched.
-      if (this.cyc && !this.open) this.cyc = null;
-      else if (this.cyc) this.cyc.bDone = true;
-      return changed;
-    }
-    // 3) circle?
-    let circled = false;
-    if (this.side === 0) { if (Math.abs(d) >= thr) this.side = Math.sign(d); }
-    else if ((this.side > 0 && d <= -thr) || (this.side < 0 && d >= thr)) { this.side = -this.side; circled = true; }
-    if (circled) {
-      // point 4: the next circle closes an open A/B trade on the old cycle, then becomes the next entry
-      if (this.open && (!this.cyc || this.open.securityId === this.cyc.topId || this.open.securityId === this.cyc.botId)) {
-        const held = priceOf(this.open.securityId);
-        if (held && held.ltp > 0) { const tr = this.open; this.close(tr, held, o.t, "next-circle"); changed.push(tr); }
-      }
-      if (this.cyc) this.prev = { dur: (o.t - this.cyc.t0) / 1000, maxGapCost: this.cyc.maxGap / costPerShare((c + p) / 2, this.lot) };
-      const topIsCe = d > 0;
-      this.cyc = {
-        k0: o.t, t0: o.t, strike: o.strike,
-        topId: topIsCe ? o.ce.id : o.pe.id, botId: topIsCe ? o.pe.id : o.ce.id, topKind: topIsCe ? "CE" : "PE",
-        gap0: Math.abs(d), fut0: o.future, maxGap: Math.abs(d), decided: false,
-        botLow: topIsCe ? p : c, aDone: false, bDone: false,
-      };
-      return changed;
-    }
+    const atmKey = o.ce.id && o.pe.id ? keyOf(o.ce.id, o.pe.id) : "";
     const cy = this.cyc;
-    if (!cy || (cy.topId !== o.ce.id && cy.topId !== o.pe.id)) return changed;
-    const top = cy.topKind === "CE" ? c : p, bot = cy.topKind === "CE" ? p : c;
-    const gap = top - bot;
-    cy.maxGap = Math.max(cy.maxGap, gap);
-    cy.botLow = Math.min(cy.botLow, bot);
-    const canEnter = o.minute >= T.firstEntryMin && o.minute < this.profile.lastEntryMin;
-    // 4) Trade A at +decideSec after the filters
-    if (!cy.decided && o.t - cy.t0 >= T.decideSec * 1000) {
-      cy.decided = true;
-      const cps = costPerShare((c + p) / 2, this.lot);
-      const gapCost = gap / cps;
-      const dir = cy.topKind === "CE" ? 1 : -1;
-      const futSpd = cy.fut0 > 0 && o.future > 0 ? (dir * (o.future - cy.fut0)) / o.future / ((o.t - cy.t0) / 1000) : NaN;
-      const small = this.prev != null && this.prev.dur < T.memMinDurSec && this.prev.maxGapCost < T.memMinGapCost;
-      if (gap <= 0) cy.skipped = "re-crossed";
-      else if (!(gapCost <= T.maxGapCost)) cy.skipped = `gapCost ${gapCost.toFixed(2)} > ${T.maxGapCost}`;
-      else if (!(futSpd >= T.minFutSpd)) cy.skipped = `futSpd ${Number.isFinite(futSpd) ? futSpd.toExponential(2) : "n/a"} < ${T.minFutSpd}`;
-      else if (small) cy.skipped = "previous cycle small (<180 s and < 2 costs)";
-      else if (!canEnter) cy.skipped = "outside entry window";
-      else if (this.open) cy.skipped = "already in a trade";
-      if (!cy.skipped) {
-        const q = priceOf(cy.topId);
-        if (q && q.ltp > 0) {
-          const tr = this.openTrade("A", cy, cy.topKind, cy.topId, q, o.t, `circle ${new Date(cy.t0).toISOString()} speed ok (gapCost ${gapCost.toFixed(2)}, futSpd ${futSpd.toExponential(2)})`);
-          this.entryGap = gap; this.peakGap = gap;
-          changed.push(tr);
+    if (cy) {
+      const ce = priceOf(cy.ceId)?.ltp ?? 0, pe = priceOf(cy.peId)?.ltp ?? 0;
+      if (ce > 0 && pe > 0) {
+        const d = ce - pe, db = deadBand(ce, pe);
+        const crossed = (cy.side > 0 && d <= -db) || (cy.side < 0 && d >= db);
+        if (crossed) {
+          // point 4: sell the held leg; the same cross is the next point 1 when the pair is still the ATM pair
+          if (this.open) {
+            const held = priceOf(this.open.securityId);
+            if (held && held.ltp > 0) { const tr = this.open; this.close(tr, held, o.t, "point-4", "4"); changed.push(tr); }
+          }
+          this.finish(cy, o.t);
+          const key = keyOf(cy.ceId, cy.peId);
+          this.sides.set(key, -cy.side);
+          if (key === atmKey) changed.push(...this.begin(o, ce, pe, canEnter, priceOf));
+        } else {
+          const gap = cy.side > 0 ? d : -d;
+          if (gap > cy.maxGap) { cy.maxGap = gap; cy.tMax = o.t; cy.midAtMax = (ce + pe) / 2; }
+          if (cy.p23Ts == null) changed.push(...this.checkPeak(cy, gap, db, o, canEnter, priceOf));
         }
       }
-    }
-    // 5) Trade B (point 3): bottom leg turned up after A has exited
-    if (cy.aDone && !cy.bDone && !this.open && canEnter && gap > 0 && cy.maxGap > 0) {
-      if (bot >= cy.botLow * (1 + T.turnPct / 100) && gap <= T.shrinkTo * cy.maxGap) {
-        cy.bDone = true;
-        const q = priceOf(cy.botId);
-        const kind = cy.topKind === "CE" ? "PE" : "CE";
-        if (q && q.ltp > 0) changed.push(this.openTrade("B", cy, kind, cy.botId, q, o.t, `point 3: ${kind} up ${(100 * (bot / cy.botLow - 1)).toFixed(1)}% from low, gap ${(100 * gap / cy.maxGap).toFixed(0)}% of max`));
+      // The ATM moved away from the cycle's pair: a REAL cross on the current ATM pair is also point 4/1 (the switch
+      // itself is never a cross). Without this a trending day leaves the old pair uncrossed and the day is one cycle.
+      if (this.cyc === cy && atmKey && atmKey !== keyOf(cy.ceId, cy.peId) && o.ce.ltp > 0 && o.pe.ltp > 0) {
+        const side = this.sides.get(atmKey) ?? 0;
+        const d = o.ce.ltp - o.pe.ltp, db = deadBand(o.ce.ltp, o.pe.ltp);
+        if (side !== 0 && ((side > 0 && d <= -db) || (side < 0 && d >= db))) {
+          this.sides.set(atmKey, -side);
+          if (this.open) {
+            const held = priceOf(this.open.securityId);
+            if (held && held.ltp > 0) { const tr = this.open; this.close(tr, held, o.t, "point-4 (cross on the new ATM pair)", "4"); changed.push(tr); }
+          }
+          this.finish(cy, o.t);
+          changed.push(...this.begin(o, o.ce.ltp, o.pe.ltp, canEnter, priceOf));
+        } else this.watchSide(atmKey, o.ce.ltp, o.pe.ltp);
       }
+      return changed;
     }
+    // no cycle: wait for a real cross on the current ATM pair
+    if (!atmKey || !(o.ce.ltp > 0 && o.pe.ltp > 0)) return changed;
+    const side = this.sides.get(atmKey) ?? 0;
+    const d = o.ce.ltp - o.pe.ltp, db = deadBand(o.ce.ltp, o.pe.ltp);
+    if (side !== 0 && ((side > 0 && d <= -db) || (side < 0 && d >= db))) {
+      this.sides.set(atmKey, -side);
+      changed.push(...this.begin(o, o.ce.ltp, o.pe.ltp, canEnter, priceOf));
+    } else this.watchSide(atmKey, o.ce.ltp, o.pe.ltp);
     return changed;
   }
 
-  private armed(tr: CycleTrade): boolean {
-    return tr.leg === "A" && this.peakGap - this.entryGap >= CYCLE_TUNE.armCost * costPerShare(tr.entryLtp, this.lot);
+  private watchSide(key: string, ce: number, pe: number) {
+    if (!(ce > 0 && pe > 0)) return;
+    const side = this.sides.get(key) ?? 0, d = ce - pe, db = deadBand(ce, pe);
+    if (side === 0 && Math.abs(d) >= db) this.sides.set(key, Math.sign(d));
+    else if ((side > 0 && d <= -db) || (side < 0 && d >= db)) this.sides.set(key, -side); // a cross while not watched: no cycle
   }
-  private openTrade(leg: "A" | "B", cy: Cycle, kind: "CE" | "PE", id: string, q: LegQuote, t: number, reason: string): CycleTrade {
+
+  /** Point 1 on the ATM pair of this observation. */
+  private begin(o: Obs, ce: number, pe: number, canEnter: boolean, priceOf: (id: string) => LegQuote | undefined): CycleTrade[] {
+    const d = ce - pe, topIsCe = d > 0;
+    const prem = (ce + pe) / 2;
+    const cy: Cycle = {
+      t0: o.t, k0: o.t, strike: o.strike, ceId: o.ce.id, peId: o.pe.id,
+      topId: topIsCe ? o.ce.id : o.pe.id, botId: topIsCe ? o.pe.id : o.ce.id, topKind: topIsCe ? "CE" : "PE", side: topIsCe ? 1 : -1,
+      gap0: Math.abs(d), maxGap: Math.abs(d), tMax: o.t, midAtMax: prem,
+      p23Ts: null, p23PeakTs: null, p23Gap: null, gapPctile: null,
+      prevGapPct: this.prev?.maxGapPct ?? null, prevDurSec: this.prev?.dur ?? null, endTs: null,
+      decided: true, fut0: o.future, botLow: topIsCe ? pe : ce, aDone: false, bDone: false,
+    };
+    this.cyc = cy;
+    if (this.prev?.small) cy.skipped = `previous cycle small (max gap ${this.prev.maxGapPct.toFixed(2)}% < floor, ${this.prev.dur.toFixed(0)} s)`;
+    else if (!canEnter) cy.skipped = "outside entry window";
+    else if (this.open) cy.skipped = "already in a trade";
+    if (cy.skipped) return [];
+    const q = priceOf(cy.topId);
+    if (!q || !(q.ltp > 0)) return [];
+    return [this.openTrade("A", "1", cy, cy.topKind, cy.topId, q, o.t, `point 1: cross, ${cy.topKind} on top (gap ${cy.gap0.toFixed(2)})`)];
+  }
+
+  /** Point 2/3: gap stopped widening and pulled back by the adaptive fraction of its running max. */
+  private checkPeak(cy: Cycle, gap: number, db: number, o: Obs, canEnter: boolean, priceOf: (id: string) => LegQuote | undefined): CycleTrade[] {
+    const T = CYCLE_TUNE;
+    if (!(cy.midAtMax > 0) || o.t <= cy.tMax) return [];
+    const maxPct = (100 * cy.maxGap) / cy.midAtMax;
+    if (maxPct < smallFloorPct(this.hist, cy.midAtMax, this.lot)) return [];
+    const f = confirmFrac(this.hist, maxPct);
+    const pull = cy.maxGap - gap;
+    if (pull < f * cy.maxGap || pull < T.confMinDead * db) return [];
+    cy.p23Ts = o.t; cy.p23PeakTs = cy.tMax; cy.p23Gap = cy.maxGap; cy.gapPctile = this.hist.length >= T.histMin ? percentile(this.hist, maxPct) : null;
+    const out: CycleTrade[] = [];
+    if (this.open) {
+      const held = priceOf(this.open.securityId);
+      if (held && held.ltp > 0) { const tr = this.open; this.close(tr, held, o.t, "point-2", "2"); out.push(tr); }
+    }
+    if (canEnter && !this.open) {
+      const q = priceOf(cy.botId);
+      const kind = cy.topKind === "CE" ? "PE" : "CE";
+      if (q && q.ltp > 0) out.push(this.openTrade("B", "3", cy, kind, cy.botId, q, o.t, `point 3: max gap ${cy.maxGap.toFixed(2)} (${maxPct.toFixed(1)}%) pulled back ${(100 * pull / cy.maxGap).toFixed(0)}% (needs ${(100 * f).toFixed(0)}%)`));
+    }
+    return out;
+  }
+
+  private finish(cy: Cycle, t: number) {
+    cy.endTs = t;
+    const pct = cy.midAtMax > 0 ? (100 * cy.maxGap) / cy.midAtMax : 0;
+    const dur = (t - cy.t0) / 1000;
+    if (cy.gapPctile == null && this.hist.length >= CYCLE_TUNE.histMin) cy.gapPctile = percentile(this.hist, pct);
+    const floor = smallFloorPct(this.hist, cy.midAtMax, this.lot);
+    this.prev = { dur, maxGapPct: pct, small: pct < floor && dur < CYCLE_TUNE.memMinDurSec };
+    if (pct > 0) { this.hist.push(pct); if (this.hist.length > CYCLE_TUNE.histMax) this.hist.shift(); }
+    this.cyc = null;
+  }
+
+  private learn(q: LegQuote, now: number) {
+    if (!q.id || !quoteFresh(q.quote, now) || !(q.ltp > 0)) return;
+    const half = (50 * (q.quote!.ask - q.quote!.bid)) / ((q.quote!.ask + q.quote!.bid) / 2);
+    if (!(half >= 0 && half < 10)) return;
+    const prev = this.halfSpread.get(q.id);
+    this.halfSpread.set(q.id, prev == null ? half : prev * 0.95 + half * 0.05);
+  }
+  private openTrade(leg: "A" | "B", point: EntryPoint, cy: Cycle, kind: "CE" | "PE", id: string, q: LegQuote, t: number, reason: string): CycleTrade {
     const tr: CycleTrade = {
       id: `${STRATEGY_ID}|${this.symbol}|${t}|${leg}|${++this.seq}`,
-      strategy: STRATEGY_ID, symbol: this.symbol, leg, kind, securityId: id, strike: cy.strike, lot: this.lot,
-      circleTs: cy.t0, entryTs: t, entryLtp: q.ltp, entryFill: fillPrice(q.ltp, "buy", q.quote, t), status: "open", reason,
-      dte: this.profile.dte, dayType: this.profile.dayType,
+      strategy: STRATEGY_ID, ruleVer: RULE_VER, symbol: this.symbol, leg, kind, securityId: id, strike: cy.strike, lot: this.lot,
+      circleTs: cy.t0, entryTs: t, entryLtp: q.ltp, entryFill: fillPrice(q.ltp, "buy", q.quote, t, this.typicalHalfPct(id)), entryPoint: point,
+      fillEst: !quoteFresh(q.quote, t), status: "open", reason, dte: this.profile.dte, dayType: this.profile.dayType,
     };
+    if (leg === "A") cy.aDone = false; else cy.bDone = true;
     this.open = tr; this.trades.push(tr);
     return tr;
   }
-  private close(tr: CycleTrade, q: LegQuote, t: number, why: string) {
-    tr.exitTs = t; tr.exitLtp = q.ltp; tr.exitFill = fillPrice(q.ltp, "sell", q.quote, t); tr.exitWhy = why; tr.status = "closed";
+  private close(tr: CycleTrade, q: LegQuote, t: number, why: string, point: ExitPoint) {
+    tr.exitTs = t; tr.exitLtp = q.ltp; tr.exitFill = fillPrice(q.ltp, "sell", q.quote, t, this.typicalHalfPct(tr.securityId)); tr.exitWhy = why; tr.exitPoint = point; tr.status = "closed";
+    if (!quoteFresh(q.quote, t)) tr.fillEst = true;
     tr.pnlApp = (tr.exitLtp - tr.entryLtp) * tr.lot - APP_BROKERAGE;
     tr.costReal = statutory(tr.entryFill * tr.lot, tr.exitFill * tr.lot);
     tr.pnlReal = (tr.exitFill - tr.entryFill) * tr.lot - tr.costReal;

@@ -1,15 +1,17 @@
 /**
- * Cycle log: one record per circle-to-circle cycle of an instrument. DATA ONLY: this file never changes a
- * trading rule. It watches a CycleEngine (cycle-speed.ts, whose circle logic it reuses and does not redefine:
- * a new engine.cyc object IS the next circle) and writes down what happened inside each cycle, so the strategy
- * can learn from it later.
+ * Cycle log: one record per cross-to-cross cycle of an instrument (v2 "diamond": point 1 -> 2/3 -> 4/1). DATA ONLY:
+ * this file never changes a trading rule. It watches a CycleEngine (cycle-speed.ts, whose cycle IS engine.cyc) and
+ * writes down what happened inside each cycle, so the strategy can learn from it later.
  *
- *   gap       = top leg − bottom leg of the cycle (as cycle-speed defines it); ₹ per share
+ *   P1        = the cross that starts the cycle (start_ts); P2/3 = the confirmed max gap (peak time and the
+ *               confirmation time); P4 = the next cross on the same pair (end_ts)
+ *   gap       = top leg − bottom leg of the cycle's own pair; ₹ per share
  *   gap %     = max gap as % of the average of the CE and PE premium at the moment of the max
- *   gap speed = (max gap − gap at the circle) / seconds from the circle to the max, ₹ per second
- *   small     = the same test the memory filter uses: lasted < 180 s AND max gap < 2 round-trip costs
+ *   gap speed = (max gap − gap at the cross) / seconds from the cross to the max, ₹ per second
+ *   small     = the engine's rule: lasted < 180 s AND max gap % < the small floor (0.5 × median history)
+ *   prev gap  = the previous cycle's max gap % and duration; pctile = this max gap's percentile in the history
  */
-import { CYCLE_TUNE, costPerShare, type CycleEngine, type CycleTrade, type LegQuote, type Obs } from "./cycle-speed.ts";
+import { CYCLE_TUNE, RULE_VER, costPerShare, smallFloorPct, type CycleEngine, type CycleTrade, type LegQuote, type Obs } from "./cycle-speed.ts";
 
 export type CycleEvent = {
   tradeId: string;
@@ -21,6 +23,9 @@ export type CycleEvent = {
   exitTs: number | null;
   exitPx: number | null;
   exitWhy: string | null;
+  /** Point tags: entry '1' or '3', exit '2', '4' or 'flat'. */
+  entryPoint?: string | null;
+  exitPoint?: string | null;
   /** Seconds held (to the exit, or to now / the cycle's end while open). */
   holdSec: number;
   pnlReal: number | null;
@@ -35,7 +40,7 @@ export type CycleRec = {
   startTs: number;
   endTs: number | null;
   status: "open" | "closed";
-  /** circle = the next circle came; pair-change = the watched ATM pair moved; session-end; day-roll. */
+  /** point-4 = the next cross on the cycle's pair; session-end; day-roll. */
   endReason: string | null;
   durationSec: number;
   strike: number;
@@ -43,14 +48,14 @@ export type CycleRec = {
   gap0: number;
   maxGap: number;
   maxGapPct: number;
-  /** Seconds from the circle to the max gap. */
+  /** Seconds from the cross to the max gap. */
   tMaxSec: number;
-  /** ₹ per second, circle to max gap. */
+  /** ₹ per second, cross to max gap. */
   gapSpeed: number;
-  /** Max gap in round-trip costs (the unit the memory filter uses). */
+  /** Max gap in round-trip costs. */
   maxGapCost: number;
   small: boolean;
-  /** The engine's skip reason for this cycle's entry (null: not skipped, or not decided yet). */
+  /** The engine's skip reason for the point-1 entry (null: entered, or nothing to skip). */
   skipped: string | null;
   skippedSmall: boolean;
   decided: boolean;
@@ -60,19 +65,29 @@ export type CycleRec = {
   nEntries: number;
   nExits: number;
   holdSec: number;
+  /** v2 points. p23Ts = when 2/3 was confirmed, p23PeakTs = the peak itself, p23Gap = the gap at the peak. */
+  p23Ts?: number | null;
+  p23PeakTs?: number | null;
+  p23Gap?: number | null;
+  p4Ts?: number | null;
+  prevGapPct?: number | null;
+  prevDurSec?: number | null;
+  gapPctile?: number | null;
+  ruleVer?: string | null;
 };
 
 type Cur = {
   ref: NonNullable<CycleEngine["cyc"]>;
   startTs: number; strike: number; topKind: "CE" | "PE";
-  gap0: number; maxGap: number; tMax: number; midAtMax: number; lastMid: number;
+  lastMid: number;
   sig: string;
 };
 
 const SESSION_END_MIN = 15 * 60 + 30;
 
-export function isSmall(durSec: number, maxGapCostUnits: number): boolean {
-  return durSec < CYCLE_TUNE.memMinDurSec && maxGapCostUnits < CYCLE_TUNE.memMinGapCost;
+/** The engine's small rule: short AND shallow against the floor (% of premium). */
+export function isSmall(durSec: number, maxGapPct: number, floorPct: number): boolean {
+  return durSec < CYCLE_TUNE.memMinDurSec && maxGapPct < floorPct;
 }
 
 export function eventOf(t: CycleTrade, now: number): CycleEvent {
@@ -80,6 +95,7 @@ export function eventOf(t: CycleTrade, now: number): CycleEvent {
   return {
     tradeId: t.id, leg: t.leg, kind: t.kind, strike: t.strike,
     entryTs: t.entryTs, entryPx: t.entryFill, exitTs: t.exitTs ?? null, exitPx: t.exitFill ?? null, exitWhy: t.exitWhy ?? null,
+    entryPoint: t.entryPoint ?? null, exitPoint: t.exitPoint ?? null,
     holdSec: Math.max(0, (end - t.entryTs) / 1000), pnlReal: t.pnlReal ?? null,
   };
 }
@@ -97,38 +113,28 @@ export class CycleTracker {
   observe(eng: CycleEngine, o: Obs, priceOf: (id: string) => LegQuote | undefined, ctx: { day: string; expiry: string }): CycleRec[] {
     const out: CycleRec[] = [];
     const cy = eng.cyc;
-    const mid = o.ce.ltp > 0 && o.pe.ltp > 0 ? (o.ce.ltp + o.pe.ltp) / 2 : 0;
     const prev = this.cur;
     if (prev) {
       const sameCycle = cy === prev.ref;
       const sessionEnd = o.minute >= SESSION_END_MIN;
       const dayRoll = ctx.day !== istDay(prev.startTs);
       if (!sameCycle || sessionEnd || dayRoll) {
-        const endTs = !sameCycle && cy ? cy.t0 : o.t;
-        const reason = !sameCycle ? (cy ? "circle" : "pair-change") : dayRoll ? "day-roll" : "session-end";
+        const endTs = !sameCycle ? (prev.ref.endTs ?? o.t) : o.t;
+        const reason = !sameCycle ? "point-4" : dayRoll ? "day-roll" : "session-end";
         out.push(this.record(prev, eng, endTs, reason, ctx, o.t));
         this.cur = null;
-        if (sameCycle) this.ended = prev.ref; // ended by the clock: wait for the next circle
+        if (sameCycle) this.ended = prev.ref; // ended by the clock: wait for the next cross
       }
     }
     if (!this.cur && cy && cy !== this.ended) {
-      this.cur = {
-        ref: cy, startTs: cy.t0, strike: cy.strike, topKind: cy.topKind,
-        gap0: cy.gap0, maxGap: cy.gap0, tMax: cy.t0, midAtMax: mid, lastMid: mid, sig: "",
-      };
+      this.cur = { ref: cy, startTs: cy.t0, strike: cy.strike, topKind: cy.topKind, lastMid: cy.midAtMax, sig: "" };
     }
     const c = this.cur;
     if (!c || !cy) return out;
-    // Same gap rule as the engine: top − bottom of the cycle's own legs, only while the watched pair is its pair.
-    if (cy.topId === o.ce.id || cy.topId === o.pe.id) {
-      const top = cy.topKind === "CE" ? o.ce.ltp : o.pe.ltp, bot = cy.topKind === "CE" ? o.pe.ltp : o.ce.ltp;
-      if (top > 0 && bot > 0) {
-        if (top - bot > c.maxGap) { c.maxGap = top - bot; c.tMax = o.t; c.midAtMax = mid || c.midAtMax; }
-        if (mid > 0) c.lastMid = mid;
-      }
-    }
+    const ce = priceOf(cy.ceId)?.ltp ?? 0, pe = priceOf(cy.peId)?.ltp ?? 0;
+    if (ce > 0 && pe > 0) c.lastMid = (ce + pe) / 2;
     const trades = eng.trades.filter((t) => t.circleTs === c.startTs);
-    const sig = `${c.maxGap.toFixed(3)}|${cy.decided ? 1 : 0}|${cy.skipped ?? ""}|${trades.map((t) => `${t.id}:${t.status}`).join(",")}`;
+    const sig = `${cy.maxGap.toFixed(3)}|${cy.p23Ts ?? ""}|${cy.skipped ?? ""}|${trades.map((t) => `${t.id}:${t.status}`).join(",")}`;
     if (sig !== c.sig) {
       c.sig = sig;
       out.push(this.record(c, eng, null, null, ctx, o.t));
@@ -140,22 +146,25 @@ export class CycleTracker {
     const cy = c.ref;
     const end = endTs ?? now;
     const durationSec = Math.max(0, (end - c.startTs) / 1000);
-    const tMaxSec = Math.max(0, (c.tMax - c.startTs) / 1000);
-    const mid = c.midAtMax > 0 ? c.midAtMax : c.lastMid;
-    const maxGapCost = c.lastMid > 0 ? c.maxGap / costPerShare(c.lastMid, this.lot) : 0;
+    const tMaxSec = Math.max(0, (cy.tMax - c.startTs) / 1000);
+    const mid = cy.midAtMax > 0 ? cy.midAtMax : c.lastMid;
+    const maxGapPct = mid > 0 ? (100 * cy.maxGap) / mid : 0;
+    const maxGapCost = mid > 0 ? cy.maxGap / costPerShare(mid, this.lot) : 0;
     const events = eng.trades.filter((t) => t.circleTs === c.startTs).map((t) => eventOf(t, end));
     const skipped = cy.skipped ?? null;
     return {
       id: `cycle|${this.symbol}|${c.startTs}`, symbol: this.symbol, day: ctx.day, expiry: ctx.expiry,
       startTs: c.startTs, endTs, status: endTs == null ? "open" : "closed", endReason,
       durationSec, strike: c.strike, topKind: c.topKind,
-      gap0: c.gap0, maxGap: c.maxGap, maxGapPct: mid > 0 ? (100 * c.maxGap) / mid : 0,
-      tMaxSec, gapSpeed: tMaxSec > 0 ? (c.maxGap - c.gap0) / tMaxSec : 0,
-      maxGapCost, small: isSmall(durationSec, maxGapCost),
+      gap0: cy.gap0, maxGap: cy.maxGap, maxGapPct,
+      tMaxSec, gapSpeed: tMaxSec > 0 ? (cy.maxGap - cy.gap0) / tMaxSec : 0,
+      maxGapCost, small: endTs != null && isSmall(durationSec, maxGapPct, smallFloorPct(eng.hist, mid, this.lot)),
       skipped, skippedSmall: skipped != null && skipped.startsWith("previous cycle small"), decided: cy.decided,
       dte: eng.profile.dte === 99 ? null : eng.profile.dte, dayType: eng.profile.dte === 99 ? null : eng.profile.dayType,
       events, nEntries: events.length, nExits: events.filter((e) => e.exitTs != null).length,
       holdSec: events.reduce((s, e) => s + e.holdSec, 0),
+      p23Ts: cy.p23Ts, p23PeakTs: cy.p23PeakTs, p23Gap: cy.p23Gap, p4Ts: endReason === "point-4" ? endTs : null,
+      prevGapPct: cy.prevGapPct, prevDurSec: cy.prevDurSec, gapPctile: cy.gapPctile, ruleVer: RULE_VER,
     };
   }
 }
@@ -170,6 +179,7 @@ export function cycleRowOf(r: CycleRec): unknown[] {
     r.id, r.day, r.symbol, r.expiry, r.startTs, r.endTs, r.status, r.endReason, r.durationSec, r.strike, r.topKind,
     r.gap0, r.maxGap, r.maxGapPct, r.tMaxSec, r.gapSpeed, r.maxGapCost, r.small, r.skipped, r.skippedSmall, r.decided,
     r.dte, r.dayType, JSON.stringify(r.events), r.nEntries, r.nExits, r.holdSec,
+    r.p23Ts ?? null, r.p23PeakTs ?? null, r.p23Gap ?? null, r.p4Ts ?? null, r.prevGapPct ?? null, r.prevDurSec ?? null, r.gapPctile ?? null, r.ruleVer ?? null,
   ];
 }
 

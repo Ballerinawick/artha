@@ -1,0 +1,191 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { CycleEngine, CYCLE_TUNE, RULE_VER, confirmFrac, dayProfile, deadBand, median, percentile, smallFloorPct, type LegQuote, type Obs } from "./cycle-speed.ts";
+import { CycleTracker, type CycleRec } from "./cycle-log.ts";
+
+// v2 "diamond": 1 = cross (buy the rising leg), 2/3 = max gap (sell it, buy the other), 4/1 = next cross.
+const T0 = Date.UTC(2026, 11, 9, 4, 30); // 10:00 IST
+const minOf = (t: number) => Math.floor(t / 60_000 + 330) % 1440;
+type Key = { s: number; a: [number, number]; b?: [number, number]; atm?: 1 | 2 };
+
+/** Per-second linear interpolation of two strikes' CE/PE (pair 1: ce1/pe1 at 2700, pair 2: ce2/pe2 at 2720). */
+function drive(eng: CycleEngine, keys: Key[], t0 = T0, tracker?: CycleTracker) {
+  const px = new Map<string, number>();
+  let now = t0;
+  const recs = new Map<string, CycleRec>();
+  const priceOf = (id: string): LegQuote | undefined => { const ltp = px.get(id); return ltp == null ? undefined : { id, ltp, quote: { bid: ltp - 0.05, ask: ltp + 0.05, t: now } }; };
+  for (let i = 0; i + 1 < keys.length; i++) {
+    const k0 = keys[i]!, k1 = keys[i + 1]!;
+    for (let s = k0.s; s < k1.s || (i + 2 === keys.length && s === k1.s); s++) {
+      const w = (s - k0.s) / (k1.s - k0.s);
+      now = t0 + s * 1000;
+      px.set("ce1", k0.a[0] + (k1.a[0] - k0.a[0]) * w); px.set("pe1", k0.a[1] + (k1.a[1] - k0.a[1]) * w);
+      const b0 = k0.b ?? k0.a, b1 = k1.b ?? k1.a;
+      px.set("ce2", b0[0] + (b1[0] - b0[0]) * w); px.set("pe2", b0[1] + (b1[1] - b0[1]) * w);
+      const two = (k0.atm ?? 1) === 2;
+      const o: Obs = { t: now, minute: minOf(now), ce: priceOf(two ? "ce2" : "ce1")!, pe: priceOf(two ? "pe2" : "pe1")!, strike: two ? 2720 : 2700, future: 2710 };
+      eng.step(o, priceOf);
+      if (tracker) for (const r of tracker.observe(eng, o, priceOf, { day: "2026-12-09", expiry: "2026-12-29" })) recs.set(r.id, r);
+    }
+  }
+  return [...recs.values()].sort((x, y) => x.startTs - y.startTs);
+}
+
+const DIAMOND: Key[] = [
+  { s: 0, a: [100, 103] },
+  { s: 5, a: [104, 100] }, // the cross (point 1): CE goes on top
+  { s: 125, a: [116, 92] }, // widest gap 24 (point 2/3)
+  { s: 145, a: [108, 97] }, // pulled back 13 > 35 % of 24: switch CE -> PE
+  { s: 200, a: [100, 110] }, // PE crosses on top: point 4, and the next point 1
+  { s: 230, a: [99, 112] },
+];
+
+test("diamond: 1 buys the rising leg at the cross (no delay), 2/3 switches at the max gap, 4/1 sells and re-enters on the same cross", () => {
+  const eng = new CycleEngine("TCS", 225);
+  drive(eng, DIAMOND);
+  const [a, b, a2] = eng.trades;
+  assert.equal(eng.trades.length, 3, JSON.stringify(eng.trades.map((t) => [t.leg, t.kind, t.entryPoint, t.exitPoint])));
+  // 1: the first second CE leads by the dead band
+  assert.equal(a!.leg, "A"); assert.equal(a!.kind, "CE"); assert.equal(a!.entryPoint, "1");
+  assert.equal(a!.entryTs, a!.circleTs, "no +60 s delay");
+  assert.ok(a!.entryTs - T0 <= 5000);
+  // 2/3: same second, sell CE and buy PE
+  assert.equal(a!.exitPoint, "2"); assert.equal(a!.exitWhy, "point-2");
+  assert.equal(b!.leg, "B"); assert.equal(b!.kind, "PE"); assert.equal(b!.entryPoint, "3");
+  assert.equal(b!.entryTs, a!.exitTs);
+  assert.ok(a!.exitTs! > T0 + 125_000 && a!.exitTs! < T0 + 145_000, "confirmed after the peak, within the pull-back");
+  assert.ok(a!.exitLtp! > a!.entryLtp, "sold the CE near its peak");
+  // 4/1: the PE cross sells B and buys PE again as the next point 1
+  assert.equal(b!.exitPoint, "4"); assert.equal(b!.exitWhy, "point-4");
+  assert.equal(a2!.entryPoint, "1"); assert.equal(a2!.kind, "PE"); assert.equal(a2!.entryTs, b!.exitTs);
+  for (const t of eng.trades) { assert.equal(t.ruleVer, RULE_VER); assert.equal(t.strategy, "cycle-speed"); }
+  assert.ok(Math.abs(a!.pnlApp! - ((a!.exitLtp! - a!.entryLtp) * 225 - 60)) < 1e-9);
+  assert.ok(Math.abs(a!.pnlReal! - ((a!.exitFill! - a!.entryFill) * 225 - a!.costReal!)) < 1e-9);
+});
+
+test("cross dead band: tick flicker inside max(₹0.10, 0.3 % of premium) is not a cross", () => {
+  assert.equal(deadBand(100, 100), 0.3);
+  assert.equal(deadBand(10, 10), 0.1);
+  const eng = new CycleEngine("TCS", 225);
+  drive(eng, [{ s: 0, a: [100, 101] }, { s: 10, a: [100, 100.8] }, { s: 11, a: [100.2, 100] }, { s: 12, a: [99.9, 100] }, { s: 13, a: [100.25, 100] }, { s: 30, a: [99.5, 100.5] }]);
+  assert.equal(eng.cyc, null);
+  assert.equal(eng.trades.length, 0);
+});
+
+test("no speed filter: the cross is bought even when the future moves against it", () => {
+  const eng = new CycleEngine("TCS", 225);
+  drive(eng, [{ s: 0, a: [100, 103] }, { s: 5, a: [104, 100] }, { s: 20, a: [104, 100] }]);
+  assert.equal(eng.trades.length, 1);
+  assert.equal(eng.cyc!.skipped, undefined);
+});
+
+test("an ATM change never resets the cycle: point 4 comes from the cycle's own pair, the next 1 from a real cross on the new ATM pair", () => {
+  const eng = new CycleEngine("TCS", 225);
+  drive(eng, [
+    { s: 0, a: [100, 103], b: [92, 111] },
+    { s: 5, a: [104, 100], b: [95, 108] }, // cross on 2700: point 1
+    { s: 60, a: [108, 97], b: [99, 105], atm: 2 }, // ATM moves to 2720 (its PE still on top): the 2700 cycle keeps running
+    { s: 120, a: [99, 104], b: [92, 111], atm: 2 }, // the 2700 pair crosses back: point 4 (2720 has not crossed: no new point 1)
+    { s: 180, a: [99, 104], b: [92, 111], atm: 2 },
+    { s: 240, a: [99, 104], b: [104, 99], atm: 2 }, // a real cross on 2720: the next point 1 there
+    { s: 260, a: [99, 104], b: [105, 98], atm: 2 },
+  ]);
+  const first = eng.trades[0]!;
+  assert.equal(first.strike, 2700); assert.equal(first.securityId, "ce1");
+  const p4 = eng.trades.find((t) => t.exitPoint === "4")!;
+  assert.equal(p4.strike, 2700);
+  assert.ok(p4.exitTs! > T0 + 60_000, "not closed by the ATM move");
+  const next = eng.trades.filter((t) => t.entryPoint === "1").at(-1)!;
+  assert.equal(next.strike, 2720); assert.equal(next.kind, "CE");
+  assert.ok(next.entryTs > T0 + 180_000, "waits for a real cross on the new pair");
+});
+
+test("2/3 fraction adapts to the instrument's gap history; small floor = 0.5 × median", () => {
+  const hist = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+  assert.equal(median(hist), 5.5);
+  assert.equal(percentile(hist, 0.5), 0);
+  assert.equal(percentile(hist, 10), 1);
+  assert.equal(confirmFrac(hist, 0.5), CYCLE_TUNE.confHi); // small for this instrument: wait for a big pull-back
+  assert.ok(Math.abs(confirmFrac(hist, 20) - CYCLE_TUNE.confLo) < 1e-12); // largest seen: confirm fast
+  assert.ok(confirmFrac(hist, 5.5) < 0.4 && confirmFrac(hist, 5.5) > 0.3);
+  assert.equal(confirmFrac([1, 2], 9), CYCLE_TUNE.confDefault); // < 5 cycles of history
+  assert.equal(smallFloorPct(hist, 100, 225), 2.75);
+  assert.ok(smallFloorPct([], 100, 225) > 2 && smallFloorPct([], 100, 225) < 5); // 2 round-trip costs
+});
+
+test("2/3 waits longer when the gap is small for this instrument, and confirms sooner when it is large", () => {
+  const path: Key[] = [{ s: 0, a: [100, 103] }, { s: 5, a: [104, 100] }, { s: 65, a: [110, 96] }, { s: 125, a: [100, 103] }];
+  const exitAt = (hist: number[]) => { const e = new CycleEngine("TCS", 225); e.seedHistory(hist); drive(e, path); return e.trades[0]!.exitTs!; };
+  const big = exitAt([2, 3, 4, 5, 6, 7, 8, 9]); // 14 ₹ ≈ 13.7 %: above all history -> 20 % pull-back
+  const small = exitAt([20, 25, 30, 35, 40, 45, 50, 55]); // 13.7 % is below all history: floor 18.75 % never met -> no switch
+  assert.ok(big < T0 + 85_000, "large gap: quick confirmation");
+  const e = new CycleEngine("TCS", 225); e.seedHistory([20, 25, 30, 35, 40, 45, 50, 55]); drive(e, path);
+  assert.equal(e.trades[0]!.exitPoint, "4", "small for this instrument: held to the next cross, no switch on noise");
+  assert.ok(small > big);
+});
+
+test("skip-small memory: after a short, shallow cycle the next point 1 is not bought; point 3 still is when the gap grows", () => {
+  const eng = new CycleEngine("TCS", 225);
+  eng.seedHistory([4, 5, 6, 7, 8, 9]); // floor = 0.5 × 6.5 = 3.25 %
+  drive(eng, [
+    { s: 0, a: [100, 103] },
+    { s: 5, a: [101, 100] }, // cross 1 (CE on top, gap stays ~1 %)
+    { s: 40, a: [99.5, 100.5] }, // cross 2 after 35 s: cycle 1 was small
+    { s: 100, a: [92, 108] }, // cycle 2 widens to 16 %
+    { s: 130, a: [96, 102] }, // pulls back: 2/3
+    { s: 160, a: [96.5, 101] },
+  ]);
+  const cyc2 = eng.cyc!;
+  assert.match(cyc2.skipped ?? "", /previous cycle small/);
+  assert.ok(eng.trades.some((t) => t.entryPoint === "3" && t.kind === "CE" && t.circleTs === cyc2.t0), JSON.stringify(eng.trades.map((t) => [t.entryPoint, t.kind])));
+  assert.ok(!eng.trades.some((t) => t.entryPoint === "1" && t.circleTs === cyc2.t0));
+});
+
+test("entries 09:30-15:00 (13:30 on the expiry day), flat at 15:15", () => {
+  const early = new CycleEngine("TCS", 225);
+  drive(early, [{ s: 0, a: [100, 103] }, { s: 5, a: [104, 100] }, { s: 20, a: [105, 99] }], Date.UTC(2026, 11, 9, 3, 50)); // 09:20
+  assert.equal(early.trades.length, 0);
+  const late = new CycleEngine("TCS", 225);
+  drive(late, [{ s: 0, a: [100, 103] }, { s: 5, a: [104, 100] }, { s: 1100, a: [104.5, 100.2] }], Date.UTC(2026, 11, 9, 9, 28, 50)); // 14:58:50
+  assert.equal(late.trades.length, 1);
+  assert.equal(late.trades[0]!.exitPoint, "flat");
+  const exp = new CycleEngine("NIFTY", 65); exp.setProfile(dayProfile(0));
+  drive(exp, [{ s: 0, a: [100, 103] }, { s: 15, a: [100.5, 102.5] }, { s: 30, a: [104, 100] }, { s: 40, a: [105, 99] }], Date.UTC(2026, 11, 8, 7, 59, 50)); // cross after 13:30:05
+  assert.ok(exp.cyc && exp.cyc.t0 >= Date.UTC(2026, 11, 8, 8, 0), "the cross itself is after 13:30");
+  assert.equal(exp.trades.length, 0);
+  assert.equal(dayProfile(0).lastEntryMin, 810);
+  assert.equal(dayProfile(5).lastEntryMin, 900);
+});
+
+test("cycle log: P1, P2/3 (peak and confirmation), P4, previous gap and history percentile", () => {
+  const eng = new CycleEngine("TCS", 225);
+  eng.seedHistory([5, 10, 15, 20, 25, 30]);
+  const recs = drive(eng, DIAMOND, T0, new CycleTracker("TCS", 225));
+  const [c1, c2] = recs;
+  assert.equal(c1!.status, "closed");
+  assert.equal(c1!.endReason, "point-4");
+  assert.equal(c1!.p4Ts, c2!.startTs);
+  assert.ok(Math.abs(c1!.p23PeakTs! - (T0 + 125_000)) <= 1000);
+  assert.ok(c1!.p23Ts! > c1!.p23PeakTs!);
+  assert.ok(Math.abs(c1!.p23Gap! - 24) < 0.5);
+  assert.ok(c1!.gapPctile! > 0.5);
+  assert.ok(Math.abs(c2!.prevGapPct! - c1!.maxGapPct) < 1e-9);
+  assert.equal(c1!.ruleVer, RULE_VER);
+  assert.deepEqual(c1!.events.map((e) => [e.leg, e.entryPoint, e.exitPoint]), [["A", "1", "2"], ["B", "3", "4"]]);
+});
+
+test("trend: the old pair never crosses back, so a real cross on the new ATM pair is point 4/1 (the switch itself is not)", () => {
+  const eng = new CycleEngine("TCS", 225);
+  drive(eng, [
+    { s: 0, a: [100, 103], b: [92, 111] },
+    { s: 5, a: [104, 100], b: [95, 108] }, // cross on 2700: point 1 (CE)
+    { s: 60, a: [112, 92], b: [104, 101], atm: 2 }, // ATM moves to 2720 where CE is already on top: no cross from the switch
+    { s: 120, a: [113, 91], b: [99, 106], atm: 2 }, // 2720 crosses (PE on top); 2700 never crosses back
+    { s: 140, a: [113, 91], b: [98, 107], atm: 2 },
+  ]);
+  const p4 = eng.trades.find((t) => t.exitPoint === "4")!;
+  assert.ok(p4, JSON.stringify(eng.trades.map((t) => [t.strike, t.kind, t.entryPoint, t.exitPoint])));
+  assert.ok(p4.exitTs! > T0 + 70_000 && p4.exitTs! < T0 + 90_000, "at the 2720 cross (~80 s), not at the switch (60 s)");
+  const next = eng.trades.filter((t) => t.entryPoint === "1").at(-1)!;
+  assert.equal(next.strike, 2720); assert.equal(next.kind, "PE"); assert.equal(next.entryTs, p4.exitTs);
+});

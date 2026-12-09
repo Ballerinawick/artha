@@ -143,9 +143,32 @@ export function strategyOf(value: string | null | undefined): string {
   return s ? s : DEFAULT_STRATEGY;
 }
 
-function quoteIn(minute: MinuteQuote | undefined, ts: number, field: "bid" | "ask"): number | null {
-  if (!minute) return null;
-  return slotValue(minute[field], Math.floor((ts - minute.t) / 1000));
+/** How far back a recorded bid/ask may be used for a fill. The feed stamps a quote with the contract's last TRADE
+ *  second, so on a thin stock option the newest quote sits on the last print, often a minute or two before the
+ *  entry/exit second (that is why most stock rows were "est."). */
+export const QUOTE_LOOKBACK_MS = 3 * MINUTE;
+
+function quoteIn(at: (ts: number) => MinuteQuote | undefined, ts: number, field: "bid" | "ask"): number | null {
+  const minute = at(ts);
+  if (minute) {
+    const near = slotValue(minute[field], Math.floor((ts - minute.t) / 1000));
+    if (near != null) return near;
+    // the newest earlier slot in the same minute
+    const slots = minute[field];
+    for (let i = Math.min(59, Math.floor((ts - minute.t) / 1000)); slots && i >= 0; i--) {
+      const v = slots[i];
+      if (v != null && v > 0) return v;
+    }
+  }
+  // the newest slot of the previous minutes, up to QUOTE_LOOKBACK_MS
+  const base = Math.floor(ts / MINUTE) * MINUTE;
+  for (let m = base - MINUTE; m >= ts - QUOTE_LOOKBACK_MS - MINUTE; m -= MINUTE) {
+    const prev = at(m);
+    if (!prev || prev.t !== m) continue;
+    const last = lastSlot(prev[field]);
+    if (last && ts - (prev.t + last.slot * 1000) <= QUOTE_LOOKBACK_MS) return last.value;
+  }
+  return null;
 }
 
 /**
@@ -158,7 +181,7 @@ export function buildRow(trade: TradeIn, at: (ts: number) => MinuteQuote | undef
   let est = false;
 
   // Entry: buy at the ask.
-  const askIn = quoteIn(at(trade.entryTs), trade.entryTs, "ask");
+  const askIn = quoteIn(at, trade.entryTs, "ask");
   if (askIn == null) est = true;
   const realEntry = askIn ?? trade.entry;
 
@@ -171,7 +194,7 @@ export function buildRow(trade: TradeIn, at: (ts: number) => MinuteQuote | undef
   let real: number | null = null;
 
   if (!open && trade.exit != null && trade.exitTs != null) {
-    const bidOut = quoteIn(at(trade.exitTs), trade.exitTs, "bid");
+    const bidOut = quoteIn(at, trade.exitTs, "bid");
     if (bidOut == null) est = true;
     realExit = bidOut ?? trade.exit;
     app = appPnl(trade.entry, trade.exit, qty);

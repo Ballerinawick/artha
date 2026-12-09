@@ -106,8 +106,8 @@ export const loadPositions = createServerFn({ method: "POST" })
     if (ids.length) {
       const wanted = new Set<number>();
       for (const t of trades) {
-        wanted.add(Math.floor(t.entryTs / MINUTE) * MINUTE);
-        if (t.exitTs != null) wanted.add(Math.floor(t.exitTs / MINUTE) * MINUTE);
+        // the minute of the fill plus the 3 before it: a thin contract's newest bid/ask sits on its last print (QUOTE_LOOKBACK_MS)
+        for (const ts of [t.entryTs, t.exitTs]) if (ts != null) for (let k = 0; k <= 3; k++) wanted.add(Math.floor(ts / MINUTE) * MINUTE - k * MINUTE);
       }
       type Min = { security_id: string; t: number; close: number; px: (number | null)[] | null; bid: (number | null)[] | null; ask: (number | null)[] | null };
       const put = (target: Map<string, MinuteQuote>, key: string, m: Min) =>

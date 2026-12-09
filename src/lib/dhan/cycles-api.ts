@@ -13,8 +13,12 @@ export type CyclesDay = {
 
 /** What the chart draws for one instrument and day: circle points and the cycle-speed trades. Read only. */
 export type CycleMarks = {
-  cycles: { id: string; startTs: number; endTs: number | null; no: number | null; small: boolean; skipped: string | null; maxGap: number; maxGapPct: number }[];
-  trades: { id: string; leg: "A" | "B"; kind: "CE" | "PE"; strike: number; entryTs: number; entryFill: number | null; exitTs: number | null; exitFill: number | null; status: string; exitWhy: string | null; circleTs: number | null }[];
+  cycles: {
+    id: string; startTs: number; endTs: number | null; no: number | null; small: boolean; skipped: string | null; maxGap: number; maxGapPct: number;
+    /** v2 points: the strike the cycle runs on, its 2/3 peak and confirmation, and point 4 (null on v1 rows). */
+    strike: number; topKind: "CE" | "PE"; p23PeakTs: number | null; p23Ts: number | null; p23Gap: number | null; p4Ts: number | null; endReason: string | null;
+  }[];
+  trades: { id: string; leg: "A" | "B"; kind: "CE" | "PE"; strike: number; entryTs: number; entryFill: number | null; exitTs: number | null; exitFill: number | null; status: string; exitWhy: string | null; circleTs: number | null; entryPoint: string | null; exitPoint: string | null }[];
 };
 
 type Row = {
@@ -22,20 +26,26 @@ type Row = {
   duration_sec: number; strike: number | null; top_kind: string | null; gap0: number | null; max_gap: number | null; max_gap_pct: number | null; t_max_sec: number | null;
   gap_speed: number | null; max_gap_cost: number | null; small: boolean; skipped: string | null; skipped_small: boolean; decided: boolean; dte: number | null;
   day_type: string | null; events: CycleEvent[] | string | null; n_entries: number; n_exits: number; hold_sec: number;
+  p23_ts?: number | null; p23_peak_ts?: number | null; p23_gap?: number | null; p4_ts?: number | null; prev_gap_pct?: number | null; prev_dur_sec?: number | null;
+  gap_pctile?: number | null; rule_ver?: string | null;
 };
 
 const COLS = `id, day, symbol, expiry, cycle_no, start_ts::float8 as start_ts, end_ts::float8 as end_ts, status, end_reason, duration_sec, strike, top_kind, gap0,
-  max_gap, max_gap_pct, t_max_sec, gap_speed, max_gap_cost, small, skipped, skipped_small, decided, dte, day_type, events, n_entries, n_exits, hold_sec`;
+  max_gap, max_gap_pct, t_max_sec, gap_speed, max_gap_cost, small, skipped, skipped_small, decided, dte, day_type, events, n_entries, n_exits, hold_sec,
+  p23_ts::float8 as p23_ts, p23_peak_ts::float8 as p23_peak_ts, p23_gap, p4_ts::float8 as p4_ts, prev_gap_pct, prev_dur_sec, gap_pctile, rule_ver`;
 
 export function recOf(r: Row): CycleRec & { no: number | null } {
   const events = typeof r.events === "string" ? (JSON.parse(r.events) as CycleEvent[]) : (r.events ?? []);
   const n = (v: number | null) => (v == null ? 0 : Number(v));
+  const o = (v: number | null | undefined) => (v == null ? null : Number(v));
   return {
     id: r.id, day: r.day, symbol: r.symbol, expiry: r.expiry, no: r.cycle_no == null ? null : Number(r.cycle_no),
     startTs: Number(r.start_ts), endTs: r.end_ts == null ? null : Number(r.end_ts), status: r.status === "closed" ? "closed" : "open", endReason: r.end_reason,
     durationSec: n(r.duration_sec), strike: n(r.strike), topKind: r.top_kind === "PE" ? "PE" : "CE", gap0: n(r.gap0), maxGap: n(r.max_gap), maxGapPct: n(r.max_gap_pct),
     tMaxSec: n(r.t_max_sec), gapSpeed: n(r.gap_speed), maxGapCost: n(r.max_gap_cost), small: !!r.small, skipped: r.skipped, skippedSmall: !!r.skipped_small, decided: !!r.decided,
     dte: r.dte == null ? null : Number(r.dte), dayType: r.day_type, events, nEntries: Number(r.n_entries) || 0, nExits: Number(r.n_exits) || 0, holdSec: n(r.hold_sec),
+    p23Ts: o(r.p23_ts), p23PeakTs: o(r.p23_peak_ts), p23Gap: o(r.p23_gap), p4Ts: o(r.p4_ts), prevGapPct: o(r.prev_gap_pct), prevDurSec: o(r.prev_dur_sec),
+    gapPctile: o(r.gap_pctile), ruleVer: r.rule_ver ?? null,
   };
 }
 
@@ -72,15 +82,18 @@ export async function readCycleMarks(store: typeof import("./tick-history.server
   try {
     out.cycles = (await store.historyQuery<Row>(`select ${COLS} from cycle_log where day = $1 and symbol = $2 order by start_ts`, [day, symbol])).map((r) => {
       const c = recOf(r);
-      return { id: c.id, startTs: c.startTs, endTs: c.endTs, no: c.no, small: c.small, skipped: c.skipped, maxGap: c.maxGap, maxGapPct: c.maxGapPct };
+      return {
+        id: c.id, startTs: c.startTs, endTs: c.endTs, no: c.no, small: c.small, skipped: c.skipped, maxGap: c.maxGap, maxGapPct: c.maxGapPct,
+        strike: c.strike, topKind: c.topKind, p23PeakTs: c.p23PeakTs ?? null, p23Ts: c.p23Ts ?? null, p23Gap: c.p23Gap ?? null, p4Ts: c.p4Ts ?? null, endReason: c.endReason,
+      };
     });
   } catch { /* cycle_log appears with the first cycle */ }
   try {
     const rows = await store.historyQuery<{
       id: string; leg: string | null; kind: string; strike: number; entry_ts: number; entry: number; entry_fill: number | null; exit_ts: number | null; exit: number | null;
-      exit_fill: number | null; status: string; exit_why: string | null; circle_ts: number | null;
+      exit_fill: number | null; status: string; exit_why: string | null; circle_ts: number | null; entry_point?: string | null; exit_point?: string | null;
     }>(
-      `select id, leg, kind, strike, entry_ts::float8 as entry_ts, entry, entry_fill, exit_ts::float8 as exit_ts, exit, exit_fill, status, exit_why, circle_ts::float8 as circle_ts
+      `select id, leg, kind, strike, entry_ts::float8 as entry_ts, entry, entry_fill, exit_ts::float8 as exit_ts, exit, exit_fill, status, exit_why, circle_ts::float8 as circle_ts, entry_point, exit_point
          from nifty_trade where day = $1 and symbol = $2 and strategy = 'cycle-speed' and kind in ('CE', 'PE') order by entry_ts`,
       [day, symbol],
     );
@@ -88,6 +101,7 @@ export async function readCycleMarks(store: typeof import("./tick-history.server
       id: String(r.id), leg: r.leg === "B" ? "B" : "A", kind: r.kind === "PE" ? "PE" : "CE", strike: Number(r.strike), entryTs: Number(r.entry_ts),
       entryFill: r.entry_fill ?? r.entry, exitTs: r.exit_ts == null ? null : Number(r.exit_ts), exitFill: r.exit_fill ?? r.exit,
       status: r.status, exitWhy: r.exit_why, circleTs: r.circle_ts == null ? null : Number(r.circle_ts),
+      entryPoint: r.entry_point ?? null, exitPoint: r.exit_point ?? null,
     }));
   } catch { /* strategy column appears with the cycle-speed deploy */ }
   return out;

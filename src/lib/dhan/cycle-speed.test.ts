@@ -37,57 +37,6 @@ test("costs: statutory and the per-share round trip are in the researched range"
   assert.equal(fillPrice(100, "sell", undefined, 0), 99.5); // no quote: LTP − 0.5 %
 });
 
-test("full cycle: circle -> speed ok -> A exits at max expansion -> B at point 3 -> B exits at next circle", () => {
-  const eng = new CycleEngine("NIFTY", 65);
-  const tr = run(eng, [
-    [0, 100, 103, 26000],
-    [5, 104, 100, 26000], // circle: CE goes on top
-    [65, 106, 99, 26020], // +60 s: gap 7 (≈3.5 costs), future +20 pts the CE way -> enter A
-    [125, 116, 92, 26060], // max expansion: gap 24
-    [140, 108, 96, 26040], // gives back > 35 % of the widening -> exit A; PE up from its low -> B
-    [200, 100, 110, 25980], // PE crosses on top -> next circle closes B
-  ]);
-  const closed = eng.trades.filter((t) => t.status === "closed");
-  assert.equal(eng.trades.length, 2, JSON.stringify(eng.trades.map((t) => [t.leg, t.kind, t.exitWhy])));
-  const [a, b] = closed;
-  assert.equal(a!.leg, "A"); assert.equal(a!.kind, "CE"); assert.equal(a!.exitWhy, "max-expansion");
-  assert.equal(b!.leg, "B"); assert.equal(b!.kind, "PE"); assert.equal(b!.exitWhy, "next-circle");
-  for (const t of closed) {
-    assert.equal(t.strategy, STRATEGY_ID);
-    assert.ok(t.id.startsWith("cycle-speed|NIFTY|"));
-    assert.ok(Math.abs(t.pnlApp! - ((t.exitLtp! - t.entryLtp) * 65 - 60)) < 1e-9);
-    assert.ok(Math.abs(t.pnlReal! - ((t.exitFill! - t.entryFill) * 65 - t.costReal!)) < 1e-9);
-    assert.ok(t.pnlReal! < t.pnlApp! + 60, "realistic P&L pays the spread and charges");
-  }
-  assert.ok(a!.entryTs - a!.circleTs >= CYCLE_TUNE.decideSec * 1000);
-  assert.ok(tr.length >= 4);
-});
-
-test("speed filter: future moving against the circle -> no entry", () => {
-  const eng = new CycleEngine("NIFTY", 65);
-  run(eng, [[0, 100, 103, 26000], [5, 104, 100, 26000], [65, 106, 99, 25990], [120, 110, 96, 25980]]);
-  assert.equal(eng.trades.length, 0);
-  assert.match(eng.cyc!.skipped!, /futSpd/);
-});
-
-test("speed filter: gap already too wide (> 4.27 costs) at +60 s -> no entry", () => {
-  const eng = new CycleEngine("NIFTY", 65);
-  run(eng, [[0, 100, 103, 26000], [5, 104, 100, 26000], [65, 112, 92, 26030], [90, 113, 91, 26030]]);
-  assert.equal(eng.trades.length, 0);
-  assert.match(eng.cyc!.skipped!, /gapCost/);
-});
-
-test("no entries before 09:30 and everything is flat at 15:15", () => {
-  const early = new CycleEngine("NIFTY", 65);
-  run(early, [[0, 100, 103, 26000], [5, 104, 100, 26000], [65, 106, 99, 26020], [90, 107, 98, 26025]], Date.UTC(2026, 11, 8, 3, 50)); // 09:20 IST
-  assert.equal(early.trades.length, 0);
-  const late = new CycleEngine("NIFTY", 65);
-  // circle at 14:58:55, entry at 14:59:55, still open at 15:15 -> flat
-  run(late, [[0, 100, 103, 26000], [5, 104, 100, 26000], [65, 106, 99, 26020], [1100, 106.5, 98.8, 26022]], Date.UTC(2026, 11, 8, 9, 28, 50));
-  assert.equal(late.trades.length, 1);
-  assert.equal(late.trades[0]!.exitWhy, "flat");
-});
-
 test("parity ATM keeps the current strike unless a neighbour is clearly closer", () => {
   const pairs = [{ strike: 100, ce: 10, pe: 12 }, { strike: 105, ce: 8, pe: 9.7 }];
   assert.equal(parityStrike(pairs, null), 105);
@@ -201,53 +150,4 @@ test("trading days left: weekdays after today up to the expiry; 0 on expiry day;
   assert.equal(tradingDaysLeft("2026-12-08", "2026-12-29"), 15); // a stock's monthly expiry: normal
   assert.equal(tradingDaysLeft("2026-12-09", "2026-12-08"), 0);
   assert.deepEqual([0, 1, 2, 3, 5].map(dayTypeOf), ["expiry-day", "expiry-week", "expiry-week", "normal", "normal"]);
-});
-
-test("dayProfile: normal = CYCLE_TUNE; expiry-week give 30; expiry-day give 25, 10 min hold, no entries from 13:30", async () => {
-  const { dayProfile } = await import("./cycle-speed.ts");
-  assert.deepEqual(dayProfile(3), { dte: 3, dayType: "normal", givePct: 35, maxHoldMs: null, lastEntryMin: 900 });
-  assert.deepEqual(dayProfile(15), { dte: 15, dayType: "normal", givePct: CYCLE_TUNE.givePct, maxHoldMs: null, lastEntryMin: CYCLE_TUNE.lastEntryMin });
-  assert.deepEqual(dayProfile(2), { dte: 2, dayType: "expiry-week", givePct: 30, maxHoldMs: null, lastEntryMin: 900 });
-  assert.deepEqual(dayProfile(1), { dte: 1, dayType: "expiry-week", givePct: 30, maxHoldMs: null, lastEntryMin: 900 });
-  assert.deepEqual(dayProfile(0), { dte: 0, dayType: "expiry-day", givePct: 25, maxHoldMs: 600_000, lastEntryMin: 810 });
-  assert.equal(CYCLE_TUNE.flatMin, 915); // square-off is 15:15 on every day type
-});
-
-test("expiry-day: a trade is closed after 10 minutes with exit reason dte-maxhold and carries dte/day_type", async () => {
-  const { dayProfile } = await import("./cycle-speed.ts");
-  const eng = new CycleEngine("NIFTY", 65);
-  eng.setProfile(dayProfile(0));
-  // enter A at +60 s, then the gap keeps widening slowly (never gives back) and the legs hover
-  run(eng, [[0, 100, 103, 26000], [5, 104, 100, 26000], [65, 106, 99, 26020], [700, 110, 98, 26060]]);
-  const a = eng.trades.find((t) => t.leg === "A")!;
-  assert.equal(a.exitWhy, "dte-maxhold");
-  assert.ok(a.exitTs! - a.entryTs >= 600_000 && a.exitTs! - a.entryTs < 602_000);
-  assert.equal(a.dte, 0); assert.equal(a.dayType, "expiry-day");
-  // the same path on a normal day is NOT closed by time
-  const normal = new CycleEngine("NIFTY", 65);
-  normal.setProfile(dayProfile(5));
-  run(normal, [[0, 100, 103, 26000], [5, 104, 100, 26000], [65, 106, 99, 26020], [700, 110, 98, 26060]]);
-  const n = normal.trades.find((t) => t.leg === "A")!;
-  assert.notEqual(n.exitWhy, "dte-maxhold");
-  assert.equal(n.dayType, "normal");
-});
-
-test("expiry-day: no new entry from 13:30 IST, but a normal day still enters at that time", async () => {
-  const { dayProfile } = await import("./cycle-speed.ts");
-  const start = Date.UTC(2026, 11, 8, 7, 59, 50); // 13:29:50 IST: circle at +5 s, decision at 13:30:55
-  const day0 = new CycleEngine("NIFTY", 65); day0.setProfile(dayProfile(0));
-  run(day0, [[0, 100, 103, 26000], [5, 104, 100, 26000], [65, 106, 99, 26020], [90, 107, 98, 26025]], start);
-  assert.equal(day0.trades.length, 0);
-  assert.match(day0.cyc!.skipped!, /outside entry window/);
-  const normal = new CycleEngine("NIFTY", 65); normal.setProfile(dayProfile(4));
-  run(normal, [[0, 100, 103, 26000], [5, 104, 100, 26000], [65, 106, 99, 26020], [90, 107, 98, 26025]], start);
-  assert.equal(normal.trades.length, 1);
-});
-
-test("expiry-day trail gives back 25 %: exits earlier in the retrace than the 35 % normal-day trail", async () => {
-  const { dayProfile } = await import("./cycle-speed.ts");
-  const path: [number, number, number, number][] = [[0, 100, 103, 26000], [5, 104, 100, 26000], [65, 106, 99, 26020], [125, 116, 92, 26060], [160, 112, 95, 26050], [200, 108, 97, 26040]];
-  const exitAt = (dte: number) => { const e = new CycleEngine("NIFTY", 65); e.setProfile(dayProfile(dte)); run(e, path); return e.trades.find((t) => t.leg === "A")!.exitTs!; };
-  assert.ok(exitAt(0) <= exitAt(5));
-  assert.ok(exitAt(2) <= exitAt(5));
 });

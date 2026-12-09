@@ -3,6 +3,7 @@ import { loadCircleDay, type CircleDay } from "@/lib/dhan/circle-api";
 import { nextDelay, shortError, SingleFlight } from "@/lib/dhan/circle-poll";
 import { atmLines, checkTrades, circlesOf, clock, groupByCircle, marketSteps, replayDay, type Check, type Circle, type Step, type TapeLeg } from "@/lib/dhan/circle-chart";
 import { cn } from "@/lib/utils";
+import { cyclePoints, strikeAt } from "@/lib/dhan/cycle-points";
 
 /** Read-only chart: ATM CE and PE as the desk sees them (1-minute closes, plus 1-second prices when
  *  zoomed in), every circle, the paper trades and the real Dhan fills. It never sends anything. */
@@ -469,6 +470,13 @@ export function CircleChart() {
               <clipPath id="circle-plot">
                 <rect x={PAD.l} y={PAD.t} width={plotW} height={plotH} />
               </clipPath>
+              {/* Desk-replay holds: hatched + outlined, so they never look like the solid cycle-speed hold bands. */}
+              <pattern id="desk-hatch-ce" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+                <line x1="0" y1="0" x2="0" y2="6" stroke="var(--color-up)" strokeOpacity="0.35" strokeWidth="1.2" />
+              </pattern>
+              <pattern id="desk-hatch-pe" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+                <line x1="0" y1="0" x2="0" y2="6" stroke="var(--color-down)" strokeOpacity="0.35" strokeWidth="1.2" />
+              </pattern>
             </defs>
             {ticksY.map((v) => (
               <g key={`y${v}`}>
@@ -483,18 +491,22 @@ export function CircleChart() {
               {showReplay
                 ? replay.map((t) => (
                     <rect key={`r${t.id}`} x={x(t.entryTs)} y={PAD.t} width={Math.max(1, x(t.exitTs ?? (today && data ? Math.min(view.t1, data.serverNow) : view.t1)) - x(t.entryTs))} height={plotH}
-                      fill={t.buy.type === "CE" ? "var(--color-up)" : "var(--color-down)"} fillOpacity="0.08" />
+                      fill={t.buy.type === "CE" ? "url(#desk-hatch-ce)" : "url(#desk-hatch-pe)"} stroke={t.buy.type === "CE" ? "var(--color-up)" : "var(--color-down)"}
+                      strokeOpacity="0.45" strokeDasharray="4 3" data-desk-hold={t.id} />
                   ))
                 : null}
               {cycleTrades.map((t) => (
                 <rect key={`cb${t.id}`} x={x(t.entryTs)} y={PAD.t} width={Math.max(1, x(t.exitTs ?? nowEdge) - x(t.entryTs))} height={plotH}
                   fill={t.kind === "CE" ? "var(--color-up)" : "var(--color-down)"} fillOpacity={t.exitTs == null ? 0.2 : 0.14} data-cycle-hold={t.id} />
               ))}
-              {cycleCycles.filter((c) => c.startTs >= view.t0 && c.startTs <= view.t1).map((c) => (
-                <g key={`cc${c.id}`} data-cycle-start={c.id}>
-                  <title>{`Circle · cycle ${c.no ?? ""} from ${clock(c.startTs)}${c.endTs ? ` to ${clock(c.endTs)}` : " (running)"} · max gap ${c.maxGap.toFixed(2)} (${c.maxGapPct.toFixed(1)}%)${c.small ? " · small" : ""}${c.skipped ? ` · ${c.skipped}` : ""}`}</title>
-                  <line x1={x(c.startTs)} x2={x(c.startTs)} y1={PAD.t} y2={PAD.t + plotH} stroke={c.small ? "var(--color-subtle)" : "var(--color-fg)"} strokeOpacity={c.small ? 0.5 : 0.7} strokeDasharray="5 3" />
-                  <text x={x(c.startTs) + 3} y={PAD.t + plotH - 4} fontSize="9" fill={c.small ? "var(--color-subtle)" : "var(--color-muted)"}>◯{c.no ?? ""}</text>
+              {cyclePoints(cycleCycles, view, (t) => strikeAt(drawSteps, t)).map((m) => (
+                <g key={`cp${m.key}`} data-cycle-point={m.label}>
+                  <title>{m.title}</title>
+                  <line x1={x(m.t)} x2={x(m.t)} y1={PAD.t} y2={PAD.t + plotH} stroke={m.small ? "var(--color-subtle)" : m.label === "2/3" ? "var(--color-warn)" : "var(--color-fg)"}
+                    strokeOpacity={m.small ? 0.45 : 0.7} strokeDasharray={m.label === "2/3" ? "2 3" : "5 3"} />
+                  <text x={x(m.t) + 3} y={PAD.t + plotH - 4} fontSize="10" fontWeight="600" fill={m.small ? "var(--color-subtle)" : m.label === "2/3" ? "var(--color-warn)" : "var(--color-fg)"}>
+                    {m.label}{m.strikeNote ? ` @${m.strikeNote}` : ""}
+                  </text>
                 </g>
               ))}
               {lines.strikeMarks.map((m) => (
@@ -853,7 +865,7 @@ function Legend({ tune, frame, history, cut, server, breadth, skipped }: { tune?
     <div className="flex flex-wrap gap-x-5 gap-y-1 text-xs text-muted">
       <span><span className="text-up">━</span> ATM CE close · <span className="text-down">━</span> ATM PE close (thin: 1 s, when zoomed to 2 h or less)</span>
       <span>
-        Cycle-speed (paper): <span className="text-fg">┆</span> circle point (cycle start) · <span className="text-up">▲</span> entry · <span className="text-down">▼</span> exit · shaded band = holding (green CE, red PE) · small cycle in grey
+        Cycle-speed (paper): <span className="text-fg">┆1</span> cross (buy the rising leg) · <span className="text-warn">┆2/3</span> max gap (sell it, buy the other) · <span className="text-fg">┆4/1</span> next cross (sell, and the next 1) · @strike when the cycle runs on another strike than the lines · <span className="text-up">▲</span> entry · <span className="text-down">▼</span> exit · solid band = cycle-speed holding (green CE, red PE) · hatched outline = desk replay holding · small cycle in grey
       </span>
       <span>Wheel or pinch: zoom · drag: pan · drag the price or time axis: stretch · Reset</span>
       <span>◯ circle: <span className="text-fg">bright</span> entered · <span className="text-warn">amber</span> confirmed, not taken · grey no entry</span>
@@ -892,3 +904,4 @@ function Legend({ tune, frame, history, cut, server, breadth, skipped }: { tune?
     </div>
   );
 }
+

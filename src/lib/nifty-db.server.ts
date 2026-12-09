@@ -148,6 +148,19 @@ create table if not exists cycle_log (
   hold_sec double precision not null default 0,
   updated_at timestamptz not null default now()
 );
+-- cycle-speed v2 "diamond" (point 1 -> 2/3 -> 4/1): rules version and point tags on each trade.
+alter table nifty_trade add column if not exists rule_ver text;
+alter table nifty_trade add column if not exists entry_point text;
+alter table nifty_trade add column if not exists exit_point text;
+-- cycle_log v2: P2/3 (confirmation time, peak time, gap), P4, the previous cycle's gap and duration, this gap's history percentile.
+alter table cycle_log add column if not exists p23_ts bigint;
+alter table cycle_log add column if not exists p23_peak_ts bigint;
+alter table cycle_log add column if not exists p23_gap double precision;
+alter table cycle_log add column if not exists p4_ts bigint;
+alter table cycle_log add column if not exists prev_gap_pct double precision;
+alter table cycle_log add column if not exists prev_dur_sec double precision;
+alter table cycle_log add column if not exists gap_pctile double precision;
+alter table cycle_log add column if not exists rule_ver text;
 create index if not exists cycle_log_day_idx on cycle_log (day, symbol, start_ts);
 `;
 

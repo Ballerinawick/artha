@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { CycleEngine, type LegQuote, type Obs } from "./cycle-speed.ts";
 import { CycleTracker, cycleRowOf, isSmall, summarizeDays, type CycleRec } from "./cycle-log.ts";
 
@@ -41,29 +42,6 @@ const FULL: [number, number, number, number][] = [
   [260, 100, 110, 25980],
 ];
 
-test("a cycle runs from one circle to the next, with its max gap in ₹ and %, speed and trades inside it", () => {
-  const { recs } = run(FULL);
-  assert.equal(recs.length, 2);
-  const [c1, c2] = recs;
-  assert.equal(c1!.status, "closed");
-  assert.equal(c1!.endReason, "circle");
-  assert.equal(c1!.endTs, c2!.startTs, "cycle 1 ends exactly at the circle that starts cycle 2");
-  assert.ok(c1!.startTs >= T0 + 3000 && c1!.startTs <= T0 + 6000, `start ${c1!.startTs - T0}`);
-  assert.equal(c1!.topKind, "CE");
-  assert.ok(Math.abs(c1!.maxGap - 24) < 0.5, `max gap ${c1!.maxGap}`);
-  assert.ok(c1!.maxGapPct > 20 && c1!.maxGapPct < 30, `max gap % ${c1!.maxGapPct}`); // 24 / ~104 average premium
-  assert.ok(Math.abs(c1!.tMaxSec - 120) < 3, `time of max ${c1!.tMaxSec}`);
-  assert.ok(c1!.gapSpeed > 0.1 && c1!.gapSpeed < 0.3, `gap speed ${c1!.gapSpeed}`); // (24-4)/120
-  assert.equal(c1!.nEntries, 2);
-  assert.equal(c1!.nExits, 2);
-  assert.deepEqual(c1!.events.map((e) => [e.leg, e.kind, e.exitWhy]), [["A", "CE", "max-expansion"], ["B", "PE", "next-circle"]]);
-  assert.ok(c1!.events.every((e) => e.holdSec > 0 && e.exitTs! > e.entryTs));
-  assert.ok(Math.abs(c1!.holdSec - c1!.events.reduce((s, e) => s + e.holdSec, 0)) < 1e-9);
-  assert.equal(c1!.small, false);
-  assert.equal(c2!.status, "open");
-  assert.equal(c2!.nEntries, 0);
-});
-
 test("the tracker only reads the engine: the same trades happen with and without it", () => {
   const { eng } = run(FULL);
   const plain = new CycleEngine("NIFTY", 65);
@@ -79,24 +57,6 @@ test("the tracker only reads the engine: the same trades happen with and without
     }
   }
   assert.deepEqual(eng.trades.map((t) => [t.id, t.entryFill, t.exitFill, t.exitWhy]), plain.trades.map((t) => [t.id, t.entryFill, t.exitFill, t.exitWhy]));
-});
-
-test("small cycle: short and shallow is flagged small", () => {
-  const { recs } = run([
-    [0, 100, 103, 26000],
-    [5, 103, 101, 26000], // circle 1
-    [30, 103, 101, 26000], // gap stays tiny (about 1 round-trip cost)
-    [40, 101, 103, 26000], // circle 2 after about 35 s: cycle 1 is small
-    [110, 108, 99, 26030],
-    [111, 99, 108, 25990], // circle 3
-    [200, 99, 108, 25990],
-  ]);
-  assert.equal(recs[0]!.small, true, JSON.stringify(recs[0]));
-  assert.equal(recs[0]!.status, "closed");
-  assert.ok(recs.length >= 2);
-  assert.equal(isSmall(100, 1.9), true);
-  assert.equal(isSmall(200, 1.9), false);
-  assert.equal(isSmall(100, 2.1), false);
 });
 
 test("the running cycle ends at the session end and is not started again", () => {
@@ -135,6 +95,12 @@ test("day summary: count, small count, average and max gap (₹ and %), average 
 test("row for the table has one value per column and a JSON events array", () => {
   const { recs } = run(FULL);
   const row = cycleRowOf(recs[0]!);
-  assert.equal(row.length, 27);
-  assert.equal(JSON.parse(row[23] as string).length, 2);
+  assert.equal(row.length, 35);
+  assert.ok(Array.isArray(JSON.parse(row[23] as string)));
+  // the insert names one column per value (plus cycle_no) and one placeholder per value
+  const sql = readFileSync(new URL("./cycle-log.server.ts", import.meta.url), "utf8");
+  const cols = sql.slice(sql.indexOf("insert into cycle_log (") + 23, sql.indexOf(")", sql.indexOf("insert into cycle_log ("))).split(",").map((c) => c.trim());
+  assert.equal(cols.length, row.length + 1);
+  assert.equal(cols.at(-1), "cycle_no");
+  assert.ok(sql.includes("$" + row.length + ",") && !sql.includes("$" + (row.length + 1) + ","));
 });
