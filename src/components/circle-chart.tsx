@@ -1,12 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { loadCircleDay, type CircleDay } from "@/lib/dhan/circle-api";
 import { nextDelay, shortError, SingleFlight } from "@/lib/dhan/circle-poll";
-import { atmLines, checkTrades, circlesOf, clock, groupByCircle, marketSteps, replayDay, type Check, type Circle, type Step, type TapeLeg } from "@/lib/dhan/circle-chart";
+import { atmLines, checkTrades, circlesOf, clock, groupByCircle, marketSteps, paritySteps, replayDay, type Check, type Circle, type Step, type TapeLeg } from "@/lib/dhan/circle-chart";
 import { cn } from "@/lib/utils";
-import { cyclePoints, strikeAt } from "@/lib/dhan/cycle-points";
+import { cyclePoints, strikeAt, v5Marks } from "@/lib/dhan/cycle-points";
+import { useLiveStream } from "@/lib/dhan/use-live";
 
-/** Read-only chart: ATM CE and PE as the desk sees them (1-minute closes, plus 1-second prices when
- *  zoomed in), every circle, the paper trades and the real Dhan fills. It never sends anything. */
+/** Read-only chart: the CE and PE of the pair the paper strategy watches (NIFTY: the weekly parity ATM; 1-minute closes,
+ *  1-second prices when zoomed in, and live prices streamed from the server), the v5 cycle points, angles, entries and
+ *  exits, the old desk's circles (off by default) and the real Dhan fills. It never sends anything. */
 
 type Win = { t0: number; t1: number };
 type YWin = { lo: number; hi: number };
@@ -78,14 +80,21 @@ export function CircleChart() {
   const [tf, setTf] = useState<Tf>("1m");
   const [error, setError] = useState("");
   const [hover, setHover] = useState<number | null>(null);
-  const [showReplay, setShowReplay] = useState(true);
+  // The old desk's replay holds and its 1-minute circles do not line up with the live crosses: off by default.
+  const [showReplay, setShowReplay] = useState(false);
+  const [showDesk, setShowDesk] = useState(false);
   const [showCycles, setShowCycles] = useState(true);
-  const [strikeView, setStrikeView] = useState<StrikeView>("desk");
+  const [strikeView, setStrikeView] = useState<StrikeView>("strategy");
   const [width, setWidth] = useState(900);
   const box = useRef<HTMLDivElement>(null);
   const legsRef = useRef<TapeLeg[]>([]);
   legsRef.current = legs;
   const today = day === istDay();
+  // Live CE/PE over Server-Sent Events (today only). A "mark" message (new paper trade or cycle) reloads the data now.
+  const kickRef = useRef<() => void>(() => undefined);
+  const live = useLiveStream(symbol, today, () => kickRef.current());
+  const liveRef = useRef(live.status);
+  liveRef.current = live.status;
 
   useEffect(() => {
     const node = box.current;
@@ -113,6 +122,7 @@ export function CircleChart() {
     setError("");
     const tick = async () => {
       if (stop) return;
+      window.clearTimeout(timer);
       const last = Math.max(0, ...legsRef.current.flatMap((leg) => leg.minutes.map((row) => row.t)));
       const input = loaded
         ? { symbol, day, since: Math.max(0, last - MINUTE), from: last - MINUTE, to: last + 10 * MINUTE, days: false }
@@ -131,13 +141,18 @@ export function CircleChart() {
         failures += 1;
         setError(shortError(err));
       } finally {
-        // Past days need no polling once loaded; a failed first load is retried until it works.
-        if (!stop && (today || !loaded)) timer = window.setTimeout(() => void tick(), nextDelay(failures));
+        // Past days need no polling once loaded; a failed first load is retried until it works. While the live stream
+        // runs, prices arrive by push and the stored minutes/marks refresh every 30 s; polling every 5 s only if it is down.
+        if (!stop && (today || !loaded)) timer = window.setTimeout(() => void tick(), liveRef.current === "live" && loaded ? Math.max(30_000, nextDelay(failures)) : nextDelay(failures));
       }
+    };
+    kickRef.current = () => {
+      if (!stop && loaded) void tick();
     };
     void tick();
     return () => {
       stop = true;
+      kickRef.current = () => undefined;
       window.clearTimeout(timer);
     };
   }, [symbol, day, today]);
@@ -187,7 +202,13 @@ export function CircleChart() {
   const byId = useMemo(() => new Map(legs.map((leg) => [leg.securityId, leg])), [legs]);
   // Lines only: circles, trades and checks always come from the desk replay above.
   const drawSteps = useMemo(() => {
-    if (strikeView === "desk" || !data) return steps;
+    if (!data) return steps;
+    if (strikeView === "strategy") {
+      if (symbol !== "NIFTY") return steps;
+      const closes = legs.map((leg) => ({ ...leg, minutes: leg.minutes.map((row) => ({ t: row.t, close: row.close })) }));
+      return paritySteps(closes, today ? data.serverNow : undefined);
+    }
+    if (strikeView === "desk") return steps;
     const closes = legs.map((leg) => ({ ...leg, minutes: leg.minutes.map((row) => ({ t: row.t, close: row.close })) }));
     return marketSteps(closes, STRIKE_OFFSET[strikeView], today ? data.serverNow : undefined);
   }, [strikeView, steps, closesKey, data]);
@@ -213,13 +234,28 @@ export function CircleChart() {
     };
     const ce = at(lastStep.ceId);
     const pe = at(lastStep.peId);
+    const snap = live.snap;
+    if (live.status === "live" && snap && snap.strike === lastStep.strike && (snap.ce || snap.pe)) {
+      // Streamed: the newest CE and PE prices of this pair, at their own tick time.
+      return { t: Math.max(lastStep.t, snap.ce?.t ?? 0, snap.pe?.t ?? 0), ce: snap.ce?.ltp ?? ce, pe: snap.pe?.ltp ?? pe, from: lastStep };
+    }
     if (ce == null && pe == null) return null;
     return { t: Math.max(lastStep.t, data.serverNow), ce, pe, from: lastStep };
-  }, [drawSteps, byId, today, data]);
-  const markLabel = strikeView === "desk" ? "ATM" : strikeView === "atm" ? "Market ATM" : strikeView === "lower" ? "ATM−1" : "ATM+1";
+  }, [drawSteps, byId, today, data, live.snap, live.status]);
+  // Streamed points since the last stored close of the pair on screen (drawn as the live end of both lines).
+  const liveTrace = useMemo(() => {
+    const lastStep = drawSteps[drawSteps.length - 1];
+    if (!today || !lastStep || live.status !== "live") return { ce: [] as Pt[], pe: [] as Pt[] };
+    const pts = live.points.filter((p) => p.strike === lastStep.strike && p.t > lastStep.t);
+    return {
+      ce: [...(lastStep.ce != null ? [{ t: lastStep.t, v: lastStep.ce }] : []), ...pts.filter((p) => p.ce != null).map((p) => ({ t: p.t, v: p.ce! }))],
+      pe: [...(lastStep.pe != null ? [{ t: lastStep.t, v: lastStep.pe }] : []), ...pts.filter((p) => p.pe != null).map((p) => ({ t: p.t, v: p.pe! }))],
+    };
+  }, [drawSteps, live.points, live.status, today]);
+  const markLabel = strikeView === "strategy" ? (symbol === "NIFTY" ? "Weekly ATM" : "ATM") : strikeView === "desk" ? "Desk ATM" : strikeView === "atm" ? "Market ATM" : strikeView === "lower" ? "ATM−1" : "ATM+1";
 
   const tailPts: Pt[] = tail ? [...(tail.ce != null ? [{ t: tail.t, v: tail.ce }] : []), ...(tail.pe != null ? [{ t: tail.t, v: tail.pe }] : [])] : [];
-  const visible = [...lines.ce, ...lines.pe, ...(secOn ? [...lines.ceSec, ...lines.peSec] : []), tailPts].flat().filter((p) => p.t >= view.t0 && p.t <= view.t1);
+  const visible = [...lines.ce, ...lines.pe, ...(secOn ? [...lines.ceSec, ...lines.peSec] : []), tailPts, liveTrace.ce, liveTrace.pe].flat().filter((p) => p.t >= view.t0 && p.t <= view.t1);
   const fills = (data?.fills ?? []).filter((f) => f.avgPrice != null && (f.fillTs ?? f.seenTs) != null);
   const paper = data?.paper ?? [];
   const cycleCycles = showCycles ? (data?.cycleMarks?.cycles ?? []) : [];
@@ -227,7 +263,7 @@ export function CircleChart() {
   const nowEdge = today && data ? Math.min(view.t1, data.serverNow) : view.t1;
   const yVals = [
     ...visible.map((p) => p.v),
-    ...cycleTrades.flatMap((t) => [t.entryTs >= view.t0 && t.entryTs <= view.t1 ? (t.entryFill ?? NaN) : NaN, t.exitTs && t.exitTs >= view.t0 && t.exitTs <= view.t1 ? (t.exitFill ?? NaN) : NaN]),
+    ...cycleTrades.flatMap((t) => [t.entryTs >= view.t0 && t.entryTs <= view.t1 ? (t.entryLtp ?? t.entryFill ?? NaN) : NaN, t.exitTs && t.exitTs >= view.t0 && t.exitTs <= view.t1 ? (t.exitLtp ?? t.exitFill ?? NaN) : NaN]),
     ...paper.flatMap((t) => [t.entryTs >= view.t0 && t.entryTs <= view.t1 ? t.entry : NaN, t.exitTs && t.exitTs >= view.t0 && t.exitTs <= view.t1 ? (t.exit ?? NaN) : NaN]),
   ].filter((v) => Number.isFinite(v));
   const lo = yVals.length ? Math.min(...yVals) : 0;
@@ -242,7 +278,12 @@ export function CircleChart() {
   const y = (v: number) => PAD.t + (1 - (v - y0) / (y1 - y0)) * plotH;
   const path = (seg: Pt[]) => seg.filter((p) => p.t >= view.t0 - 5 * MINUTE && p.t <= view.t1 + 5 * MINUTE).map((p, i) => `${i ? "L" : "M"}${x(p.t).toFixed(1)},${y(p.v).toFixed(1)}`).join("");
 
-  const circles = strikeView === "desk" ? (model?.circles ?? []).filter((c) => c.t >= view.t0 && c.t <= view.t1) : [];
+  // Old desk circles (1-minute closes, desk ATM): only on request, and only on the desk's own lines.
+  const circles = showDesk && (strikeView === "desk" || (strikeView === "strategy" && symbol !== "NIFTY")) ? (model?.circles ?? []).filter((c) => c.t >= view.t0 && c.t <= view.t1) : [];
+  const marks5 = v5Marks(cycleCycles, view);
+  const angleText = new Set(
+    [...placeLabels([...marks5.peaks].filter((m) => m.label).sort((a, b) => a.t - b.t), (m) => ({ x: x(m.t) + 5, y: y(m.top) - 16, w: (m.label ?? "").length * 6.2 + 4, h: 12 }))].map((m) => m.key),
+  );
   const right = width - PAD.r;
   const markText = new Set(
     [...placeLabels(lines.strikeMarks.filter((m) => m.label), (m) => ({ x: x(m.t) + 4, y: 0, w: `${markLabel} ${m.strike}`.length * 6 + 8, h: 12 }))].map((m) => m.t),
@@ -420,7 +461,11 @@ export function CircleChart() {
           <input type="checkbox" checked={showReplay} onChange={(e) => setShowReplay(e.target.checked)} />
           Desk replay
         </label>
-        <label className="flex items-center gap-1.5 text-xs text-muted" title="Circle points, cycle-speed entries, exits and the holding band (paper)">
+        <label className="flex items-center gap-1.5 text-xs text-muted" title="The old desk's 1-minute circles (amber/grey). They come from 1-minute closes on the desk ATM and do not line up with the live crosses.">
+          <input type="checkbox" checked={showDesk} onChange={(e) => setShowDesk(e.target.checked)} />
+          Old desk circles
+        </label>
+        <label className="flex items-center gap-1.5 text-xs text-muted" title="Cycle points 1 / 2 / 3 / 4, the live crosses, the angle of expansion, v5 entries and exits and the holding band (paper)">
           <input type="checkbox" checked={showCycles} onChange={(e) => setShowCycles(e.target.checked)} />
           Cycles
         </label>
@@ -430,12 +475,25 @@ export function CircleChart() {
           title="Which strike's CE and PE lines to draw. Circles are marked on the desk's ATM only."
           className="h-9 rounded-full bg-surface px-3 text-sm shadow-[var(--shadow-border)]"
         >
-          <option value="desk">Desk ATM (traded)</option>
+          <option value="strategy">{symbol === "NIFTY" ? "Weekly ATM (strategy pair)" : "ATM (strategy pair)"}</option>
+          <option value="desk">Desk ATM (old desk)</option>
           <option value="atm">Market ATM (nearest the future)</option>
           <option value="lower">One strike lower (CE ITM / PE OTM)</option>
           <option value="higher">One strike higher (CE OTM / PE ITM)</option>
         </select>
-        {today ? <span className="rounded-full bg-surface-2 px-2.5 py-1 text-xs text-up">Live · every 5 s</span> : null}
+        {today ? (
+          <span className={cn("rounded-full bg-surface-2 px-2.5 py-1 text-xs", live.status === "live" ? "text-up" : "text-warn")} data-live-status={live.status}>
+            {live.status === "live" ? "Live · streaming" : live.status === "connecting" ? "Live · connecting…" : "Live stream down · polling every 5 s"}
+          </span>
+        ) : null}
+        {today && live.snap ? (
+          <span className="rounded-full bg-surface-2 px-2.5 py-1 text-xs tabular-nums" data-live-px="1">
+            {live.snap.strike} <span className="text-up">CE {money(live.snap.ce?.ltp)}</span> · <span className="text-down">PE {money(live.snap.pe?.ltp)}</span>
+          </span>
+        ) : null}
+        {expiryNote(symbol, live.snap?.expiry || data?.optionExpiry || data?.expiry || "") ? (
+          <span className="rounded-full bg-surface-2 px-2.5 py-1 text-xs text-muted">{expiryNote(symbol, live.snap?.expiry || data?.optionExpiry || data?.expiry || "")}</span>
+        ) : null}
         {secMissing ? <span className="rounded-full bg-surface-2 px-2.5 py-1 text-xs text-warn">1 s needs a window of 2 h or less: zoom in</span> : null}
       </div>
 
@@ -533,6 +591,8 @@ export function CircleChart() {
                   <line x1={x(tail.t)} x2={x(tail.t)} y1={PAD.t} y2={PAD.t + plotH} stroke="var(--color-border-strong)" strokeDasharray="1 3" />
                 </g>
               ) : null}
+              {liveTrace.ce.length > 1 ? <path d={path(liveTrace.ce)} stroke="var(--color-up)" strokeWidth="1.6" fill="none" data-live-line="ce" /> : null}
+              {liveTrace.pe.length > 1 ? <path d={path(liveTrace.pe)} stroke="var(--color-down)" strokeWidth="1.6" fill="none" data-live-line="pe" /> : null}
               {circles.map((c) => <CircleMark key={c.id} c={c} x={x(c.t)} y={y(c.price)} right={width - PAD.r} label={circleText.has(c.id)} />)}
               {paper.map((t) => (
                 <g key={`pt${t.id}`}>
@@ -546,18 +606,42 @@ export function CircleChart() {
                   ) : null}
                 </g>
               ))}
-              {cycleTrades.map((t) => (
-                <g key={`cm${t.id}`}>
-                  <title>{`cycle-speed ${t.leg} ${t.kind} ${t.strike} · entry ${clock(t.entryTs)} @ ${money(t.entryFill)}${t.exitTs ? ` · exit ${clock(t.exitTs)} @ ${money(t.exitFill)} (${t.exitWhy ?? ""})` : " · holding"}`}</title>
-                  {t.entryFill != null ? <path d={tri(x(t.entryTs), y(t.entryFill), true)} fill="var(--color-up)" stroke="var(--color-bg)" strokeWidth="1" /> : null}
-                  {t.entryFill != null ? <text x={x(t.entryTs) + 7} y={y(t.entryFill) - 8} fontSize="9" fill="var(--color-up)">{t.leg} in</text> : null}
-                  {t.exitTs != null && t.exitFill != null ? (
-                    <>
-                      {t.entryFill != null ? <line x1={x(t.entryTs)} y1={y(t.entryFill)} x2={x(t.exitTs)} y2={y(t.exitFill)} stroke="var(--color-fg)" strokeOpacity="0.6" strokeWidth="1.5" /> : null}
-                      <path d={tri(x(t.exitTs), y(t.exitFill), false)} fill={t.exitPoint === "escape" ? "var(--color-warn)" : "var(--color-down)"} stroke="var(--color-bg)" strokeWidth="1" data-cycle-exit={t.exitPoint ?? ""} />
-                      <text x={x(t.exitTs) + 7} y={y(t.exitFill) + 14} fontSize="9" fill={t.exitPoint === "escape" ? "var(--color-warn)" : "var(--color-down)"}>{t.exitPoint === "escape" ? `${t.leg} escape` : `${t.leg} out`}</text>
-                    </>
-                  ) : null}
+              {cycleTrades.map((t) => {
+                // At the exact tick: time and LTP (the marker sits on the line); the fill (bid/ask) is in the title.
+                const ein = t.entryLtp ?? t.entryFill;
+                const eout = t.exitLtp ?? t.exitFill;
+                const inTag = t.entryPoint === "3" ? "3 in" : t.entryPoint ? `${t.entryPoint} in` : `${t.leg} in`;
+                const outTag = t.exitPoint === "2" ? "2 out" : t.exitPoint ? `${t.exitPoint} out` : `${t.leg} out`;
+                return (
+                  <g key={`cm${t.id}`} data-cycle-trade={t.ruleVer ?? ""}>
+                    <title>{`paper ${t.ruleVer ?? ""} ${t.kind} ${t.strike} · entry (point ${t.entryPoint ?? "?"}) ${clock(t.entryTs)} LTP ${money(t.entryLtp)} fill ${money(t.entryFill)}${t.exitTs ? ` · exit (point ${t.exitPoint ?? "?"}) ${clock(t.exitTs)} LTP ${money(t.exitLtp)} fill ${money(t.exitFill)} (${t.exitWhy ?? ""}) · real ₹${t.pnlReal?.toFixed(0) ?? "–"} · app ₹${t.pnlApp?.toFixed(0) ?? "–"}` : " · holding"}`}</title>
+                    {ein != null ? <path d={tri(x(t.entryTs), y(ein), true)} fill="var(--color-up)" stroke="var(--color-bg)" strokeWidth="1" data-cycle-entry={t.entryPoint ?? ""} /> : null}
+                    {ein != null && width >= 640 ? <text x={x(t.entryTs) + 7} y={y(ein) + 14} fontSize="9" fill="var(--color-up)">{inTag}</text> : null}
+                    {t.exitTs != null && eout != null ? (
+                      <>
+                        {ein != null ? <line x1={x(t.entryTs)} y1={y(ein)} x2={x(t.exitTs)} y2={y(eout)} stroke="var(--color-fg)" strokeOpacity="0.5" strokeWidth="1.2" strokeDasharray="3 3" /> : null}
+                        <path d={tri(x(t.exitTs), y(eout), false)} fill={t.exitPoint === "escape" || t.exitPoint === "stop" ? "var(--color-warn)" : "var(--color-down)"} stroke="var(--color-bg)" strokeWidth="1" data-cycle-exit={t.exitPoint ?? ""} />
+                        {width >= 640 ? <text x={x(t.exitTs) + 7} y={y(eout) - 8} fontSize="9" fill={t.exitPoint === "escape" || t.exitPoint === "stop" ? "var(--color-warn)" : "var(--color-down)"}>{outTag}</text> : null}
+                      </>
+                    ) : null}
+                  </g>
+                );
+              })}
+              {marks5.crosses.map((m) => (
+                <g key={m.key} data-cross-mark="1">
+                  <title>{m.title}</title>
+                  <path d={`M${x(m.t) - 4},${y(m.px) - 4} L${x(m.t) + 4},${y(m.px) + 4} M${x(m.t) - 4},${y(m.px) + 4} L${x(m.t) + 4},${y(m.px) - 4}`} stroke="var(--color-fg)" strokeWidth="1.8" />
+                </g>
+              ))}
+              {marks5.peaks.map((m) => (
+                <g key={m.key} data-peak-mark="1">
+                  <title>{m.title}</title>
+                  <line x1={x(m.t)} x2={x(m.t)} y1={y(m.top)} y2={y(m.bot)} stroke="var(--color-warn)" strokeOpacity="0.8" strokeWidth="1.2" />
+                  <circle cx={x(m.t)} cy={y(m.top)} r="3.5" fill="var(--color-warn)" />
+                  <circle cx={x(m.t)} cy={y(m.bot)} r="3.5" fill="var(--color-warn)" />
+                  <text x={x(m.t) - 9} y={y(m.top) + 3} fontSize="9" fontWeight="700" fill="var(--color-warn)" textAnchor="end">2</text>
+                  <text x={x(m.t) - 9} y={y(m.bot) + 3} fontSize="9" fontWeight="700" fill="var(--color-warn)" textAnchor="end">3</text>
+                  {m.label && angleText.has(m.key) ? <text x={x(m.t) + 5} y={y(m.top) - 6} fontSize="10" fill="var(--color-warn)" data-angle-label="1">{m.label}</text> : null}
                 </g>
               ))}
               {fills.map((f) => {
@@ -639,6 +723,14 @@ export function CircleChart() {
   );
 }
 
+/** "Weekly · exp 15 Dec" for NIFTY, "Monthly · exp 29 Dec" for stocks. */
+function expiryNote(symbol: string, expiry: string): string {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(expiry)) return "";
+  const [, m, d] = expiry.split("-").map(Number) as [number, number, number];
+  const mon = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][m - 1];
+  return `${symbol === "NIFTY" ? "Weekly" : "Monthly"} · exp ${d} ${mon}`;
+}
+
 function symbolLabel(s: string): string {
   return s === "NIFTY" ? "Nifty" : s === "BANKNIFTY" ? "Bank Nifty" : s === "BHARTIARTL" ? "Airtel" : s;
 }
@@ -714,8 +806,8 @@ function TradesByCircle(props: {
   );
 }
 
-type StrikeView = "desk" | "atm" | "lower" | "higher";
-const STRIKE_OFFSET: Record<Exclude<StrikeView, "desk">, number> = { atm: 0, lower: -1, higher: 1 };
+type StrikeView = "strategy" | "desk" | "atm" | "lower" | "higher";
+const STRIKE_OFFSET: Record<Exclude<StrikeView, "desk" | "strategy">, number> = { atm: 0, lower: -1, higher: 1 };
 
 function buildLines(steps: Step[], byId: Map<string, TapeLeg>, view: Win) {
   const { ce, pe, joins, marks } = atmLines(steps);
@@ -863,12 +955,12 @@ function Legend({ tune, frame, history, cut, server, breadth, skipped }: { tune?
   const exit = tune?.exit;
   return (
     <div className="flex flex-wrap gap-x-5 gap-y-1 text-xs text-muted">
-      <span><span className="text-up">━</span> ATM CE close · <span className="text-down">━</span> ATM PE close (thin: 1 s, when zoomed to 2 h or less)</span>
+      <span><span className="text-up">━</span> CE · <span className="text-down">━</span> PE of the strategy pair (NIFTY: weekly ATM by CE/PE parity; stocks: the ATM nearest the future) · 1-minute closes, thin 1 s when zoomed to 2 h or less, live end streamed</span>
       <span>
-        Cycle-speed (paper): <span className="text-fg">┆1</span> cross (buy the rising leg) · <span className="text-warn">┆2/3</span> max gap: expansion point (sell the held leg; stays flat until the next cross) · <span className="text-fg">┆4/1</span> next cross (sell, and the next 1) · @strike when the cycle runs on another strike than the lines · <span className="text-up">▲</span> entry · <span className="text-down">▼</span> exit · <span className="text-warn">▼ escape</span> quick escape (gap never opened) · v4 buys only after 3 dead bands with the future agreeing; chop/cost filters skip · solid band = cycle-speed holding (green CE, red PE) · hatched outline = desk replay holding · small cycle in grey
+        Cycle-speed v5 (paper): <span className="text-fg">×</span> live cross (point 1, where CE = PE) · <span className="text-warn">● 2</span> top leg and <span className="text-warn">● 3</span> bottom leg at the cycle's max expansion (confirmed live once the gap has shrunk by θ = 6 × the pair's live noise) · <span className="text-warn">∠°</span> angle of expansion (gap widening in % of premium per minute; 10 %/min = 45°; tap for slopes) · <span className="text-fg">┆4/1</span> next cross · <span className="text-up">▲ 3 in</span> buy the bottom leg at point 3 · <span className="text-down">▼ 2 out</span> sell it at the next cycle's point 2 (and buy that cycle's bottom leg) · ▼ flat at 15:15 · solid band = holding (green CE, red PE) · @strike when the cycle runs on another strike than the lines · small cycle in grey
       </span>
       <span>Wheel or pinch: zoom · drag: pan · drag the price or time axis: stretch · Reset</span>
-      <span>◯ circle: <span className="text-fg">bright</span> entered · <span className="text-warn">amber</span> confirmed, not taken · grey no entry</span>
+      <span>Old desk (off by default): ◯ circle <span className="text-fg">bright</span> entered · <span className="text-warn">amber</span> confirmed, not taken · grey no entry; hatched = its replay holds</span>
       <span>▲▼ paper buy / sell · <span className="text-warn">◆</span> Dhan fill (price, exchange time)</span>
       <span>Shaded: desk replay of these candles</span>
       {tune ? (

@@ -14,6 +14,7 @@ import { Route as CirclesRouteImport } from './routes/circles'
 import { Route as CyclesRouteImport } from './routes/cycles'
 import { Route as PositionsRouteImport } from './routes/positions'
 import { Route as SettingsRouteImport } from './routes/settings'
+import { Route as ApiLiveRouteImport } from './routes/api.live'
 
 const IndexRoute = IndexRouteImport.update({
   id: '/',
@@ -40,6 +41,11 @@ const SettingsRoute = SettingsRouteImport.update({
   path: '/settings',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ApiLiveRoute = ApiLiveRouteImport.update({
+  id: '/api/live',
+  path: '/api/live',
+  getParentRoute: () => rootRouteImport,
+} as any)
 
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
@@ -47,6 +53,7 @@ export interface FileRoutesByFullPath {
   '/cycles': typeof CyclesRoute
   '/positions': typeof PositionsRoute
   '/settings': typeof SettingsRoute
+  '/api/live': typeof ApiLiveRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
@@ -54,6 +61,7 @@ export interface FileRoutesByTo {
   '/cycles': typeof CyclesRoute
   '/positions': typeof PositionsRoute
   '/settings': typeof SettingsRoute
+  '/api/live': typeof ApiLiveRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
@@ -62,13 +70,22 @@ export interface FileRoutesById {
   '/cycles': typeof CyclesRoute
   '/positions': typeof PositionsRoute
   '/settings': typeof SettingsRoute
+  '/api/live': typeof ApiLiveRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
-  fullPaths: '/' | '/circles' | '/cycles' | '/positions' | '/settings'
+  fullPaths:
+    '/' | '/circles' | '/cycles' | '/positions' | '/settings' | '/api/live'
   fileRoutesByTo: FileRoutesByTo
-  to: '/' | '/circles' | '/cycles' | '/positions' | '/settings'
-  id: '__root__' | '/' | '/circles' | '/cycles' | '/positions' | '/settings'
+  to: '/' | '/circles' | '/cycles' | '/positions' | '/settings' | '/api/live'
+  id:
+    | '__root__'
+    | '/'
+    | '/circles'
+    | '/cycles'
+    | '/positions'
+    | '/settings'
+    | '/api/live'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
@@ -77,6 +94,7 @@ export interface RootRouteChildren {
   CyclesRoute: typeof CyclesRoute
   PositionsRoute: typeof PositionsRoute
   SettingsRoute: typeof SettingsRoute
+  ApiLiveRoute: typeof ApiLiveRoute
 }
 
 declare module '@tanstack/react-router' {
@@ -116,6 +134,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof SettingsRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/api/live': {
+      id: '/api/live'
+      path: '/api/live'
+      fullPath: '/api/live'
+      preLoaderRoute: typeof ApiLiveRouteImport
+      parentRoute: typeof rootRouteImport
+    }
   }
 }
 
@@ -125,6 +150,7 @@ const rootRouteChildren: RootRouteChildren = {
   CyclesRoute: CyclesRoute,
   PositionsRoute: PositionsRoute,
   SettingsRoute: SettingsRoute,
+  ApiLiveRoute: ApiLiveRoute,
 }
 export const routeTree = rootRouteImport
   ._addFileChildren(rootRouteChildren)

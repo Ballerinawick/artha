@@ -7,6 +7,7 @@ import { crossPnl, EMPTY_BOOK, type BookSnap, type CrossTrade, type CrossTune, t
 import { SERVER_CUT } from "./session-clock.ts";
 import { istClock } from "../market/hours.ts";
 import type { LegKind } from "./tick-history.ts";
+import { parityStrike } from "./cycle-speed.ts";
 
 const MINUTE = 60_000;
 const GAP_MS = 6 * 60 * 1000;
@@ -213,6 +214,42 @@ export function marketSteps(input: TapeLeg[], offset = 0, until = Number.POSITIV
       pe: closes.get(pair.pe.securityId)!.get(m) ?? null,
       anchor,
     });
+  }
+  return steps;
+}
+
+/**
+ * For drawing: the pair the paper strategy watches. NIFTY: the WEEKLY parity ATM (the strike with the smallest
+ * |CE − PE| of the weekly options, with the same hysteresis as cycle-speed's parityStrike), not the strike nearest the
+ * monthly future. One step per candle close, from the stored closes. Stocks keep the desk ATM (pass their desk steps).
+ */
+export function paritySteps(input: TapeLeg[], until = Number.POSITIVE_INFINITY): Step[] {
+  const legs = sorted(input);
+  const closes = new Map(legs.map((leg) => [leg.securityId, new Map(leg.minutes.map((row) => [row.t, row.close]))]));
+  const fut = legs.find((leg) => leg.kind === "FUT");
+  const byStrike = new Map<number, { ce?: TapeLeg; pe?: TapeLeg }>();
+  for (const leg of legs) {
+    if (leg.kind === "FUT") continue;
+    const slot = byStrike.get(leg.strike) ?? {};
+    const key = leg.kind === "CE" ? "ce" : "pe";
+    if (!slot[key] || slot[key]!.minutes.length < leg.minutes.length) slot[key] = leg;
+    byStrike.set(leg.strike, slot);
+  }
+  const pairs = [...byStrike.entries()].filter(([, s]) => s.ce && s.pe).map(([strike, s]) => ({ strike, ce: s.ce!, pe: s.pe! })).sort((a, b) => a.strike - b.strike);
+  const minutes = [...new Set(pairs.flatMap((p) => [...p.ce.minutes, ...p.pe.minutes].map((row) => row.t)))].sort((a, b) => a - b);
+  const last = new Map<string, number>();
+  const steps: Step[] = [];
+  let cur: number | null = null;
+  for (const m of minutes) {
+    if (m + MINUTE + 1000 > until) break;
+    for (const p of pairs) for (const leg of [p.ce, p.pe]) { const c = closes.get(leg.securityId)!.get(m); if (c != null && c > 0) last.set(leg.securityId, c); }
+    const priced = pairs.filter((p) => last.has(p.ce.securityId) && last.has(p.pe.securityId));
+    cur = parityStrike(priced.map((p) => ({ strike: p.strike, ce: last.get(p.ce.securityId)!, pe: last.get(p.pe.securityId)! })), cur);
+    const pair = pairs.find((p) => p.strike === cur);
+    if (!pair) continue;
+    const ce = closes.get(pair.ce.securityId)!.get(m) ?? null, pe = closes.get(pair.pe.securityId)!.get(m) ?? null;
+    if (ce == null || pe == null) continue;
+    steps.push({ t: m + MINUTE, strike: pair.strike, ceId: pair.ce.securityId, peId: pair.pe.securityId, ce, pe, anchor: priceAt(fut, m + MINUTE) ?? 0 });
   }
   return steps;
 }

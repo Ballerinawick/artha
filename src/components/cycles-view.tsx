@@ -100,6 +100,10 @@ export function CyclesPanel() {
                   <th className="p-2 text-right">Avg duration</th>
                   <th className="p-2 text-right">Avg speed ₹/s</th>
                   <th className="p-2 text-right">Entries / exits</th>
+                  <th className="p-2 text-right">Avg angle</th>
+                  <th className="p-2 text-right">Peaks</th>
+                  <th className="p-2 text-right">P3 in / P2 out</th>
+                  <th className="p-2 text-right">P2 real ₹</th>
                 </tr>
               </thead>
               <tbody>
@@ -115,6 +119,10 @@ export function CyclesPanel() {
                     <td className="p-2 text-right">{dur(s.avgDurationSec)}</td>
                     <td className="p-2 text-right">{f(s.avgGapSpeed, 3)}</td>
                     <td className="p-2 text-right">{s.entries} / {s.exits}</td>
+                    <td className="p-2 text-right">{s.avgRiseAngle == null ? "–" : `${Math.round(s.avgRiseAngle)}°`}</td>
+                    <td className="p-2 text-right">{s.peaks}</td>
+                    <td className="p-2 text-right">{s.entries3} / {s.exits2}</td>
+                    <td className={cn("p-2 text-right", s.pnl2Real > 0 ? "text-up" : s.pnl2Real < 0 ? "text-down" : "")}>{s.exits2 ? f(s.pnl2Real, 0) : "–"}</td>
                   </tr>
                 ))}
               </tbody>
@@ -122,8 +130,37 @@ export function CyclesPanel() {
           </div>
           <p className="text-xs text-muted">
             A cycle runs from one circle to the next. Gap = top leg − bottom leg of the cycle, per share; gap % = max gap as % of the average CE/PE premium at the max; speed = (max gap − gap at the circle) ÷ seconds to
-            the max. Small = lasted under 180 s with a max gap under 2 round-trip costs (the memory filter&apos;s test). Averages count finished cycles. This is recorded data only: it changes no trading rule.
+            the max. Small = lasted under 180 s with a max gap under 2 round-trip costs (the memory filter&apos;s test). Averages count finished cycles. Angle (v5, information only) = how steeply the gap widened from the cross to the peak, in % of the premium per minute (10 %/min = 45°), so it does not depend on chart zoom. P3 in / P2 out = the v5 paper buys at point 3 and sells at point 2 in these cycles; P2 real ₹ = the real P&L (bid/ask fills and charges) of those sells. This is recorded data only: it changes no trading rule.
           </p>
+        </section>
+      )}
+      {data && data.perDay.length > 0 && (
+        <section className="space-y-2" data-testid="cycles-per-day">
+          <h2 className="text-sm font-medium">Per day (all instruments)</h2>
+          <div className="overflow-x-auto rounded-lg shadow-[var(--shadow-border)]">
+            <table className="w-full min-w-[640px] text-xs">
+              <thead className="text-left text-muted">
+                <tr className="border-b border-border">
+                  <th className="p-2">Day</th><th className="p-2 text-right">Cycles</th><th className="p-2 text-right">Peaks</th><th className="p-2 text-right">Avg angle</th>
+                  <th className="p-2 text-right">Avg gap ₹</th><th className="p-2 text-right">Avg gap %</th><th className="p-2 text-right">P3 in / P2 out</th><th className="p-2 text-right">P2 real ₹</th>
+                </tr>
+              </thead>
+              <tbody>
+                {data.perDay.map((d) => (
+                  <tr key={d.day} onClick={() => setDay(d.day)} className={cn("cursor-pointer border-b border-border tabular-nums hover:bg-surface-2", d.day === day && "bg-surface-2")}>
+                    <td className="p-2">{d.day}</td>
+                    <td className="p-2 text-right">{d.cycles}</td>
+                    <td className="p-2 text-right">{d.peaks}</td>
+                    <td className="p-2 text-right">{d.avgAngle == null ? "–" : `${Math.round(d.avgAngle)}°`}</td>
+                    <td className="p-2 text-right">{d.avgGap == null ? "–" : f(d.avgGap)}</td>
+                    <td className="p-2 text-right">{d.avgGapPct == null ? "–" : `${f(d.avgGapPct)}%`}</td>
+                    <td className="p-2 text-right">{d.entries3} / {d.exits2}</td>
+                    <td className={cn("p-2 text-right", d.pnl2Real > 0 ? "text-up" : d.pnl2Real < 0 ? "text-down" : "")}>{d.exits2 ? f(d.pnl2Real, 0) : "–"}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         </section>
       )}
       {data && rows.length > 0 && (
@@ -136,6 +173,8 @@ export function CyclesPanel() {
                   <th className="p-2">#</th><th className="p-2">Start</th><th className="p-2">End</th><th className="p-2 text-right">Duration</th>
                   <th className="p-2 text-right">Strike</th><th className="p-2">Top</th>
                   <th className="p-2 text-right">Max gap ₹</th><th className="p-2 text-right">Max gap %</th><th className="p-2 text-right">Speed ₹/s</th>
+                  <th className="p-2 text-right">To peak</th><th className="p-2 text-right">Angle</th><th className="p-2 text-right">Close ₹/s</th>
+                  <th className="p-2">P3 entry</th><th className="p-2">P2 exit</th>
                   <th className="p-2">Flags</th><th className="p-2 text-right">Entries / exits</th>
                 </tr>
               </thead>
@@ -164,12 +203,24 @@ function CycleRow({ c, no, open, toggle }: { c: CycleRec; no: number; open: bool
         <td className="p-2 text-right">{f(c.maxGap)}</td>
         <td className="p-2 text-right">{f(c.maxGapPct)}%</td>
         <td className="p-2 text-right">{f(c.gapSpeed, 3)}</td>
+        <td className="p-2 text-right">{c.p23PeakTs != null ? dur(c.tMaxSec) : "–"}</td>
+        <td className="p-2 text-right">{c.v5?.riseAngleDeg != null ? `${Math.round(c.v5.riseAngleDeg)}°` : "–"}</td>
+        <td className="p-2 text-right">{c.v5?.closeRate != null ? f(c.v5.closeRate, 3) : "–"}</td>
+        <td className="p-2">{c.v5?.entry3Ts != null ? <span className="text-up">{c.v5.entry3Kind} {clock(c.v5.entry3Ts)} @ {c.v5.entry3Px?.toFixed(2)}</span> : "–"}</td>
+        <td className="p-2">{c.v5?.exit2Ts != null ? <span>{c.v5.exit2Kind} {clock(c.v5.exit2Ts)} @ {c.v5.exit2Px?.toFixed(2)} <span className={(c.v5.exit2PnlReal ?? 0) >= 0 ? "text-up" : "text-down"}>₹{c.v5.exit2PnlReal?.toFixed(0)}</span></span> : "–"}</td>
         <td className="p-2 text-muted">{flags.join(" · ")}</td>
         <td className="p-2 text-right">{c.nEntries} / {c.nExits}</td>
       </tr>
       {open && (
         <tr className="border-b border-border bg-bg">
-          <td colSpan={11} className="p-2">
+          <td colSpan={16} className="p-2">
+            {c.v5 ? (
+              <p className="mb-1 tabular-nums text-muted">
+                Cross @ {c.v5.crossPx.toFixed(2)} · peak {clock(c.p23PeakTs ?? null)} (confirmed {clock(c.p23Ts ?? null)}, θ ₹{c.v5.theta?.toFixed(2) ?? "–"}) · top {c.v5.peakTopPx?.toFixed(2) ?? "–"} / bottom {c.v5.peakBotPx?.toFixed(2) ?? "–"} ·
+                rise {c.v5.riseAngleDeg != null ? `${c.v5.riseAngleDeg.toFixed(0)}°` : "–"} (gap ₹{c.v5.gapRate?.toFixed(3) ?? "–"}/s) · top leg {c.v5.topSlope?.toFixed(3) ?? "–"} ₹/s ({c.v5.topSlopePctMin?.toFixed(1) ?? "–"} %/min) · bottom leg {c.v5.botSlope?.toFixed(3) ?? "–"} ₹/s ({c.v5.botSlopePctMin?.toFixed(1) ?? "–"} %/min) ·
+                closing ₹{c.v5.closeRate?.toFixed(3) ?? "–"}/s ({c.v5.closeAngleDeg != null ? `${c.v5.closeAngleDeg.toFixed(0)}°` : "–"})
+              </p>
+            ) : null}
             {c.events.length === 0 ? (
               <span className="text-muted">No entry in this cycle{c.skipped ? ` (${c.skipped})` : ""}.</span>
             ) : (

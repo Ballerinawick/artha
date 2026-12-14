@@ -11,6 +11,50 @@ export function strikeAt(steps: Step[], t: number): number | null {
   return s;
 }
 
+const r2 = (v: number | null | undefined, d = 2) => (v == null ? "–" : v.toFixed(d));
+
+/** Short angle label of a cycle at its peak ("∠32°", or "₹0.8/s" when no angle). Null without a confirmed peak. */
+export function angleLabel(c: CycleMark): string | null {
+  const v = c.v5;
+  if (!v || c.p23PeakTs == null) return null;
+  if (v.riseAngleDeg != null) return `∠${Math.round(v.riseAngleDeg)}°`;
+  if (v.gapRate != null) return `₹${v.gapRate.toFixed(2)}/s`;
+  return null;
+}
+
+/** Full details of a cycle's expansion (tap / hover). */
+export function shapeTitle(c: CycleMark): string {
+  const v = c.v5;
+  const head = `cycle ${c.no ?? ""} · ${c.strike || ""} ${c.topKind} on top · max gap ₹${c.maxGap.toFixed(2)} (${c.maxGapPct.toFixed(1)}%)`;
+  if (!v) return head;
+  return [
+    head,
+    `peak ${c.p23PeakTs ? clock(c.p23PeakTs) : "–"} (confirmed ${c.p23Ts ? clock(c.p23Ts) : "–"}, θ ₹${r2(v.theta)}) · ${r2(c.tMaxSec ?? null, 0)} s from the cross`,
+    `rise ∠${r2(v.riseAngleDeg, 0)}° · gap widening ₹${r2(v.gapRate)}/s`,
+    `top leg ${r2(v.topSlope)} ₹/s (${r2(v.topSlopePctMin, 1)} %/min) · bottom leg ${r2(v.botSlope)} ₹/s (${r2(v.botSlopePctMin, 1)} %/min)`,
+    `closing ₹${r2(v.closeRate)}/s (∠${r2(v.closeAngleDeg, 0)}°)`,
+    v.entry3Ts ? `point 3 entry ${v.entry3Kind} ${clock(v.entry3Ts)} @ ${r2(v.entry3Px)} (fill ${r2(v.entry3Fill)})` : c.skipped ? `no entry: ${c.skipped}` : "",
+    v.exit2Ts ? `point 2 exit ${v.exit2Kind} ${clock(v.exit2Ts)} @ ${r2(v.exit2Px)} · real ₹${r2(v.exit2PnlReal, 0)} · app ₹${r2(v.exit2PnlApp, 0)}` : "",
+    "angle: gap widening in % of the premium at the cross per minute; 10 %/min = 45°",
+  ].filter(Boolean).join("\n");
+}
+
+/** v5 marks of each cycle in view: the cross (×, at the price where CE = PE), point 2 on the top leg and point 3 on the
+ *  bottom leg at the peak, and the angle label there. Older rows without prices give none. */
+export function v5Marks(cycles: CycleMark[], view: { t0: number; t1: number }) {
+  const inView = (t: number) => t >= view.t0 && t <= view.t1;
+  const crosses: { key: string; t: number; px: number; title: string }[] = [];
+  const peaks: { key: string; t: number; top: number; bot: number; label: string | null; title: string }[] = [];
+  for (const c of cycles) {
+    const v = c.v5;
+    if (!v) continue;
+    if (inView(c.startTs) && v.crossPx > 0) crosses.push({ key: `${c.id}|x`, t: c.startTs, px: v.crossPx, title: `cross (point 1) ${clock(c.startTs)} @ ${v.crossPx.toFixed(2)} · ${c.strike} · ${c.topKind} goes on top` });
+    if (c.p23PeakTs != null && inView(c.p23PeakTs) && v.peakTopPx != null && v.peakBotPx != null)
+      peaks.push({ key: `${c.id}|p`, t: c.p23PeakTs, top: v.peakTopPx, bot: v.peakBotPx, label: angleLabel(c), title: shapeTitle(c) });
+  }
+  return { crosses, peaks };
+}
+
 /** Labels of the cycle-speed points: "1" at a cross, "2/3" at the confirmed max gap (its peak), "4/1" where one cycle's
  *  point 4 is the next one's point 1, "4" where a cycle ends without a new one at that moment. Exported for tests. */
 export function cyclePoints(cycles: CycleMark[], view: { t0: number; t1: number }, lineStrike: (t: number) => number | null) {

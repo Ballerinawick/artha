@@ -37,6 +37,8 @@ import { parseFeed, type FeedTick } from "./ticks";
 import { breadthConfig, breadthGate } from "./breadth";
 // Paper-only cycle strategy: reads prices, never orders (see cycle-speed.server.ts).
 import { cycleSpeedQuote, cycleSpeedStep, loadNiftyWeeklyChain } from "./cycle-speed.server";
+// Live chart stream (/api/live): one map write per tick, read by the SSE route. Never affects the desk.
+import { liveTick } from "./live-bus";
 import { chainFromLegs, niftyWindow, parityCentre, parityCheckLine, parityForward } from "./cycle-speed";
 import { observeOrders, recordTick } from "./tick-history.server";
 import { feedMessages, type ChainStrike } from "./tick-history";
@@ -748,6 +750,11 @@ function onTicks(ticks: FeedTick[], runs: Run[], env: DhanEnv) {
         cycleSpeedQuote(leg.contract.securityId, tick.bid, tick.ask, ts);
       } catch {
         // paper-only side strategy; never affects the desk
+      }
+      try {
+        liveTick(run.symbol, leg.contract.securityId, leg.kind, leg.strike, tick.ltp, tick.bid, tick.ask, Date.now());
+      } catch {
+        // chart stream only
       }
     }
     const watch = breadthById.get(tick.securityId);

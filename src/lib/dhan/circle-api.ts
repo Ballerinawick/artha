@@ -20,6 +20,8 @@ export type CircleDay = {
   fills: LiveFill[];
   lot: number;
   expiry: string;
+  /** The option expiry the desk runs for this symbol now (NIFTY: the nearest weekly); "" when the desk is not in this process. */
+  optionExpiry: string;
   tune: CrossTune;
   frame: CrossFrame;
   /** Entry window and square-off (ARTHA_NO_ENTRY_BEFORE / ARTHA_FLAT_AT). */
@@ -202,6 +204,14 @@ export const loadCircleDay = createServerFn({ method: "POST" })
     if (data.days && !days.includes(data.day)) days = [data.day, ...days];
     const { deskCut } = await import("./session-clock");
     const cut = deskCut();
+    let optionExpiry = "";
+    try {
+      const { deskSnapshot } = await import("./watcher.server");
+      const snap = deskSnapshot();
+      optionExpiry = String((data.symbol === "NIFTY" ? snap.expiry : snap.stocks?.[data.symbol]?.expiry) ?? "");
+    } catch {
+      /* desk not running in this process */
+    }
     let replay: CircleDay["replay"] = null;
     try {
       // The dyn exit's profit lock depends on the lot (costs per unit), so the replay uses the desk's
@@ -232,6 +242,7 @@ export const loadCircleDay = createServerFn({ method: "POST" })
       fills,
       lot,
       expiry,
+      optionExpiry,
       tune: crossTune(),
       frame: crossFrame(),
       cut,
