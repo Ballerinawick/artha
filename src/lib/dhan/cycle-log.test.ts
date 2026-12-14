@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { CycleEngine, V3_PARAMS, type LegQuote, type Obs } from "./cycle-speed.ts";
-import { CycleTracker, cycleRowOf, isSmall, summarizeDays, type CycleRec } from "./cycle-log.ts";
+import { CycleTracker, V5_COLS, cycleRowOf, isSmall, summarizeDays, v5ColType, type CycleRec } from "./cycle-log.ts";
 
 const T0 = Date.UTC(2026, 11, 8, 4, 30); // 10:00 IST
 const minOf = (t: number) => Math.floor(t / 60_000 + 330) % 1440;
@@ -95,12 +95,15 @@ test("day summary: count, small count, average and max gap (₹ and %), average 
 test("row for the table has one value per column and a JSON events array", () => {
   const { recs } = run(FULL);
   const row = cycleRowOf(recs[0]!);
-  assert.equal(row.length, 35);
+  assert.equal(row.length, 35 + V5_COLS.length);
   assert.ok(Array.isArray(JSON.parse(row[23] as string)));
-  // the insert names one column per value (plus cycle_no) and one placeholder per value
+  // the insert names the 35 fixed columns, then the v5 columns (placeholders $36..), then cycle_no
   const sql = readFileSync(new URL("./cycle-log.server.ts", import.meta.url), "utf8");
   const cols = sql.slice(sql.indexOf("insert into cycle_log (") + 23, sql.indexOf(")", sql.indexOf("insert into cycle_log ("))).split(",").map((c) => c.trim());
-  assert.equal(cols.length, row.length + 1);
+  assert.equal(cols.length, 35 + 1 + 1); // 35 names + "${V5_LIST}" + cycle_no
   assert.equal(cols.at(-1), "cycle_no");
-  assert.ok(sql.includes("$" + row.length + ",") && !sql.includes("$" + (row.length + 1) + ","));
+  assert.ok(sql.includes("$35,${V5_PH},") && sql.includes("$${36 + i}"));
+  // every v5 column exists in the schema with the type the row carries
+  const schema = readFileSync(new URL("../nifty-db.server.ts", import.meta.url), "utf8");
+  for (const [c] of V5_COLS) assert.ok(schema.includes(`alter table cycle_log add column if not exists ${c} ${v5ColType(c)};`), c);
 });

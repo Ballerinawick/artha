@@ -11,7 +11,12 @@
  *   small     = the engine's rule: lasted < 180 s AND max gap % < the small floor (0.5 × median history)
  *   prev gap  = the previous cycle's max gap % and duration; pctile = this max gap's percentile in the history
  */
-import { CYCLE_TUNE, RULE_VER, costPerShare, smallFloorPct, type CycleEngine, type CycleTrade, type LegQuote, type Obs } from "./cycle-speed.ts";
+import { CYCLE_TUNE, RULE_VER, costPerShare, smallFloorPct, type Cycle, type CycleTrade, type DayProfile, type LegQuote, type Obs } from "./cycle-speed.ts";
+import type { CycleShape, V5Info } from "./cycle-v5.ts";
+
+/** What the tracker reads from an engine (CycleEngine v3/v4 or V5Engine). */
+export type EngineLike = { symbol: string; lot: number; cyc: Cycle | null; trades: CycleTrade[]; hist: number[]; profile: DayProfile; ruleVer?: string };
+type AnyCycle = Cycle & { shape?: CycleShape; v5?: V5Info };
 
 export type CycleEvent = {
   tradeId: string;
@@ -74,10 +79,47 @@ export type CycleRec = {
   prevDurSec?: number | null;
   gapPctile?: number | null;
   ruleVer?: string | null;
+  /** v5 (null on older rules): prices at the cross and at the peak, the angle of expansion and the point 3 / point 2 actions. */
+  v5?: CycleV5 | null;
 };
 
+/** Per cycle v5 record: shape (angle of expansion, information only) and the paper actions taken in this cycle. */
+export type CycleV5 = {
+  crossPx: number; peakTopPx: number | null; peakBotPx: number | null;
+  topSlope: number | null; botSlope: number | null; topSlopePctMin: number | null; botSlopePctMin: number | null;
+  gapRate: number | null; riseAngleDeg: number | null; closeRate: number | null; closeAngleDeg: number | null; theta: number | null;
+  entry3Ts: number | null; entry3Kind: string | null; entry3Px: number | null; entry3Fill: number | null;
+  exit2Ts: number | null; exit2Kind: string | null; exit2Px: number | null; exit2Fill: number | null; exit2PnlReal: number | null; exit2PnlApp: number | null;
+};
+
+export function v5Of(cy: AnyCycle): CycleV5 | null {
+  if (!cy.shape || !cy.v5) return null;
+  const s = cy.shape, v = cy.v5;
+  return {
+    crossPx: s.mid0, peakTopPx: cy.p23Ts != null ? s.topPeak : null, peakBotPx: cy.p23Ts != null ? s.botPeak : null,
+    topSlope: s.topSlope, botSlope: s.botSlope, topSlopePctMin: s.topSlopePctMin, botSlopePctMin: s.botSlopePctMin,
+    gapRate: s.gapRate, riseAngleDeg: s.riseAngleDeg, closeRate: s.closeRate, closeAngleDeg: s.closeAngleDeg, theta: v.theta,
+    entry3Ts: v.entry?.ts ?? null, entry3Kind: v.entry?.kind ?? null, entry3Px: v.entry?.ltp ?? null, entry3Fill: v.entry?.fill ?? null,
+    exit2Ts: v.exit?.ts ?? null, exit2Kind: v.exit?.kind ?? null, exit2Px: v.exit?.ltp ?? null, exit2Fill: v.exit?.fill ?? null,
+    exit2PnlReal: v.exit?.pnlReal ?? null, exit2PnlApp: v.exit?.pnlApp ?? null,
+  };
+}
+
+/** cycle_log v5 columns and their CycleV5 field, in insert order (after the 35 older columns). */
+export const V5_COLS: [string, keyof CycleV5][] = [
+  ["cross_px", "crossPx"], ["peak_top_px", "peakTopPx"], ["peak_bot_px", "peakBotPx"],
+  ["top_slope", "topSlope"], ["bot_slope", "botSlope"], ["top_slope_pct_min", "topSlopePctMin"], ["bot_slope_pct_min", "botSlopePctMin"],
+  ["gap_rate", "gapRate"], ["rise_angle_deg", "riseAngleDeg"], ["close_rate", "closeRate"], ["close_angle_deg", "closeAngleDeg"], ["theta", "theta"],
+  ["entry3_ts", "entry3Ts"], ["entry3_kind", "entry3Kind"], ["entry3_px", "entry3Px"], ["entry3_fill", "entry3Fill"],
+  ["exit2_ts", "exit2Ts"], ["exit2_kind", "exit2Kind"], ["exit2_px", "exit2Px"], ["exit2_fill", "exit2Fill"], ["exit2_pnl_real", "exit2PnlReal"], ["exit2_pnl_app", "exit2PnlApp"],
+];
+/** SQL type of each v5 column (schema in nifty-db.server.ts must match). */
+export function v5ColType(col: string): string {
+  return col.endsWith("_kind") ? "text" : col.endsWith("_ts") ? "bigint" : "double precision";
+}
+
 type Cur = {
-  ref: NonNullable<CycleEngine["cyc"]>;
+  ref: AnyCycle;
   startTs: number; strike: number; topKind: "CE" | "PE";
   lastMid: number;
   sig: string;
@@ -110,7 +152,7 @@ export class CycleTracker {
   constructor(symbol: string, lot: number) { this.symbol = symbol; this.lot = lot; }
 
   /** Returns the records that changed on this step (a finished cycle, and/or the running one). */
-  observe(eng: CycleEngine, o: Obs, priceOf: (id: string) => LegQuote | undefined, ctx: { day: string; expiry: string }): CycleRec[] {
+  observe(eng: EngineLike, o: Obs, priceOf: (id: string) => LegQuote | undefined, ctx: { day: string; expiry: string }): CycleRec[] {
     const out: CycleRec[] = [];
     const cy = eng.cyc;
     const prev = this.cur;
@@ -134,7 +176,8 @@ export class CycleTracker {
     const ce = priceOf(cy.ceId)?.ltp ?? 0, pe = priceOf(cy.peId)?.ltp ?? 0;
     if (ce > 0 && pe > 0) c.lastMid = (ce + pe) / 2;
     const trades = eng.trades.filter((t) => t.circleTs === c.startTs);
-    const sig = `${cy.maxGap.toFixed(3)}|${cy.p23Ts ?? ""}|${cy.skipped ?? ""}|${trades.map((t) => `${t.id}:${t.status}`).join(",")}`;
+    const v = (cy as AnyCycle).v5;
+    const sig = `${cy.maxGap.toFixed(3)}|${cy.p23Ts ?? ""}|${cy.skipped ?? ""}|${trades.map((t) => `${t.id}:${t.status}`).join(",")}|${v?.entry?.tradeId ?? ""}|${v?.exit?.tradeId ?? ""}`;
     if (sig !== c.sig) {
       c.sig = sig;
       out.push(this.record(c, eng, null, null, ctx, o.t));
@@ -142,11 +185,11 @@ export class CycleTracker {
     return out;
   }
 
-  private record(c: Cur, eng: CycleEngine, endTs: number | null, endReason: string | null, ctx: { day: string; expiry: string }, now: number): CycleRec {
+  private record(c: Cur, eng: EngineLike, endTs: number | null, endReason: string | null, ctx: { day: string; expiry: string }, now: number): CycleRec {
     const cy = c.ref;
     const end = endTs ?? now;
     const durationSec = Math.max(0, (end - c.startTs) / 1000);
-    const tMaxSec = Math.max(0, (cy.tMax - c.startTs) / 1000);
+    const tMaxSec = Math.max(0, ((cy.p23PeakTs ?? cy.tMax) - c.startTs) / 1000);
     const mid = cy.midAtMax > 0 ? cy.midAtMax : c.lastMid;
     const maxGapPct = mid > 0 ? (100 * cy.maxGap) / mid : 0;
     const maxGapCost = mid > 0 ? cy.maxGap / costPerShare(mid, this.lot) : 0;
@@ -164,7 +207,8 @@ export class CycleTracker {
       events, nEntries: events.length, nExits: events.filter((e) => e.exitTs != null).length,
       holdSec: events.reduce((s, e) => s + e.holdSec, 0),
       p23Ts: cy.p23Ts, p23PeakTs: cy.p23PeakTs, p23Gap: cy.p23Gap, p4Ts: endReason === "point-4" ? endTs : null,
-      prevGapPct: cy.prevGapPct, prevDurSec: cy.prevDurSec, gapPctile: cy.gapPctile, ruleVer: RULE_VER,
+      prevGapPct: cy.prevGapPct, prevDurSec: cy.prevDurSec, gapPctile: cy.gapPctile, ruleVer: eng.ruleVer ?? RULE_VER,
+      v5: v5Of(cy),
     };
   }
 }
@@ -180,6 +224,7 @@ export function cycleRowOf(r: CycleRec): unknown[] {
     r.gap0, r.maxGap, r.maxGapPct, r.tMaxSec, r.gapSpeed, r.maxGapCost, r.small, r.skipped, r.skippedSmall, r.decided,
     r.dte, r.dayType, JSON.stringify(r.events), r.nEntries, r.nExits, r.holdSec,
     r.p23Ts ?? null, r.p23PeakTs ?? null, r.p23Gap ?? null, r.p4Ts ?? null, r.prevGapPct ?? null, r.prevDurSec ?? null, r.gapPctile ?? null, r.ruleVer ?? null,
+    ...V5_COLS.map(([, k]) => r.v5?.[k] ?? null),
   ];
 }
 
@@ -199,9 +244,30 @@ export type DaySummary = {
   maxGapPct: number;
   avgDurationSec: number;
   avgGapSpeed: number;
+  /** v5: average rise angle (°) and gap widening rate (₹/s) of the cycles that reached a confirmed peak; v5 paper entries
+   *  at point 3, exits at point 2 and the real P&L of those exits (null when no v5 cycle that day). */
+  avgRiseAngle: number | null;
+  avgGapRate: number | null;
+  peaks: number;
+  entries3: number;
+  exits2: number;
+  pnl2Real: number;
 };
 
-type Sum = Pick<CycleRec, "symbol" | "day" | "status" | "small" | "skippedSmall" | "nEntries" | "nExits" | "maxGap" | "maxGapPct" | "durationSec" | "gapSpeed">;
+type Sum = Pick<CycleRec, "symbol" | "day" | "status" | "small" | "skippedSmall" | "nEntries" | "nExits" | "maxGap" | "maxGapPct" | "durationSec" | "gapSpeed"> & { v5?: CycleV5 | null; p23Ts?: number | null };
+
+function v5Sum(rs: readonly Sum[]) {
+  const peaked = rs.filter((r) => r.v5 && r.v5.riseAngleDeg != null);
+  const avgN = (xs: number[]) => (xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : null);
+  return {
+    avgRiseAngle: avgN(peaked.map((r) => r.v5!.riseAngleDeg!)),
+    avgGapRate: avgN(peaked.map((r) => r.v5!.gapRate ?? 0)),
+    peaks: rs.filter((r) => r.p23Ts != null).length,
+    entries3: rs.filter((r) => r.v5?.entry3Ts != null).length,
+    exits2: rs.filter((r) => r.v5?.exit2Ts != null).length,
+    pnl2Real: rs.reduce((s, r) => s + (r.v5?.exit2PnlReal ?? 0), 0),
+  };
+}
 
 /** Per instrument and day: counts, average and max gap (₹ and %), average duration. */
 export function summarizeDays(recs: readonly Sum[]): DaySummary[] {
@@ -223,6 +289,7 @@ export function summarizeDays(recs: readonly Sum[]): DaySummary[] {
         avgGap: avg(base.map((r) => r.maxGap)), maxGap: Math.max(0, ...base.map((r) => r.maxGap)),
         avgGapPct: avg(base.map((r) => r.maxGapPct)), maxGapPct: Math.max(0, ...base.map((r) => r.maxGapPct)),
         avgDurationSec: avg(base.map((r) => r.durationSec)), avgGapSpeed: avg(base.map((r) => r.gapSpeed)),
+        ...v5Sum(rs),
       };
     })
     .sort((a, b) => (a.day === b.day ? (a.symbol === "NIFTY" ? -1 : b.symbol === "NIFTY" ? 1 : a.symbol.localeCompare(b.symbol)) : b.day.localeCompare(a.day)));

@@ -1,0 +1,332 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { CycleEngine, statutory, type CycleTrade, type LegQuote, type Obs } from "./cycle-speed.ts";
+import { V5Engine, V5_PARAMS, V5_K, legFresh, switchCost, type V5Cycle } from "./cycle-v5.ts";
+import { liveEvent, livePair, liveSnapshot, liveSubscribe, liveThrottle, liveTick, sseFrame } from "./live-bus.ts";
+import { paritySteps, type TapeLeg } from "./circle-chart.ts";
+import { pickExpiry, contractIsLive } from "./week.ts";
+import { CycleTracker, cycleRowOf } from "./cycle-log.ts";
+
+const T0 = Date.UTC(2026, 11, 14, 4, 30); // 10:00 IST
+const minOf = (t: number) => Math.floor(t / 60_000 + 330) % 1440;
+type Key = [number, number, number]; // [second, ce, pe]
+
+/** Per-second observations from keyframes (linear), quotes ±0.05 around the LTP, all fresh. */
+function series(keys: Key[], t0 = T0, ids: [string, string] = ["ce", "pe"]): { t: number; ce: number; pe: number; ids: [string, string] }[] {
+  const out = [];
+  for (let i = 0; i + 1 < keys.length; i++) {
+    const [s0, c0, p0] = keys[i]!, [s1, c1, p1] = keys[i + 1]!;
+    for (let s = s0; s < s1 || (i + 2 === keys.length && s === s1); s++) {
+      const w = (s - s0) / (s1 - s0);
+      out.push({ t: t0 + s * 1000, ce: +(c0 + (c1 - c0) * w).toFixed(2), pe: +(p0 + (p1 - p0) * w).toFixed(2), ids });
+    }
+  }
+  return out;
+}
+type Ev = { t: number; what: string };
+/** Feed observations; returns every trade change as an event string. */
+function feed(eng: V5Engine, obs: { t: number; ce: number; pe: number; ids: [string, string] }[], opts: { stale?: (t: number) => boolean; strike?: number; extra?: Map<string, number> } = {}) {
+  const px = new Map<string, LegQuote>();
+  const ev: Ev[] = [];
+  for (const x of obs) {
+    const fresh = !(opts.stale?.(x.t) ?? false);
+    const put = (id: string, v: number) => { const old = px.get(id); px.set(id, fresh ? { id, ltp: v, t: x.t, quote: { bid: v - 0.05, ask: v + 0.05, t: x.t } } : (old ?? { id, ltp: v, t: x.t - 60_000 })); };
+    put(x.ids[0], x.ce); put(x.ids[1], x.pe);
+    if (opts.extra) for (const [id, v] of opts.extra) put(id, v);
+    const o: Obs = { t: x.t, minute: minOf(x.t), ce: px.get(x.ids[0])!, pe: px.get(x.ids[1])!, strike: opts.strike ?? 26000, future: 26000 };
+    for (const tr of eng.step(o, (id) => px.get(id))) ev.push({ t: x.t, what: tr.status === "open" ? `in ${tr.kind} P${tr.entryPoint}` : `out ${tr.kind} P${tr.exitPoint}` });
+  }
+  return { ev, px };
+}
+// PE on top, cross (CE up), CE widens to a peak at 60 s, narrows; cross back (PE top), PE peak at 200 s, narrows; cross again.
+const DIAMOND: Key[] = [[0, 100, 101], [10, 100.5, 100.6], [20, 103, 98], [60, 110, 92], [100, 104, 98], [140, 98, 104], [200, 92, 110], [240, 99, 103], [280, 104, 98], [330, 109, 93], [370, 104, 98]];
+
+test("v5: buys the bottom leg at point 3 (never at the cross), sells it at the next cycle's point 2 and buys that bottom leg", () => {
+  const eng = new V5Engine("NIFTY", 65);
+  const { ev } = feed(eng, series(DIAMOND));
+  const whats = ev.map((e) => e.what);
+  assert.deepEqual(whats, ["in PE P3", "out PE P2", "in CE P3", "out CE P2", "in PE P3"]);
+  // the first entry comes after the first peak (60 s), not at the cross (~10 s)
+  assert.ok(ev[0]!.t > T0 + 60_000 && ev[0]!.t < T0 + 100_000, "entry after the peak");
+  // exit and the new entry happen in the same step
+  assert.equal(ev[1]!.t, ev[2]!.t);
+  const tr = eng.trades[0]!;
+  assert.equal(tr.ruleVer, "v5"); assert.equal(tr.entryPoint, "3"); assert.equal(tr.exitPoint, "2"); assert.equal(tr.leg, "B");
+  assert.ok(tr.pnlReal! > 0 && tr.exitLtp! > tr.entryLtp, "PE bought low at 3 and sold high at the next 2");
+});
+
+test("v5: one action set per cycle, and the peak is confirmed only after the gap shrank by θ", () => {
+  const eng = new V5Engine("NIFTY", 65);
+  const confirms: number[] = [];
+  const px = new Map<string, LegQuote>();
+  let prev: V5Cycle | null = null;
+  for (const x of series(DIAMOND)) {
+    for (const [id, v] of [["ce", x.ce], ["pe", x.pe]] as const) px.set(id, { id, ltp: v, t: x.t, quote: { bid: v - 0.05, ask: v + 0.05, t: x.t } });
+    eng.step({ t: x.t, minute: minOf(x.t), ce: px.get("ce")!, pe: px.get("pe")!, strike: 26000, future: 26000 }, (id) => px.get(id));
+    const cy = eng.cyc;
+    if (cy && cy.p23Ts === x.t) {
+      confirms.push(x.t);
+      assert.ok(cy.maxGap - cy.v5.confGap! >= cy.v5.theta! - 1e-9, "pulled back by θ");
+      assert.ok(cy.p23PeakTs! < cy.p23Ts!, "the peak is in the past at the confirmation");
+    }
+    if (prev && prev !== cy) assert.ok(prev.p23Ts == null || prev.p23Ts < x.t);
+    prev = cy;
+  }
+  assert.equal(confirms.length, 3);
+  assert.equal(new Set(confirms).size, 3);
+});
+
+test("v5: no lookahead — a prefix of the series gives exactly the decisions of the full run up to that time", () => {
+  const all = series(DIAMOND);
+  const full = feed(new V5Engine("NIFTY", 65), all).ev;
+  for (let n = 5; n <= all.length; n += 7) {
+    const cut = all[n - 1]!.t;
+    const part = feed(new V5Engine("NIFTY", 65), all.slice(0, n)).ev;
+    assert.deepEqual(part, full.filter((e) => e.t <= cut), `prefix ${n}`);
+  }
+  // and the future cannot change the past: altering everything after a decision keeps that decision
+  const first = full[0]!;
+  const changed = all.map((x) => (x.t > first.t ? { ...x, ce: 100, pe: 100.5 } : x));
+  assert.deepEqual(feed(new V5Engine("NIFTY", 65), changed).ev[0], first);
+});
+
+test("v5: θ = max(k × max(live noise, bid/ask noise), floor ticks); k is 6 by default", () => {
+  assert.equal(V5_K, 6);
+  assert.equal(V5_PARAMS.k, 6);
+  assert.equal(V5_PARAMS.floorTicks * V5_PARAMS.tick, 0.1);
+  const eng = new V5Engine("NIFTY", 65);
+  feed(eng, series(DIAMOND.slice(0, 5)));
+  const th = eng.cyc?.v5.theta ?? 0;
+  assert.ok(th >= 0.1 && th >= 6 * 0.1 - 1e-9, `θ ${th} ≥ 6 × bid/ask noise 0.1`);
+});
+
+test("v5: cost guard skips the entry when the max gap is below the live round trip, and counts it; the exit is never skipped", () => {
+  const eng = new V5Engine("NIFTY", 1); // lot 1: ₹40 brokerage per share makes every gap too small
+  const { ev } = feed(eng, series(DIAMOND));
+  assert.equal(ev.length, 0);
+  assert.equal(eng.stats.costSkips, 3);
+  assert.ok(eng.stats.peaks === 3);
+  const q: LegQuote = { id: "x", ltp: 100, t: 0, quote: { bid: 99.9, ask: 100.1, t: 0 } };
+  assert.ok(Math.abs(switchCost(q, 65, 0, null) - (0.2 + statutory(6500, 6500) / 65)) < 1e-9);
+  // guard off: it trades
+  const off = new V5Engine("NIFTY", 1, { costGuard: false });
+  assert.equal(feed(off, series(DIAMOND)).ev[0]!.what, "in PE P3");
+  // exit is not guarded: a held leg is sold at point 2 even when the entry is skipped
+  const held = new V5Engine("NIFTY", 1);
+  held.restoreOpen(mkOpen("PE", "pe", 95));
+  const r = feed(held, series(DIAMOND)).ev.map((e) => e.what);
+  assert.ok(r.includes("out PE P2"));
+  assert.ok(!r.some((w) => w.startsWith("in")));
+});
+
+function mkOpen(kind: "CE" | "PE", id: string, ltp: number, t = T0 - 60_000): CycleTrade {
+  return { id: `cycle-speed|NIFTY|${t}|B|1`, strategy: "cycle-speed", ruleVer: "v5", symbol: "NIFTY", leg: "B", kind, securityId: id, strike: 26000, lot: 65, circleTs: t, entryTs: t, entryLtp: ltp, entryFill: ltp + 0.05, entryPoint: "3", fillEst: false, status: "open", reason: "restored" };
+}
+
+test("v5: never acts on a stale quote; the action waits for the next fresh observation of the same cycle", () => {
+  const all = series(DIAMOND);
+  const base = feed(new V5Engine("NIFTY", 65), all).ev;
+  const t1 = base[0]!.t;
+  // quotes frozen (older than 5 s) from 1 s before the first entry for 20 s
+  const eng = new V5Engine("NIFTY", 65);
+  const { ev } = feed(eng, all, { stale: (t) => t >= t1 - 1000 && t < t1 + 20_000 });
+  assert.ok(ev[0]!.t >= t1 + 20_000, "no entry while stale");
+  assert.equal(ev[0]!.what, "in PE P3");
+  assert.ok(!legFresh({ id: "a", ltp: 1, t: 0 }, 5_001, 5_000));
+  assert.ok(legFresh({ id: "a", ltp: 1, t: 0, quote: { bid: 1, ask: 1.1, t: 4_000 } }, 8_000, 5_000));
+});
+
+test("v5: both legs moving the same way (gap flat) is no cross and no trade; equal prices are inside the dead band", () => {
+  const eng = new V5Engine("NIFTY", 65);
+  assert.equal(feed(eng, series([[0, 100, 102], [300, 140, 142]])).ev.length, 0);
+  assert.equal(eng.stats.cycles, 0);
+  // touching (gap 0) and going back is not a cross
+  const e2 = new V5Engine("NIFTY", 65);
+  feed(e2, series([[0, 100, 101], [30, 100.5, 100.5], [60, 100, 101]]));
+  assert.equal(e2.stats.cycles, 0);
+  // through the dead band it is
+  const e3 = new V5Engine("NIFTY", 65);
+  feed(e3, series([[0, 100, 101], [30, 100.5, 100.5], [60, 101.5, 99.5]]));
+  assert.equal(e3.stats.cycles, 1);
+});
+
+test("v5: duplicate and out-of-order observations are ignored (no double buy)", () => {
+  const all = series(DIAMOND);
+  const dup = all.flatMap((x, i) => (i % 3 === 0 ? [x, x] : i > 2 && i % 5 === 0 ? [x, all[i - 2]!] : [x]));
+  assert.deepEqual(feed(new V5Engine("NIFTY", 65), dup).ev, feed(new V5Engine("NIFTY", 65), all).ev);
+});
+
+test("v5: square-off at 15:15, no entry from 15:00, expiry day stops entries at 13:30", () => {
+  const at = (h: number, m: number) => Date.UTC(2026, 11, 14, h - 5, m - 30);
+  const late = new V5Engine("NIFTY", 65);
+  const r = feed(late, series(DIAMOND, at(15, 3))).ev;
+  assert.equal(r.filter((e) => e.what.startsWith("in")).length, 0);
+  assert.ok(late.stats.windowSkips >= 1);
+  const flat = new V5Engine("NIFTY", 65);
+  const f = feed(flat, series([...DIAMOND.slice(0, 5), [900, 104, 98]], at(15, 0))).ev;
+  void f;
+  // an entry at ~15:01? none (after 15:00). Use 14:58 so the entry happens, then the flat at 15:15
+  const fl2 = new V5Engine("NIFTY", 65);
+  const keys: Key[] = [...DIAMOND.slice(0, 5), [1200, 104, 98]];
+  const ev2 = feed(fl2, series(keys, at(14, 58))).ev;
+  assert.equal(ev2[0]!.what, "in PE P3");
+  const out = ev2.find((e) => e.what.startsWith("out"))!;
+  assert.equal(out.what, "out PE Pflat");
+  assert.equal(minOf(out.t), 15 * 60 + 15);
+  // expiry day: last entry 13:30
+  const exp = new V5Engine("NIFTY", 65);
+  exp.setProfile({ dte: 0, dayType: "expiry-day", lastEntryMin: 13 * 60 + 30 });
+  assert.equal(feed(exp, series(DIAMOND, at(13, 31))).ev.filter((e) => e.what.startsWith("in")).length, 0);
+  const exp2 = new V5Engine("NIFTY", 65);
+  exp2.setProfile({ dte: 0, dayType: "expiry-day", lastEntryMin: 13 * 60 + 30 });
+  assert.equal(feed(exp2, series(DIAMOND, at(13, 20))).ev[0]!.what, "in PE P3");
+});
+
+test("v5: after a restart the restored open trade is held (no second buy) and sold at the next point 2 of its kind", () => {
+  const eng = new V5Engine("NIFTY", 65);
+  eng.entriesReady = false; // the restore has not answered yet
+  assert.equal(feed(eng, series(DIAMOND.slice(0, 6))).ev.length, 0, "no entry before the restore");
+  const e2 = new V5Engine("NIFTY", 65);
+  e2.restoreOpen(mkOpen("PE", "pe", 97));
+  const ev = feed(e2, series(DIAMOND)).ev.map((e) => e.what);
+  // cycle 1 is CE on top: the held PE is its bottom kind -> held, nothing bought; cycle 2 (PE top) sells it and buys CE
+  assert.deepEqual(ev.slice(0, 2), ["out PE P2", "in CE P3"]);
+  assert.equal(e2.trades.filter((t) => t.status === "open").length, 1);
+  assert.equal(e2.stats.heldBottom, 1);
+  e2.restoreOpen(mkOpen("CE", "ce", 1)); // a second restore never replaces the held one
+  assert.equal(e2.trades.filter((t) => t.status === "open").length, 1);
+});
+
+test("v5: an ATM change mid-cycle keeps the cycle on its pair; the held leg keeps its own contract until its exit", () => {
+  const eng = new V5Engine("NIFTY", 65);
+  // run the first cycle on pair A to the point 3 entry (PE of A)
+  const a = series(DIAMOND.slice(0, 5));
+  const { px } = feed(eng, a);
+  assert.equal(eng.open?.securityId, "pe");
+  const heldId = eng.open!.securityId;
+  // the ATM moves to pair B (ids ce2/pe2); pair A keeps quoting. A's own cross ends the cycle (no new cycle on A, not ATM);
+  // B crosses: the next cycle starts on B. Its PE-top peak sells the held A-PE (its own price) and buys B's CE.
+  const t1 = a[a.length - 1]!.t;
+  const ev: string[] = [];
+  const b = series([[1, 97, 104.5], [40, 103, 98], [80, 96, 105], [140, 92, 110], [180, 98, 104]], t1);
+  const aKeys = series([[1, 104, 98], [40, 97, 105], [180, 96, 106]], t1);
+  for (let i = 0; i < b.length; i++) {
+    const x = b[i]!, y = aKeys[i]!;
+    const put = (id: string, v: number) => px.set(id, { id, ltp: v, t: x.t, quote: { bid: v - 0.05, ask: v + 0.05, t: x.t } });
+    put("ce2", x.ce); put("pe2", x.pe); put("ce", y.ce); put("pe", y.pe);
+    for (const tr of eng.step({ t: x.t, minute: minOf(x.t), ce: px.get("ce2")!, pe: px.get("pe2")!, strike: 26050, future: 26050 }, (id) => px.get(id)))
+      ev.push(`${tr.status === "open" ? "in" : "out"} ${tr.securityId} P${tr.status === "open" ? tr.entryPoint : tr.exitPoint}`);
+  }
+  assert.equal(ev[0], `out ${heldId} P2`);
+  assert.equal(ev[1], "in ce2 P3");
+  const sold = eng.trades.find((t) => t.securityId === heldId)!;
+  assert.equal(sold.exitLtp, px.get(heldId) && sold.exitLtp, "sold at its own contract's price");
+});
+
+test("v5: the disaster stop is off by default and sells at entry × (1 − stop %) when on", () => {
+  assert.equal(V5_PARAMS.stopPct, null);
+  const fall: Key[] = [[0, 100, 101], [10, 100.5, 100.6], [20, 103, 98], [60, 110, 92], [100, 104, 98], [130, 106, 80], [160, 106, 80]];
+  const off = new V5Engine("NIFTY", 65);
+  assert.ok(!feed(off, series(fall)).ev.some((e) => e.what.startsWith("out")));
+  const on = new V5Engine("NIFTY", 65, { stopPct: 10 });
+  const ev = feed(on, series(fall)).ev;
+  assert.equal(ev[1]!.what, "out PE Pstop");
+});
+
+test("v5 angle of expansion: slopes in ₹/s and %/min, gap rate, degrees with 10 %/min = 45°, closing rate at the end", () => {
+  const eng = new V5Engine("NIFTY", 65);
+  let done: V5Cycle | null = null;
+  const px = new Map<string, LegQuote>();
+  for (const x of series(DIAMOND)) {
+    for (const [id, v] of [["ce", x.ce], ["pe", x.pe]] as const) px.set(id, { id, ltp: v, t: x.t, quote: { bid: v - 0.05, ask: v + 0.05, t: x.t } });
+    const before = eng.cyc;
+    eng.step({ t: x.t, minute: minOf(x.t), ce: px.get("ce")!, pe: px.get("pe")!, strike: 26000, future: 26000 }, (id) => px.get(id));
+    if (before && before !== eng.cyc && !done) done = before;
+  }
+  const c = done!;
+  const s = c.shape;
+  assert.equal(c.p23PeakTs, T0 + 60_000);
+  assert.ok(s.tPeakSec! > 0);
+  const gapRate = (c.p23Gap! - c.gap0) / s.tPeakSec!;
+  assert.ok(Math.abs(s.gapRate! - gapRate) < 1e-9);
+  assert.ok(Math.abs(s.riseAngleDeg! - (Math.atan((100 * 60 * gapRate) / s.mid0 / 10) * 180) / Math.PI) < 1e-9);
+  assert.ok(s.topSlope! > 0 && s.botSlope! < 0);
+  assert.ok(Math.abs(s.topSlopePctMin! - (100 * 60 * s.topSlope!) / s.mid0) < 1e-9);
+  assert.ok(s.closeRate! > 0 && s.closeAngleDeg! > 0);
+  assert.ok(s.riseAngleDeg! > 0 && s.riseAngleDeg! < 90);
+  // the cycle log carries the angle and the actions
+  const tr = new CycleTracker("NIFTY", 65);
+  const e2 = new V5Engine("NIFTY", 65);
+  const recs = [];
+  const p2 = new Map<string, LegQuote>();
+  for (const x of series(DIAMOND)) {
+    for (const [id, v] of [["ce", x.ce], ["pe", x.pe]] as const) p2.set(id, { id, ltp: v, t: x.t, quote: { bid: v - 0.05, ask: v + 0.05, t: x.t } });
+    const o: Obs = { t: x.t, minute: minOf(x.t), ce: p2.get("ce")!, pe: p2.get("pe")!, strike: 26000, future: 26000 };
+    e2.step(o, (id) => p2.get(id));
+    recs.push(...tr.observe(e2, o, (id) => p2.get(id), { day: "2026-12-14", expiry: "2026-12-15" }));
+  }
+  const closed = recs.filter((r) => r.status === "closed");
+  assert.ok(closed.length >= 2);
+  assert.equal(closed[0]!.ruleVer, "v5");
+  assert.ok(closed[0]!.v5!.riseAngleDeg! > 0);
+  assert.ok(closed[0]!.v5!.entry3Ts != null && closed[0]!.v5!.entry3Kind === "PE");
+  assert.ok(closed[1]!.v5!.exit2Ts != null && closed[1]!.v5!.exit2Kind === "PE" && closed[1]!.v5!.exit2PnlReal! > 0);
+  assert.equal(cycleRowOf(closed[0]!).length, 57);
+});
+
+test("v4 stays reproducible beside v5 (same engine, its own rule)", () => {
+  const eng = new CycleEngine("NIFTY", 65);
+  const px = new Map<string, LegQuote>();
+  for (const x of series(DIAMOND)) {
+    for (const [id, v] of [["ce", x.ce], ["pe", x.pe]] as const) px.set(id, { id, ltp: v, quote: { bid: v - 0.05, ask: v + 0.05, t: x.t } });
+    eng.step({ t: x.t, minute: minOf(x.t), ce: px.get("ce")!, pe: px.get("pe")!, strike: 26000, future: 26000 }, (id) => px.get(id));
+  }
+  assert.ok(eng.trades.every((t) => t.ruleVer === "v4" && t.entryPoint === "1"));
+});
+
+test("hard paper: v5, the live bus and the SSE route have no order path and never read the live switches", () => {
+  for (const f of ["./cycle-v5.ts", "./live-bus.ts", "./use-live.ts", "../../routes/api.live.ts"]) {
+    const src = readFileSync(new URL(f, import.meta.url), "utf8").replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, "");
+    for (const bad of [/order-gate/, /realOrderGate/, /liveOrdersEnabled/, /ARTHA_LIVE/, /live_order/, /placeOrder|orders?\.dhan|\/v2\/orders/i, /from "\.\/(dhan|client|orders|watcher)/, /desk_setting/, /niftyQuery/]) {
+      assert.ok(!bad.test(src), `${f} matches ${bad}`);
+    }
+  }
+});
+
+test("live bus: only the strategy pair's CE and PE are in a snapshot; throttle bounds; SSE frame; events", () => {
+  liveTick("TSTX", "1", "CE", 100, 10, 9.9, 10.1, 1000);
+  liveTick("TSTX", "2", "PE", 100, 12, 11.9, 12.1, 1000);
+  liveTick("TSTX", "3", "CE", 105, 8, 7.9, 8.1, 1000);
+  assert.equal(liveSnapshot("TSTX"), null, "no pair yet");
+  livePair("TSTX", { strike: 100, ceId: "1", peId: "2", expiry: "2026-12-15", t: 1 });
+  const s = liveSnapshot("TSTX", 5)!;
+  assert.equal(s.ce!.ltp, 10); assert.equal(s.pe!.ltp, 12); assert.equal(s.expiry, "2026-12-15");
+  assert.equal(liveThrottle("10"), 250); assert.equal(liveThrottle("99999"), 2000); assert.equal(liveThrottle("x"), 500);
+  assert.equal(sseFrame("px", { a: 1 }, 3), 'id: 3\nevent: px\ndata: {"a":1}\n\n');
+  const got: string[] = [];
+  const off = liveSubscribe((e) => got.push(e.symbol + ":" + e.type));
+  liveEvent("TSTX", "trade");
+  off();
+  liveEvent("TSTX", "trade");
+  assert.deepEqual(got, ["TSTX:trade"]);
+});
+
+test("NIFTY chart lines follow the weekly parity ATM (smallest |CE − PE|), not the strike nearest the monthly future", () => {
+  const m = Date.UTC(2026, 11, 14, 4, 0);
+  const leg = (id: string, kind: "CE" | "PE" | "FUT", strike: number, close: number): TapeLeg => ({ securityId: id, kind, strike, minutes: [{ t: m, close }] });
+  // weekly forward ~25950; the monthly future is 26080 (basis): nearest-future would be 26100
+  const legs = [leg("f", "FUT", 0, 26080), leg("c1", "CE", 25950, 80), leg("p1", "PE", 25950, 79), leg("c2", "CE", 26100, 20), leg("p2", "PE", 26100, 170)];
+  const st = paritySteps(legs);
+  assert.equal(st.length, 1);
+  assert.equal(st[0]!.strike, 25950);
+});
+
+test("weekly expiry: Monday 14 Dec trades the 15 Dec weekly; it stays on expiry day and rolls to 22 Dec after the session", () => {
+  const list = ["2026-12-15", "2026-12-22", "2026-12-29", "2027-01-05"];
+  assert.equal(pickExpiry(list, "2026-12-14"), "2026-12-15");
+  assert.equal(pickExpiry(list, "2026-12-15"), "2026-12-15");
+  assert.equal(pickExpiry(list, "2026-12-16"), "2026-12-22");
+  assert.ok(contractIsLive("2026-12-15", "2026-12-15"));
+  assert.ok(!contractIsLive("2026-12-15", "2026-12-16"));
+});

@@ -157,19 +157,21 @@ export function statutory(buyVal: number, sellVal: number): number {
 export const APP_BROKERAGE = 60;
 
 export type Quote = { bid: number; ask: number; t: number };
-export type LegQuote = { id: string; ltp: number; quote?: Quote };
+/** t = when this contract was last heard of (tick arrival, ms); v5 never acts on a contract older than its staleMs. */
+export type LegQuote = { id: string; ltp: number; quote?: Quote; t?: number };
 /** One 1-second observation of the current ATM pair (ids change when the ATM moves). */
 export type Obs = { t: number; minute: number; ce: LegQuote; pe: LegQuote; strike: number; future: number };
 
 export type EntryPoint = "1" | "3";
-export type ExitPoint = "2" | "4" | "flat" | "escape";
+export type ExitPoint = "2" | "4" | "flat" | "escape" | "stop";
 
 export type CycleTrade = {
   id: string;
   strategy: typeof STRATEGY_ID;
-  ruleVer: typeof RULE_VER;
+  /** "v4" (CycleEngine) or "v5" (V5Engine). */
+  ruleVer: string;
   symbol: string;
-  /** A = bought at point 1 (v2's B = bought at point 3 is no longer opened in v3). */
+  /** A = bought at point 1 (v3/v4), B = bought at point 3 (v5). */
   leg: "A" | "B";
   kind: "CE" | "PE";
   securityId: string;

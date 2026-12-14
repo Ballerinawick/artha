@@ -1,0 +1,67 @@
+/**
+ * Live price bus (server, in memory): the watcher drops every option tick here (one map write); the /api/live
+ * Server-Sent-Events route reads it, throttled per client. Pure and dependency-free so it is unit-tested.
+ * Kept on globalThis so the watcher and the route share one bus even if a dev server loads a module twice.
+ * READ ONLY for the strategy: nothing here can place an order or change a trade.
+ */
+export type LivePx = { id: string; kind: string; strike: number; ltp: number; bid: number | null; ask: number | null; t: number };
+/** The CE/PE pair the paper strategy watches for a symbol (NIFTY: the weekly parity ATM), and its option expiry. */
+export type LivePair = { strike: number; ceId: string; peId: string; expiry: string; t: number };
+export type LiveEvent = { symbol: string; type: "trade" | "cycle"; t: number };
+
+type Bus = {
+  px: Map<string, Map<string, LivePx>>;
+  pair: Map<string, LivePair>;
+  listeners: Set<(e: LiveEvent) => void>;
+  version: Map<string, number>;
+};
+const ref = globalThis as typeof globalThis & { __arthaLiveBus?: Bus };
+function bus(): Bus {
+  return (ref.__arthaLiveBus ??= { px: new Map(), pair: new Map(), listeners: new Set(), version: new Map() });
+}
+
+/** One tick (called by the watcher for every option/future tick of a desk leg). Never throws. */
+export function liveTick(symbol: string, id: string, kind: string, strike: number, ltp: number, bid: number, ask: number, t: number): void {
+  if (!(ltp > 0) || !id) return;
+  const b = bus();
+  const m = b.px.get(symbol) ?? b.px.set(symbol, new Map()).get(symbol)!;
+  m.set(id, { id, kind, strike, ltp, bid: bid > 0 ? bid : null, ask: ask > 0 ? ask : null, t });
+  b.version.set(symbol, (b.version.get(symbol) ?? 0) + 1);
+}
+export function livePair(symbol: string, pair: LivePair | null): void {
+  const b = bus();
+  if (pair) b.pair.set(symbol, pair); else b.pair.delete(symbol);
+}
+/** A paper trade or cycle of this symbol changed: clients reload the marks. */
+export function liveEvent(symbol: string, type: LiveEvent["type"], t = Date.now()): void {
+  for (const fn of bus().listeners) { try { fn({ symbol, type, t }); } catch { /* a dead client */ } }
+}
+export function liveSubscribe(fn: (e: LiveEvent) => void): () => void {
+  const b = bus();
+  b.listeners.add(fn);
+  return () => { b.listeners.delete(fn); };
+}
+export function liveListeners(): number { return bus().listeners.size; }
+export function liveVersion(symbol: string): number { return bus().version.get(symbol) ?? 0; }
+
+/** The snapshot one SSE message carries: the strategy's pair and only its CE and PE prices. Null with no pair or no price. */
+export function liveSnapshot(symbol: string, now = Date.now()): { symbol: string; t: number; strike: number; expiry: string; ce: LivePx | null; pe: LivePx | null } | null {
+  const b = bus();
+  const p = b.pair.get(symbol);
+  const m = b.px.get(symbol);
+  if (!p || !m) return null;
+  const ce = m.get(p.ceId) ?? null, pe = m.get(p.peId) ?? null;
+  if (!ce && !pe) return null;
+  return { symbol, t: now, strike: p.strike, expiry: p.expiry, ce, pe };
+}
+
+/** Client side: throttle for the SSE stream in ms (phones: never faster than 250 ms, never slower than 2 s). */
+export function liveThrottle(asked: unknown): number {
+  const n = Number(asked);
+  return Number.isFinite(n) ? Math.min(2000, Math.max(250, Math.round(n))) : 500;
+}
+
+/** One SSE frame. */
+export function sseFrame(event: string, data: unknown, id?: number): string {
+  return (id != null ? `id: ${id}\n` : "") + `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+}

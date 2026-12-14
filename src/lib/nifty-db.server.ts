@@ -162,6 +162,31 @@ alter table cycle_log add column if not exists prev_dur_sec double precision;
 alter table cycle_log add column if not exists gap_pctile double precision;
 alter table cycle_log add column if not exists rule_ver text;
 create index if not exists cycle_log_day_idx on cycle_log (day, symbol, start_ts);
+-- cycle_log v5 (point 3 entry -> next point 2 exit): prices at the cross and the peak, the angle of expansion
+-- (information only: slopes in ₹/s and % of premium per minute, gap widening/closing rates in ₹/s, angles in degrees
+-- with 10 % of premium per minute = 45°), the live confirmation threshold θ, and the point 3 / point 2 paper actions.
+alter table cycle_log add column if not exists cross_px double precision;
+alter table cycle_log add column if not exists peak_top_px double precision;
+alter table cycle_log add column if not exists peak_bot_px double precision;
+alter table cycle_log add column if not exists top_slope double precision;
+alter table cycle_log add column if not exists bot_slope double precision;
+alter table cycle_log add column if not exists top_slope_pct_min double precision;
+alter table cycle_log add column if not exists bot_slope_pct_min double precision;
+alter table cycle_log add column if not exists gap_rate double precision;
+alter table cycle_log add column if not exists rise_angle_deg double precision;
+alter table cycle_log add column if not exists close_rate double precision;
+alter table cycle_log add column if not exists close_angle_deg double precision;
+alter table cycle_log add column if not exists theta double precision;
+alter table cycle_log add column if not exists entry3_ts bigint;
+alter table cycle_log add column if not exists entry3_kind text;
+alter table cycle_log add column if not exists entry3_px double precision;
+alter table cycle_log add column if not exists entry3_fill double precision;
+alter table cycle_log add column if not exists exit2_ts bigint;
+alter table cycle_log add column if not exists exit2_kind text;
+alter table cycle_log add column if not exists exit2_px double precision;
+alter table cycle_log add column if not exists exit2_fill double precision;
+alter table cycle_log add column if not exists exit2_pnl_real double precision;
+alter table cycle_log add column if not exists exit2_pnl_app double precision;
 `;
 
 let ready: Promise<void> | null = null;

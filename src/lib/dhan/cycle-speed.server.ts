@@ -11,6 +11,8 @@ import { istDateKey } from "@/lib/market/hours";
 import { cycleLogObserve } from "./cycle-log.server";
 import { readScripWhere } from "./nifty";
 import { CycleEngine, CYCLE_TUNE, median, RULE_VER, dayProfile, holidaysFrom, niftyChainFromRows, parityStrike, tradingDaysLeft, STRATEGY_ID, type ChainRow, type CycleTrade, type LegQuote, type Quote } from "./cycle-speed";
+import { V5Engine, RULE_VER_V5 } from "./cycle-v5";
+import { liveEvent, livePair } from "./live-bus";
 
 export type CycleLeg = { kind: string; strike: number; ltp: number };
 export type CycleRun = {
@@ -24,7 +26,16 @@ export type CycleRun = {
 };
 
 const quotes = new Map<string, Quote>();
-const engines = new Map<string, CycleEngine>();
+/** When each contract was last heard of (tick arrival time, ms): v5 never acts on a contract older than its staleMs. */
+const seen = new Map<string, number>();
+type Engine = CycleEngine | V5Engine;
+const engines = new Map<string, Engine>();
+/** Restart recovery (v5): today's open paper rows are read once before any engine may enter. */
+let restore: "todo" | "running" | "done" = "todo";
+let restoreRows: CycleTrade[] = [];
+const restoredIds = new Set<string>();
+let restoreTries = 0;
+let restoreAt = 0;
 const parity = new Map<string, number | null>();
 const stepAt = new Map<string, number>();
 const profileDay = new Map<string, string>();
@@ -35,6 +46,11 @@ let lastFlush = 0;
 let cleaned = false;
 let warned = 0;
 
+/** Which rule the paper engines run: v5 (default) or v4 (ARTHA_CYCLE_RULE=v4, to go back). */
+export function cycleRule(env: Record<string, string | undefined> = process.env): "v4" | "v5" {
+  return (env.ARTHA_CYCLE_RULE ?? "v5").trim().toLowerCase() === "v4" ? "v4" : "v5";
+}
+
 export function cycleSpeedEnabled(env: Record<string, string | undefined> = process.env): boolean {
   return (env.ARTHA_CYCLE_SPEED ?? "on").trim().toLowerCase() !== "off";
 }
@@ -43,12 +59,13 @@ export function cycleSpeedEnabled(env: Record<string, string | undefined> = proc
  *  packet's own time is the last TRADE time, which on a thin stock option is often minutes old, so the 30 s
  *  freshness check failed and stock fills fell back to LTP ± 0.5 %. */
 export function cycleSpeedQuote(securityId: string, bid: number, ask: number, _tradeTs: number, now = Date.now()): void {
+  seen.set(securityId, now);
   if (bid > 0 && ask > 0 && ask >= bid) quotes.set(securityId, { bid, ask, t: now });
 }
 
 /** Recent finished cycles' max gap % per instrument from cycle_log (the engine's history, "extra sense"). SELECT only. */
 const seeded = new Set<string>();
-function seedHistory(eng: CycleEngine): void {
+function seedHistory(eng: Engine): void {
   if (seeded.has(eng.symbol)) return;
   seeded.add(eng.symbol);
   void niftyQuery<{ p: number }>(
@@ -96,11 +113,20 @@ export function cycleSpeedStep(runs: readonly CycleRun[], now = Date.now()): voi
       console.log(`[cycle-speed] paper strategy on (${runs.map((r) => r.symbol).join(", ")}); it never places real orders`);
     }
     const day = istDateKey();
+    if (cycleRule() === "v5") startRestore(day, runs);
     for (const run of runs) {
       if (now - (stepAt.get(run.symbol) ?? 0) < 1000) continue;
       stepAt.set(run.symbol, now);
       let eng = engines.get(run.symbol);
-      if (!eng || eng.lot !== run.lot) { eng = new CycleEngine(run.symbol, run.lot); engines.set(run.symbol, eng); }
+      const rule = cycleRule();
+      if (!eng || eng.lot !== run.lot || (rule === "v5") !== (eng instanceof V5Engine)) {
+        eng = rule === "v5" ? new V5Engine(run.symbol, run.lot) : new CycleEngine(run.symbol, run.lot);
+        engines.set(run.symbol, eng);
+        if (eng instanceof V5Engine) {
+          eng.entriesReady = restore === "done";
+          if (restore === "done") restoreInto(eng, run.expiry);
+        }
+      }
       seedHistory(eng);
       // The day's rules by trading days left to this instrument's option expiry (cycle-speed only). Set at the first
       // step of a session and again at each day roll; one log line per instrument per day.
@@ -114,9 +140,10 @@ export function cycleSpeedStep(runs: readonly CycleRun[], now = Date.now()): voi
         console.log(`[cycle-speed] ${run.symbol} expiry ${run.expiry}, ${dte} trading days left (${profile.dayType}) -> profile ${JSON.stringify(rules)}`);
       }
       const pair = pairOf(run);
+      try { livePair(run.symbol, pair ? { strike: pair.strike, ceId: pair.ce, peId: pair.pe, expiry: run.expiry, t: now } : null); } catch { /* chart only */ }
       const priceOf = (id: string): LegQuote | undefined => {
         const leg = run.legs.get(id);
-        return leg ? { id, ltp: leg.ltp, quote: quotes.get(id) } : undefined;
+        return leg ? { id, ltp: leg.ltp, quote: quotes.get(id), t: seen.get(id) } : undefined;
       };
       const future = run.legs.get(run.futureId)?.ltp ?? 0;
       const ce = pair ? priceOf(pair.ce) : undefined, pe = pair ? priceOf(pair.pe) : undefined;
@@ -125,6 +152,7 @@ export function cycleSpeedStep(runs: readonly CycleRun[], now = Date.now()): voi
         : eng.step({ t: now, minute: istMinute(now), ce: { id: "", ltp: 0 }, pe: { id: "", ltp: 0 }, strike: 0, future }, priceOf);
       // Cycle log (data only, never changes a rule): its own failure must not touch the strategy.
       try { cycleLogObserve(eng, { t: now, minute: istMinute(now), ce: ce ?? { id: "", ltp: 0 }, pe: pe ?? { id: "", ltp: 0 }, strike: pair?.strike ?? 0, future }, priceOf, { day, expiry: run.expiry }); } catch { /* logging only */ }
+      if (changed.length) { try { liveEvent(run.symbol, "trade", now); } catch { /* chart only */ } }
       for (const tr of changed) {
         dirty.set(tr.id, { trade: { ...tr }, expiry: run.expiry, day });
         const money = tr.status === "closed" ? ` app ₹${tr.pnlApp?.toFixed(0)} real ₹${tr.pnlReal?.toFixed(0)} (${tr.exitWhy})` : "";
@@ -154,7 +182,7 @@ export function rowsOf(items: { trade: CycleTrade; expiry: string; day: string }
     strategy: STRATEGY_ID, leg: t.leg, entry_fill: t.entryFill, exit_fill: t.exitFill ?? null,
     pnl_real: t.pnlReal ?? null, cost_real: t.costReal ?? null,
     dte: t.dte ?? null, day_type: t.dayType ?? null,
-    rule_ver: t.ruleVer ?? RULE_VER, entry_point: t.entryPoint ?? null, exit_point: t.exitPoint ?? null,
+    rule_ver: t.ruleVer || RULE_VER, entry_point: t.entryPoint ?? null, exit_point: t.exitPoint ?? null,
   }));
 }
 
@@ -162,12 +190,14 @@ async function flush(): Promise<void> {
   const items = [...dirty.values()];
   dirty.clear();
   try {
-    if (!cleaned) {
-      // Open cycle-speed rows left by an earlier process: their state is gone, so close them without P&L.
+    if (!cleaned && restore === "done") {
+      // Open cycle-speed rows left by an earlier process that were NOT restored (an older rule, another day): their
+      // state is gone, so close them without P&L. A restored v5 row stays open (its engine holds it again).
+      const keep = [...items.map((i) => i.trade.id), ...restoredIds];
       await niftyQuery(
         `update nifty_trade set status = 'closed', exit_why = 'restart (paper state lost)', updated_at = now()
           where strategy = $1 and status = 'open' and id <> all($2::text[])`,
-        [STRATEGY_ID, items.map((i) => i.trade.id)],
+        [STRATEGY_ID, keep],
       );
       cleaned = true;
     }
@@ -199,6 +229,53 @@ async function flush(): Promise<void> {
       console.warn(`[cycle-speed] save failed (retrying): ${err instanceof Error ? err.message : String(err)}`);
     }
   }
+}
+
+/**
+ * Restart recovery (v5 only): read today's open v5 paper rows once, before any engine may enter (no double buy).
+ * On a DB error it retries every 10 s; entries stay blocked until it worked (exits and the cycle log keep running).
+ */
+function startRestore(day: string, runs: readonly CycleRun[]): void {
+  if (restore !== "todo" || Date.now() - restoreAt < 10_000) return;
+  restore = "running";
+  restoreAt = Date.now();
+  restoreTries += 1;
+  void niftyQuery<{ id: string; symbol: string; security_id: string; kind: string; strike: number; lot: number; entry_ts: number; entry: number; entry_fill: number | null; circle_ts: number | null; reason: string; dte: number | null; day_type: string | null; leg: string | null; expiry: string }>(
+    `select id, symbol, security_id, kind, strike, lot, entry_ts::float8 as entry_ts, entry, entry_fill, circle_ts::float8 as circle_ts, reason, dte, day_type, leg, expiry
+       from nifty_trade where strategy = $1 and status = 'open' and day = $2 and rule_ver = $3 order by entry_ts`,
+    [STRATEGY_ID, day, RULE_VER_V5],
+  )
+    .then((rows) => {
+      restoreRows = rows.map((r) => ({
+        id: r.id, strategy: STRATEGY_ID, ruleVer: RULE_VER_V5, symbol: r.symbol, leg: r.leg === "A" ? "A" : "B", kind: r.kind === "PE" ? "PE" : "CE",
+        securityId: String(r.security_id), strike: Number(r.strike), lot: Number(r.lot), circleTs: Number(r.circle_ts ?? r.entry_ts), entryTs: Number(r.entry_ts),
+        entryLtp: Number(r.entry), entryFill: Number(r.entry_fill ?? r.entry), entryPoint: "3", fillEst: r.entry_fill == null, status: "open", reason: r.reason,
+        dte: r.dte ?? undefined, dayType: (r.day_type ?? undefined) as CycleTrade["dayType"],
+      }));
+      restore = "done";
+      for (const run of runs) {
+        const eng = engines.get(run.symbol);
+        if (eng instanceof V5Engine) restoreInto(eng, run.expiry);
+      }
+      console.log(`[cycle-speed] v5 restart check: ${restoreRows.length} open paper trade(s) restored${restoreRows.length ? ` (${restoreRows.map((t) => `${t.symbol} ${t.kind} ${t.strike}`).join(", ")})` : ""}; entries enabled`);
+    })
+    .catch((err) => {
+      restore = "todo";
+      if (restoreTries <= 3 || restoreTries % 30 === 0) console.warn(`[cycle-speed] v5 restart check failed (entries wait, retrying): ${err instanceof Error ? err.message : String(err)}`);
+    });
+}
+
+/** Give an engine its restored open row (one per symbol at most; the newest wins if there were several). */
+function restoreInto(eng: V5Engine, _expiry: string): void {
+  const mine = restoreRows.filter((t) => t.symbol === eng.symbol && t.lot === eng.lot);
+  const tr = mine[mine.length - 1];
+  if (tr && !eng.open) { eng.restoreOpen(tr); restoredIds.add(tr.id); }
+  eng.entriesReady = true;
+}
+
+/** v5 counters per instrument since the process started (peaks, entries, cost-guard skips, stale defers, …). */
+export function cycleSpeedStats(): Record<string, unknown> {
+  return Object.fromEntries([...engines].filter(([, e]) => e instanceof V5Engine).map(([s, e]) => [s, { ...(e as V5Engine).stats }]));
 }
 
 /** Open and closed cycle-speed trades in memory (for a page or a log). */
