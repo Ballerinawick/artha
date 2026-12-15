@@ -252,10 +252,25 @@ export function CircleChart() {
       pe: [...(lastStep.pe != null ? [{ t: lastStep.t, v: lastStep.pe }] : []), ...pts.filter((p) => p.pe != null).map((p) => ({ t: p.t, v: p.pe! }))],
     };
   }, [drawSteps, live.points, live.status, today]);
-  const markLabel = strikeView === "strategy" ? (symbol === "NIFTY" ? "Weekly ATM" : "ATM") : strikeView === "desk" ? "Desk ATM" : strikeView === "atm" ? "Market ATM" : strikeView === "lower" ? "ATM−1" : "ATM+1";
 
+  // What is drawn: 1s / 1m show the CE and PE LTP (1-second prices, the 1-minute close only where no 1-second price is
+  // stored, e.g. the full-day view) plus the live streamed end. 5m / 15m show one resampled CE and PE line, with the
+  // live end joined onto it. Lines break at every ATM strike change.
+  const ltp = useMemo(() => (secOn ? ltpLines(drawSteps, byId) : { ce: lines.ce, pe: lines.pe }), [secOn, drawSteps, byId, lines, closesKey]);
+  const drawn = useMemo(() => {
+    const join = (segs: Pt[][], live: Pt[]) => {
+      if (!live.length) return segs;
+      const out = segs.map((s) => [...s]);
+      const last = out[out.length - 1];
+      if (!last) return [live];
+      const end = last[last.length - 1]!.t;
+      last.push(...live.filter((p) => p.t > end));
+      return out;
+    };
+    return { ce: join(ltp.ce, liveTrace.ce), pe: join(ltp.pe, liveTrace.pe) };
+  }, [ltp, liveTrace]);
   const tailPts: Pt[] = tail ? [...(tail.ce != null ? [{ t: tail.t, v: tail.ce }] : []), ...(tail.pe != null ? [{ t: tail.t, v: tail.pe }] : [])] : [];
-  const visible = [...lines.ce, ...lines.pe, ...(secOn ? [...lines.ceSec, ...lines.peSec] : []), tailPts, liveTrace.ce, liveTrace.pe].flat().filter((p) => p.t >= view.t0 && p.t <= view.t1);
+  const visible = [...drawn.ce, ...drawn.pe, tailPts].flat().filter((p) => p.t >= view.t0 && p.t <= view.t1);
   const fills = (data?.fills ?? []).filter((f) => f.avgPrice != null && (f.fillTs ?? f.seenTs) != null);
   const paper = data?.paper ?? [];
   const cycleCycles = showCycles ? (data?.cycleMarks?.cycles ?? []) : [];
@@ -286,7 +301,7 @@ export function CircleChart() {
   );
   const right = width - PAD.r;
   const markText = new Set(
-    [...placeLabels(lines.strikeMarks.filter((m) => m.label), (m) => ({ x: x(m.t) + 4, y: 0, w: `${markLabel} ${m.strike}`.length * 6 + 8, h: 12 }))].map((m) => m.t),
+    [...placeLabels(lines.strikeMarks, (m) => ({ x: x(m.t) + 4, y: 0, w: `@${m.strike}`.length * 6 + 8, h: 12 }))].map((m) => m.t),
   );
   const circleText = new Set(
     [...placeLabels(
@@ -568,31 +583,21 @@ export function CircleChart() {
                 </g>
               ))}
               {lines.strikeMarks.map((m) => (
-                <g key={`s${m.t}`}>
-                  {m.label ? <line x1={x(m.t)} x2={x(m.t)} y1={PAD.t} y2={PAD.t + plotH} stroke="var(--color-border-strong)" strokeDasharray="2 4" /> : null}
-                  {m.label && markText.has(m.t) ? <text x={x(m.t) + 4} y={PAD.t + 10} fontSize="10" fill="var(--color-muted)">{markLabel} {m.strike}</text> : null}
-                  {!m.label ? <line x1={x(m.t)} x2={x(m.t)} y1={PAD.t + plotH - 6} y2={PAD.t + plotH} stroke="var(--color-border-strong)" /> : null}
+                <g key={`s${m.t}`} data-strike-switch={m.strike}>
+                  {markText.has(m.t) ? <text x={x(m.t) + 4} y={PAD.t + 10} fontSize="10" fill="var(--color-muted)">@{m.strike}</text> : null}
                 </g>
               ))}
-              {secOn ? lines.ceSec.map((seg, i) => <path key={`cs${i}`} d={path(seg)} stroke="var(--color-up)" strokeOpacity={tf === "1s" ? 1 : 0.45} strokeWidth={tf === "1s" ? 1.6 : 1} fill="none" />) : null}
-              {secOn ? lines.peSec.map((seg, i) => <path key={`ps${i}`} d={path(seg)} stroke="var(--color-down)" strokeOpacity={tf === "1s" ? 1 : 0.45} strokeWidth={tf === "1s" ? 1.6 : 1} fill="none" />) : null}
-              {lines.joins.ce.map(([a, b], i) => <line key={`cj${i}`} x1={x(a.t)} y1={y(a.v)} x2={x(b.t)} y2={y(b.v)} stroke="var(--color-up)" strokeOpacity="0.6" strokeWidth="1.2" strokeDasharray="3 2" />)}
-              {lines.joins.pe.map(([a, b], i) => <line key={`pj${i}`} x1={x(a.t)} y1={y(a.v)} x2={x(b.t)} y2={y(b.v)} stroke="var(--color-down)" strokeOpacity="0.6" strokeWidth="1.2" strokeDasharray="3 2" />)}
-              {lines.ce.map((seg, i) => (seg.length > 1 ? <path key={`c${i}`} d={path(seg)} stroke="var(--color-up)" strokeWidth={tf === "1s" ? 0.8 : 1.8} strokeOpacity={tf === "1s" ? 0.5 : 1} fill="none" /> : <circle key={`c${i}`} cx={x(seg[0]!.t)} cy={y(seg[0]!.v)} r="2" fill="var(--color-up)" />))}
-              {lines.pe.map((seg, i) => (seg.length > 1 ? <path key={`p${i}`} d={path(seg)} stroke="var(--color-down)" strokeWidth={tf === "1s" ? 0.8 : 1.8} strokeOpacity={tf === "1s" ? 0.5 : 1} fill="none" /> : <circle key={`p${i}`} cx={x(seg[0]!.t)} cy={y(seg[0]!.v)} r="2" fill="var(--color-down)" />))}
+              {drawn.ce.map((seg, i) => (seg.length > 1 ? <path key={`c${i}`} d={path(seg)} stroke="var(--color-up)" strokeWidth={1.6} fill="none" data-ltp-line="ce" /> : seg.length ? <circle key={`c${i}`} cx={x(seg[0]!.t)} cy={y(seg[0]!.v)} r="2" fill="var(--color-up)" /> : null))}
+              {drawn.pe.map((seg, i) => (seg.length > 1 ? <path key={`p${i}`} d={path(seg)} stroke="var(--color-down)" strokeWidth={1.6} fill="none" data-ltp-line="pe" /> : seg.length ? <circle key={`p${i}`} cx={x(seg[0]!.t)} cy={y(seg[0]!.v)} r="2" fill="var(--color-down)" /> : null))}
               {tail ? (
                 <g>
-                  {tail.ce != null && tail.from.ce != null ? <line x1={x(tail.from.t)} y1={y(tail.from.ce)} x2={x(tail.t)} y2={y(tail.ce)} stroke="var(--color-up)" strokeWidth="1.8" /> : null}
-                  {tail.pe != null && tail.from.pe != null ? <line x1={x(tail.from.t)} y1={y(tail.from.pe)} x2={x(tail.t)} y2={y(tail.pe)} stroke="var(--color-down)" strokeWidth="1.8" /> : null}
+                  {/* Latest CE / PE LTP: a dot and its value only (no straight tail line). */}
                   {tail.ce != null ? <circle cx={x(tail.t)} cy={y(tail.ce)} r="3" fill="var(--color-up)" /> : null}
                   {tail.pe != null ? <circle cx={x(tail.t)} cy={y(tail.pe)} r="3" fill="var(--color-down)" /> : null}
                   {tail.ce != null ? <text x={x(tail.t) + 5} y={y(tail.ce) - 4} fontSize="10" fill="var(--color-up)">{tail.ce.toFixed(2)}</text> : null}
                   {tail.pe != null ? <text x={x(tail.t) + 5} y={y(tail.pe) + 11} fontSize="10" fill="var(--color-down)">{tail.pe.toFixed(2)}</text> : null}
-                  <line x1={x(tail.t)} x2={x(tail.t)} y1={PAD.t} y2={PAD.t + plotH} stroke="var(--color-border-strong)" strokeDasharray="1 3" />
                 </g>
               ) : null}
-              {liveTrace.ce.length > 1 ? <path d={path(liveTrace.ce)} stroke="var(--color-up)" strokeWidth="1.6" fill="none" data-live-line="ce" /> : null}
-              {liveTrace.pe.length > 1 ? <path d={path(liveTrace.pe)} stroke="var(--color-down)" strokeWidth="1.6" fill="none" data-live-line="pe" /> : null}
               {circles.map((c) => <CircleMark key={c.id} c={c} x={x(c.t)} y={y(c.price)} right={width - PAD.r} label={circleText.has(c.id)} />)}
               {paper.map((t) => (
                 <g key={`pt${t.id}`}>
@@ -836,6 +841,53 @@ function buildLines(steps: Step[], byId: Map<string, TapeLeg>, view: Win) {
   return { ce, pe, ceSec, peSec, joins, strikeMarks: marks };
 }
 
+
+/** One CE and one PE LTP line per ATM strike run: the stored 1-second prices of each minute, or that minute's close
+ *  when no 1-second price is stored for it. A new strike (or a gap over 3 minutes) starts a new segment, so the line
+ *  breaks at a strike change instead of jumping across. */
+function ltpLines(steps: Step[], byId: Map<string, TapeLeg>): { ce: Pt[][]; pe: Pt[][] } {
+  const ce: Pt[][] = [];
+  const pe: Pt[][] = [];
+  const rows = new Map<string, Map<number, TapeLeg["minutes"][number]>>();
+  const rowOf = (id: string, t: number) => {
+    let m = rows.get(id);
+    if (!m) {
+      m = new Map((byId.get(id)?.minutes ?? []).map((r) => [r.t, r]));
+      rows.set(id, m);
+    }
+    return m.get(t);
+  };
+  let lastKey = "";
+  let lastT = 0;
+  for (const step of steps) {
+    const key = `${step.ceId}|${step.peId}`;
+    if (key !== lastKey || (lastT > 0 && step.t - lastT > 3 * MINUTE)) {
+      ce.push([]);
+      pe.push([]);
+      lastKey = key;
+    }
+    lastT = step.t;
+    const m = step.t - MINUTE;
+    const put = (id: string, close: number | null, out: Pt[][]) => {
+      const seg = out[out.length - 1]!;
+      const slots = rowOf(id, m)?.px;
+      let any = false;
+      if (slots) {
+        slots.forEach((v, i) => {
+          if (v != null) {
+            seg.push({ t: m + (i + 1) * 1000, v });
+            any = true;
+          }
+        });
+      }
+      if (!any && close != null) seg.push({ t: step.t, v: close });
+    };
+    put(step.ceId, step.ce, ce);
+    put(step.peId, step.pe, pe);
+  }
+  return { ce: ce.filter((s) => s.length), pe: pe.filter((s) => s.length) };
+}
+
 function nearestStep(steps: Step[], t: number): Step | null {
   let best: Step | null = null;
   for (const step of steps) if (!best || Math.abs(step.t - t) < Math.abs(best.t - t)) best = step;
@@ -955,7 +1007,7 @@ function Legend({ tune, frame, history, cut, server, breadth, skipped }: { tune?
   const exit = tune?.exit;
   return (
     <div className="flex flex-wrap gap-x-5 gap-y-1 text-xs text-muted">
-      <span><span className="text-up">━</span> CE · <span className="text-down">━</span> PE of the strategy pair (NIFTY: weekly ATM by CE/PE parity; stocks: the ATM nearest the future) · 1-minute closes, thin 1 s when zoomed to 2 h or less, live end streamed</span>
+      <span><span className="text-up">━</span> CE · <span className="text-down">━</span> PE of the strategy pair (NIFTY: weekly ATM by CE/PE parity; stocks: the ATM nearest the future) · LTP only: 1-second prices (1 s / 1m) or one point per bar (5m / 15m), live end streamed · the line breaks at an ATM strike change, marked @strike</span>
       <span>
         Cycle-speed v5 (paper): <span className="text-fg">×</span> live cross (point 1, where CE = PE) · <span className="text-warn">● 2</span> top leg and <span className="text-warn">● 3</span> bottom leg at the cycle's max expansion (confirmed live once the gap has shrunk by θ = 6 × the pair's live noise) · <span className="text-warn">∠°</span> angle of expansion (gap widening in % of premium per minute; 10 %/min = 45°; tap for slopes) · <span className="text-fg">┆4/1</span> next cross · <span className="text-up">▲ 3 in</span> buy the bottom leg at point 3 · <span className="text-down">▼ 2 out</span> sell it at the next cycle's point 2 (and buy that cycle's bottom leg) · ▼ flat at 15:15 · solid band = holding (green CE, red PE) · @strike when the cycle runs on another strike than the lines · small cycle in grey
       </span>
