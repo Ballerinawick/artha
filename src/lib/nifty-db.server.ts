@@ -191,6 +191,7 @@ alter table cycle_log add column if not exists exit2_pnl_app double precision;
 alter table cycle_log add column if not exists ce_angle_deg double precision;
 alter table cycle_log add column if not exists pe_angle_deg double precision;
 alter table cycle_log add column if not exists open_angle_deg double precision;
+alter table cycle_log add column if not exists cross_ts bigint;
 `;
 
 let ready: Promise<void> | null = null;

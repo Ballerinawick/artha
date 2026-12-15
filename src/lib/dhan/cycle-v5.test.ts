@@ -2,13 +2,16 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { CycleEngine, statutory, type CycleTrade, type LegQuote, type Obs } from "./cycle-speed.ts";
-import { V5Engine, V5_PARAMS, V5_K, legFresh, switchCost, openingAngles, type V5Cycle } from "./cycle-v5.ts";
+import { V5Engine, V5_PARAMS, V5_K, legFresh, switchCost, openingAngles, angleScaleOf, type V5Cycle } from "./cycle-v5.ts";
 import { liveEvent, livePair, liveSnapshot, liveSubscribe, liveThrottle, liveTick, sseFrame } from "./live-bus.ts";
 import { paritySteps, type TapeLeg } from "./circle-chart.ts";
 import { pickExpiry, contractIsLive } from "./week.ts";
 import { CycleTracker, cycleRowOf, v5Of } from "./cycle-log.ts";
 
 const T0 = Date.UTC(2026, 11, 14, 4, 30); // 10:00 IST
+// The mechanics tests below run the plain rule (dead band only, peak at the first θ pull-back); the NIFTY defaults
+// (separation band, held pull-back) have their own tests at the end.
+const BASE = { sepK: 0, confHoldSec: 0, confRetrace: 0 };
 const minOf = (t: number) => Math.floor(t / 60_000 + 330) % 1440;
 type Key = [number, number, number]; // [second, ce, pe]
 
@@ -43,7 +46,7 @@ function feed(eng: V5Engine, obs: { t: number; ce: number; pe: number; ids: [str
 const DIAMOND: Key[] = [[0, 100, 101], [10, 100.5, 100.6], [20, 103, 98], [60, 110, 92], [100, 104, 98], [140, 98, 104], [200, 92, 110], [240, 99, 103], [280, 104, 98], [330, 109, 93], [370, 104, 98]];
 
 test("v5: buys the bottom leg at point 3 (never at the cross), sells it at the next cycle's point 2 and buys that bottom leg", () => {
-  const eng = new V5Engine("NIFTY", 65);
+  const eng = new V5Engine("NIFTY", 65, BASE);
   const { ev } = feed(eng, series(DIAMOND));
   const whats = ev.map((e) => e.what);
   assert.deepEqual(whats, ["in PE P3", "out PE P2", "in CE P3", "out CE P2", "in PE P3"]);
@@ -57,7 +60,7 @@ test("v5: buys the bottom leg at point 3 (never at the cross), sells it at the n
 });
 
 test("v5: one action set per cycle, and the peak is confirmed only after the gap shrank by θ", () => {
-  const eng = new V5Engine("NIFTY", 65);
+  const eng = new V5Engine("NIFTY", 65, BASE);
   const confirms: number[] = [];
   const px = new Map<string, LegQuote>();
   let prev: V5Cycle | null = null;
@@ -79,30 +82,30 @@ test("v5: one action set per cycle, and the peak is confirmed only after the gap
 
 test("v5: no lookahead — a prefix of the series gives exactly the decisions of the full run up to that time", () => {
   const all = series(DIAMOND);
-  const full = feed(new V5Engine("NIFTY", 65), all).ev;
+  const full = feed(new V5Engine("NIFTY", 65, BASE), all).ev;
   for (let n = 5; n <= all.length; n += 7) {
     const cut = all[n - 1]!.t;
-    const part = feed(new V5Engine("NIFTY", 65), all.slice(0, n)).ev;
+    const part = feed(new V5Engine("NIFTY", 65, BASE), all.slice(0, n)).ev;
     assert.deepEqual(part, full.filter((e) => e.t <= cut), `prefix ${n}`);
   }
   // and the future cannot change the past: altering everything after a decision keeps that decision
   const first = full[0]!;
   const changed = all.map((x) => (x.t > first.t ? { ...x, ce: 100, pe: 100.5 } : x));
-  assert.deepEqual(feed(new V5Engine("NIFTY", 65), changed).ev[0], first);
+  assert.deepEqual(feed(new V5Engine("NIFTY", 65, BASE), changed).ev[0], first);
 });
 
 test("v5: θ = max(k × max(live noise, bid/ask noise), floor ticks); k is 6 by default", () => {
   assert.equal(V5_K, 6);
   assert.equal(V5_PARAMS.k, 6);
   assert.equal(V5_PARAMS.floorTicks * V5_PARAMS.tick, 0.1);
-  const eng = new V5Engine("NIFTY", 65);
+  const eng = new V5Engine("NIFTY", 65, BASE);
   feed(eng, series(DIAMOND.slice(0, 5)));
   const th = eng.cyc?.v5.theta ?? 0;
   assert.ok(th >= 0.1 && th >= 6 * 0.1 - 1e-9, `θ ${th} ≥ 6 × bid/ask noise 0.1`);
 });
 
 test("v5: cost guard skips the entry when the max gap is below the live round trip, and counts it; the exit is never skipped", () => {
-  const eng = new V5Engine("NIFTY", 1); // lot 1: ₹40 brokerage per share makes every gap too small
+  const eng = new V5Engine("NIFTY", 1, BASE); // lot 1: ₹40 brokerage per share makes every gap too small
   const { ev } = feed(eng, series(DIAMOND));
   assert.equal(ev.length, 0);
   assert.equal(eng.stats.costSkips, 3);
@@ -110,10 +113,10 @@ test("v5: cost guard skips the entry when the max gap is below the live round tr
   const q: LegQuote = { id: "x", ltp: 100, t: 0, quote: { bid: 99.9, ask: 100.1, t: 0 } };
   assert.ok(Math.abs(switchCost(q, 65, 0, null) - (0.2 + statutory(6500, 6500) / 65)) < 1e-9);
   // guard off: it trades
-  const off = new V5Engine("NIFTY", 1, { costGuard: false });
+  const off = new V5Engine("NIFTY", 1, { ...BASE, costGuard: false });
   assert.equal(feed(off, series(DIAMOND)).ev[0]!.what, "in PE P3");
   // exit is not guarded: a held leg is sold at point 2 even when the entry is skipped
-  const held = new V5Engine("NIFTY", 1);
+  const held = new V5Engine("NIFTY", 1, BASE);
   held.restoreOpen(mkOpen("PE", "pe", 95));
   const r = feed(held, series(DIAMOND)).ev.map((e) => e.what);
   assert.ok(r.includes("out PE P2"));
@@ -126,10 +129,10 @@ function mkOpen(kind: "CE" | "PE", id: string, ltp: number, t = T0 - 60_000): Cy
 
 test("v5: never acts on a stale quote; the action waits for the next fresh observation of the same cycle", () => {
   const all = series(DIAMOND);
-  const base = feed(new V5Engine("NIFTY", 65), all).ev;
+  const base = feed(new V5Engine("NIFTY", 65, BASE), all).ev;
   const t1 = base[0]!.t;
   // quotes frozen (older than 5 s) from 1 s before the first entry for 20 s
-  const eng = new V5Engine("NIFTY", 65);
+  const eng = new V5Engine("NIFTY", 65, BASE);
   const { ev } = feed(eng, all, { stale: (t) => t >= t1 - 1000 && t < t1 + 20_000 });
   assert.ok(ev[0]!.t >= t1 + 20_000, "no entry while stale");
   assert.equal(ev[0]!.what, "in PE P3");
@@ -138,15 +141,15 @@ test("v5: never acts on a stale quote; the action waits for the next fresh obser
 });
 
 test("v5: both legs moving the same way (gap flat) is no cross and no trade; equal prices are inside the dead band", () => {
-  const eng = new V5Engine("NIFTY", 65);
+  const eng = new V5Engine("NIFTY", 65, BASE);
   assert.equal(feed(eng, series([[0, 100, 102], [300, 140, 142]])).ev.length, 0);
   assert.equal(eng.stats.cycles, 0);
   // touching (gap 0) and going back is not a cross
-  const e2 = new V5Engine("NIFTY", 65);
+  const e2 = new V5Engine("NIFTY", 65, BASE);
   feed(e2, series([[0, 100, 101], [30, 100.5, 100.5], [60, 100, 101]]));
   assert.equal(e2.stats.cycles, 0);
   // through the dead band it is
-  const e3 = new V5Engine("NIFTY", 65);
+  const e3 = new V5Engine("NIFTY", 65, BASE);
   feed(e3, series([[0, 100, 101], [30, 100.5, 100.5], [60, 101.5, 99.5]]));
   assert.equal(e3.stats.cycles, 1);
 });
@@ -154,20 +157,20 @@ test("v5: both legs moving the same way (gap flat) is no cross and no trade; equ
 test("v5: duplicate and out-of-order observations are ignored (no double buy)", () => {
   const all = series(DIAMOND);
   const dup = all.flatMap((x, i) => (i % 3 === 0 ? [x, x] : i > 2 && i % 5 === 0 ? [x, all[i - 2]!] : [x]));
-  assert.deepEqual(feed(new V5Engine("NIFTY", 65), dup).ev, feed(new V5Engine("NIFTY", 65), all).ev);
+  assert.deepEqual(feed(new V5Engine("NIFTY", 65, BASE), dup).ev, feed(new V5Engine("NIFTY", 65, BASE), all).ev);
 });
 
 test("v5: square-off at 15:15, no entry from 15:00, expiry day stops entries at 13:30", () => {
   const at = (h: number, m: number) => Date.UTC(2026, 11, 14, h - 5, m - 30);
-  const late = new V5Engine("NIFTY", 65);
+  const late = new V5Engine("NIFTY", 65, BASE);
   const r = feed(late, series(DIAMOND, at(15, 3))).ev;
   assert.equal(r.filter((e) => e.what.startsWith("in")).length, 0);
   assert.ok(late.stats.windowSkips >= 1);
-  const flat = new V5Engine("NIFTY", 65);
+  const flat = new V5Engine("NIFTY", 65, BASE);
   const f = feed(flat, series([...DIAMOND.slice(0, 5), [900, 104, 98]], at(15, 0))).ev;
   void f;
   // an entry at ~15:01? none (after 15:00). Use 14:58 so the entry happens, then the flat at 15:15
-  const fl2 = new V5Engine("NIFTY", 65);
+  const fl2 = new V5Engine("NIFTY", 65, BASE);
   const keys: Key[] = [...DIAMOND.slice(0, 5), [1200, 104, 98]];
   const ev2 = feed(fl2, series(keys, at(14, 58))).ev;
   assert.equal(ev2[0]!.what, "in PE P3");
@@ -175,19 +178,19 @@ test("v5: square-off at 15:15, no entry from 15:00, expiry day stops entries at 
   assert.equal(out.what, "out PE Pflat");
   assert.equal(minOf(out.t), 15 * 60 + 15);
   // expiry day: last entry 13:30
-  const exp = new V5Engine("NIFTY", 65);
+  const exp = new V5Engine("NIFTY", 65, BASE);
   exp.setProfile({ dte: 0, dayType: "expiry-day", lastEntryMin: 13 * 60 + 30 });
   assert.equal(feed(exp, series(DIAMOND, at(13, 31))).ev.filter((e) => e.what.startsWith("in")).length, 0);
-  const exp2 = new V5Engine("NIFTY", 65);
+  const exp2 = new V5Engine("NIFTY", 65, BASE);
   exp2.setProfile({ dte: 0, dayType: "expiry-day", lastEntryMin: 13 * 60 + 30 });
   assert.equal(feed(exp2, series(DIAMOND, at(13, 20))).ev[0]!.what, "in PE P3");
 });
 
 test("v5: after a restart the restored open trade is held (no second buy) and sold at the next point 2 of its kind", () => {
-  const eng = new V5Engine("NIFTY", 65);
+  const eng = new V5Engine("NIFTY", 65, BASE);
   eng.entriesReady = false; // the restore has not answered yet
   assert.equal(feed(eng, series(DIAMOND.slice(0, 6))).ev.length, 0, "no entry before the restore");
-  const e2 = new V5Engine("NIFTY", 65);
+  const e2 = new V5Engine("NIFTY", 65, BASE);
   e2.restoreOpen(mkOpen("PE", "pe", 97));
   const ev = feed(e2, series(DIAMOND)).ev.map((e) => e.what);
   // cycle 1 is CE on top: the held PE is its bottom kind -> held, nothing bought; cycle 2 (PE top) sells it and buys CE
@@ -199,7 +202,7 @@ test("v5: after a restart the restored open trade is held (no second buy) and so
 });
 
 test("v5: an ATM change mid-cycle keeps the cycle on its pair; the held leg keeps its own contract until its exit", () => {
-  const eng = new V5Engine("NIFTY", 65);
+  const eng = new V5Engine("NIFTY", 65, BASE);
   // run the first cycle on pair A to the point 3 entry (PE of A)
   const a = series(DIAMOND.slice(0, 5));
   const { px } = feed(eng, a);
@@ -227,15 +230,15 @@ test("v5: an ATM change mid-cycle keeps the cycle on its pair; the held leg keep
 test("v5: the disaster stop is off by default and sells at entry × (1 − stop %) when on", () => {
   assert.equal(V5_PARAMS.stopPct, null);
   const fall: Key[] = [[0, 100, 101], [10, 100.5, 100.6], [20, 103, 98], [60, 110, 92], [100, 104, 98], [130, 106, 80], [160, 106, 80]];
-  const off = new V5Engine("NIFTY", 65);
+  const off = new V5Engine("NIFTY", 65, BASE);
   assert.ok(!feed(off, series(fall)).ev.some((e) => e.what.startsWith("out")));
-  const on = new V5Engine("NIFTY", 65, { stopPct: 10 });
+  const on = new V5Engine("NIFTY", 65, { ...BASE, stopPct: 10 });
   const ev = feed(on, series(fall)).ev;
   assert.equal(ev[1]!.what, "out PE Pstop");
 });
 
 test("v5 angle of expansion: slopes in ₹/s and %/min, gap rate, degrees with 10 %/min = 45°, closing rate at the end", () => {
-  const eng = new V5Engine("NIFTY", 65);
+  const eng = new V5Engine("NIFTY", 65, BASE);
   let done: V5Cycle | null = null;
   const px = new Map<string, LegQuote>();
   for (const x of series(DIAMOND)) {
@@ -257,7 +260,7 @@ test("v5 angle of expansion: slopes in ₹/s and %/min, gap rate, degrees with 1
   assert.ok(s.riseAngleDeg! > 0 && s.riseAngleDeg! < 90);
   // the cycle log carries the angle and the actions
   const tr = new CycleTracker("NIFTY", 65);
-  const e2 = new V5Engine("NIFTY", 65);
+  const e2 = new V5Engine("NIFTY", 65, BASE);
   const recs = [];
   const p2 = new Map<string, LegQuote>();
   for (const x of series(DIAMOND)) {
@@ -272,7 +275,7 @@ test("v5 angle of expansion: slopes in ₹/s and %/min, gap rate, degrees with 1
   assert.ok(closed[0]!.v5!.riseAngleDeg! > 0);
   assert.ok(closed[0]!.v5!.entry3Ts != null && closed[0]!.v5!.entry3Kind === "PE");
   assert.ok(closed[1]!.v5!.exit2Ts != null && closed[1]!.v5!.exit2Kind === "PE" && closed[1]!.v5!.exit2PnlReal! > 0);
-  assert.equal(cycleRowOf(closed[0]!).length, 60);
+  assert.equal(cycleRowOf(closed[0]!).length, 61);
   // opening angle: carried into the cycle log, signed per leg, total = |CE| + |PE|
   const v = closed[0]!.v5!;
   assert.ok(v.ceAngleDeg != null && v.peAngleDeg != null && v.openAngleDeg != null);
@@ -354,7 +357,7 @@ test("opening angle: horizontal right from the cross = 0°, atan(Δ₹ / Δmin) 
 });
 
 test("opening angle is set at the peak confirmation from the cross and peak the engine holds, and never changes afterwards", () => {
-  const eng = new V5Engine("NIFTY", 65);
+  const eng = new V5Engine("NIFTY", 65, BASE);
   const px = new Map<string, LegQuote>();
   let atConfirm: { ce: number; pe: number; open: number; top: number; bot: number } | null = null;
   let final: V5Cycle | null = null;
@@ -366,9 +369,11 @@ test("opening angle is set at the peak confirmation from the cross and peak the 
     if (cy && !atConfirm && cy.p23Ts != null) {
       atConfirm = { ce: cy.shape.ceAngleDeg!, pe: cy.shape.peAngleDeg!, open: cy.shape.openAngleDeg!, top: cy.shape.topPeak!, bot: cy.shape.botPeak! };
       // causal: computed from the cross (t0, mid0) and the peak (tMax, topPeak, botPeak) held right now
-      const mins = (cy.tMax - cy.t0) / 60_000;
+      // from where the lines met (crossTs / crossPx, at or before the cycle start), NIFTY scale ₹30 = 1 min
+      assert.ok(cy.shape.crossTs <= cy.t0);
+      const mins = (cy.tMax - cy.shape.crossTs) / 60_000;
       const cePk = cy.topKind === "CE" ? cy.shape.topPeak! : cy.shape.botPeak!;
-      assert.ok(Math.abs(cy.shape.ceAngleDeg! - (Math.atan((cePk - cy.shape.mid0) / mins) * 180) / Math.PI) < 1e-9);
+      assert.ok(Math.abs(cy.shape.ceAngleDeg! - (Math.atan((cePk - cy.shape.crossPx) / 30 / mins) * 180) / Math.PI) < 1e-9);
     }
     if (before && before !== eng.cyc && !final) final = before;
   }
@@ -384,4 +389,58 @@ test("opening angle is set at the peak confirmation from the cross and peak the 
   // the top leg went up and the bottom leg down from the cross
   const topIsCe = final!.topKind === "CE";
   assert.ok((topIsCe ? atConfirm!.ce : atConfirm!.pe) > 0 && (topIsCe ? atConfirm!.pe : atConfirm!.ce) < 0);
+});
+
+
+/** Every cycle the engine opened while fed (in order). */
+function cyclesOf(eng: V5Engine, obs: { t: number; ce: number; pe: number; ids: [string, string] }[]): V5Cycle[] {
+  const seen: V5Cycle[] = [];
+  const px = new Map<string, LegQuote>();
+  for (const x of obs) {
+    for (const [id, v] of [[x.ids[0], x.ce], [x.ids[1], x.pe]] as const) px.set(id, { id, ltp: v, t: x.t, quote: { bid: v - 0.05, ask: v + 0.05, t: x.t } });
+    eng.step({ t: x.t, minute: minOf(x.t), ce: px.get(x.ids[0])!, pe: px.get(x.ids[1])!, strike: 26000, future: 26000 }, (id) => px.get(id));
+    if (eng.cyc && seen[seen.length - 1] !== eng.cyc) seen.push(eng.cyc);
+  }
+  return seen;
+}
+
+test("NIFTY separation band: wiggles around CE = PE start no cycle (the plain dead band starts many); a real separation starts one, its cross is where the lines met", () => {
+  const keys: Key[] = [[0, 100, 101]];
+  for (let s = 10; s <= 70; s += 2) keys.push([s, s % 4 === 2 ? 100.75 : 100.25, s % 4 === 2 ? 100.25 : 100.75]); // CE − PE ±0.5, every 2 s
+  keys.push([72, 100.5, 100.5], [100, 106, 95], [140, 104, 97]);
+  const obs = series(keys);
+  const plain = cyclesOf(new V5Engine("NIFTY", 65, BASE), obs);
+  assert.ok(plain.length >= 10, "dead band only: a cycle per wiggle (" + plain.length + ")");
+  const eng = new V5Engine("NIFTY", 65);
+  assert.ok(eng.params.sepK > 0 && eng.params.confRetrace > 0 && eng.params.confHoldSec > 0, "NIFTY defaults on");
+  assert.equal(new V5Engine("TCS", 175).params.sepK, 0, "stocks unchanged");
+  const cys = cyclesOf(eng, obs);
+  assert.equal(cys.length, 1, "one cycle: the real separation");
+  const c = cys[0]!;
+  assert.equal(c.topKind, "CE");
+  assert.ok(c.t0 > T0 + 72_000, "started once the gap left the band");
+  assert.ok(c.shape.crossTs <= T0 + 72_000 && c.shape.crossTs >= T0 + 68_000, "cross = the last time the lines met");
+  assert.ok(Math.abs(c.shape.crossPx - 100.5) < 0.3);
+});
+
+test("NIFTY smart peak: a small dip that is followed by a wider gap is not the peak; the pull-back must be ≥ 40 % of the widening and hold 10 s", () => {
+  // cross at ~10 s, gap 10 at 60 s, dips to 8 (pull 2 ≥ θ but < 40 % of the widening), widens to 16 at 120 s, then pulls back and stays
+  const keys: Key[] = [[0, 100, 101], [10, 100.5, 100.5], [60, 105.5, 95.5], [66, 104.5, 96.5], [72, 104.5, 96.5], [120, 108.5, 92.5], [130, 105, 96], [200, 105, 96], [240, 99, 102]];
+  const obs = series(keys);
+  const plain = cyclesOf(new V5Engine("NIFTY", 65, BASE), obs).find((c) => c.p23Ts != null)!;
+  assert.equal(plain.p23PeakTs, T0 + 60_000, "plain θ rule takes the first dip");
+  const smart = cyclesOf(new V5Engine("NIFTY", 65), obs).find((c) => c.p23Ts != null)!;
+  assert.equal(smart.p23PeakTs, T0 + 120_000, "waits for the widest point");
+  assert.ok(smart.p23Ts! - smart.p23PeakTs! >= 10_000, "the pull-back held 10 s");
+  // causal: a prefix ending before the widest point confirms nothing
+  const pre = cyclesOf(new V5Engine("NIFTY", 65), obs.filter((x) => x.t < T0 + 119_000));
+  assert.ok(pre.every((c) => c.p23Ts == null));
+});
+
+test("opening angle scale: NIFTY ₹30 = 1 min, stocks ₹1 = 1 min", () => {
+  assert.equal(angleScaleOf("NIFTY"), 30);
+  assert.equal(angleScaleOf("TCS"), 1);
+  // a ₹30 move in 1 minute is 45° on NIFTY
+  assert.ok(Math.abs(openingAngles(100, 0, 60_000, 130, 70, 30)!.ce - 45) < 1e-9);
+  assert.ok(Math.abs(openingAngles(100, 0, 60_000, 130, 70, 30)!.open - 90) < 1e-9);
 });
