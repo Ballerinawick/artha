@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { angleLabel, angleSplit, cyclePoints, shapeTitle, strikeAt, v5Marks, type CycleMark } from "./cycle-points.ts";
+import { angleLabel, angleSplit, cyclePoints, nearestOnSegs, shapeTitle, strikeAt, v5Marks, type CycleMark } from "./cycle-points.ts";
 
 const T = Date.UTC(2026, 11, 9, 5, 30);
 const mk = (o: Partial<CycleMark> & { startTs: number }): CycleMark => ({
@@ -31,4 +31,45 @@ test("angle label is the total opening; the split (CE / PE, signed) is in the ti
   assert.equal(m.peaks[0]!.label, "∠60°");
   assert.equal(m.peaks[0]!.topKind, "CE");
   assert.equal(m.crosses.length, 1);
+});
+
+
+test("v5 marks sit on the lines: ▼ 2 out on the point 2 and ▲ 3 in on the point 3 of the cycle that traded, fills in the title only", () => {
+  const v5 = (o: Record<string, unknown>) => ({ crossPx: 100, crossTs: null, peakTopPx: 110, peakBotPx: 90, ceAngleDeg: 30, peAngleDeg: -30, openAngleDeg: 60, entry3Ts: null, exit2Ts: null, ...o }) as unknown as CycleMark["v5"];
+  const a = mk({ startTs: T, strike: 2700, p23PeakTs: T + 60_000, p23Ts: T + 75_000, v5: v5({ entry3Ts: T + 75_000, entry3Kind: "PE", entry3Fill: 90.1, exit2Ts: T + 75_000, exit2Kind: "CE", exit2Fill: 109.9, exit2PnlReal: 500 }) });
+  // b runs on 2700 while the chart already shows 2720: its marks are anchored in time on the plotted lines
+  const b = mk({ startTs: T + 600_000, strike: 2700, topKind: "PE", p23PeakTs: T + 700_000, p23Ts: T + 710_000, v5: v5({ peakTopPx: 140, peakBotPx: 40, exit2Ts: T + 710_000, exit2Kind: "PE", exit2Fill: 139 }) });
+  const trades = [
+    { id: "t1", leg: "B", kind: "CE", strike: 2700, entryTs: T - 100_000, entryFill: 95, exitTs: T + 75_000, exitFill: 109.9, status: "closed", exitWhy: "point 2", circleTs: null, entryPoint: "3", exitPoint: "2", entryLtp: 95, exitLtp: 110, ruleVer: "v5", pnlReal: 500, pnlApp: 600 },
+    { id: "t2", leg: "B", kind: "PE", strike: 2700, entryTs: T + 75_000, entryFill: 90.1, exitTs: T + 710_000, exitFill: 139, status: "closed", exitWhy: "point 2", circleTs: null, entryPoint: "3", exitPoint: "2", entryLtp: 90, exitLtp: 140, ruleVer: "v5", pnlReal: 3000, pnlApp: 3100 },
+    { id: "t3", leg: "B", kind: "CE", strike: 2720, entryTs: T + 710_000, entryFill: 50, exitTs: T + 900_000, exitFill: 52, status: "closed", exitWhy: "flat 15:15", circleTs: null, entryPoint: "3", exitPoint: "flat", entryLtp: 50, exitLtp: 52, ruleVer: "v5", pnlReal: 50, pnlApp: 60 },
+  ] as never;
+  const steps = [{ t: T - 60_000, strike: 2700 }, { t: T + 300_000, strike: 2720 }] as never;
+  const lineAt = (k: "CE" | "PE", t: number) => (t < T + 300_000 ? (k === "CE" ? 110 : 90) : k === "CE" ? 55 : 60);
+  const m = v5Marks([a, b], { t0: T - 1, t1: T + 3_600_000 }, { lineStrike: (t) => strikeAt(steps, t), lineAt, trades });
+  const out = m.acts.filter((x) => !x.up), ins = m.acts.filter((x) => x.up);
+  const aOut = out.find((x) => x.key === a.id + "|o")!, aIn = ins.find((x) => x.key === a.id + "|i")!;
+  assert.equal(aOut.t, T + 60_000); assert.equal(aOut.y, 110); // on point 2 (top leg) of cycle a
+  assert.equal(aIn.t, T + 60_000); assert.equal(aIn.y, 90); // on point 3 (bottom leg), the same moment
+  assert.ok(aOut.title.includes("109.90") && aIn.title.includes("90.10"), "fills in the title");
+  const bOut = out.find((x) => x.key === b.id + "|o")!;
+  assert.equal(bOut.t, T + 700_000);
+  assert.equal(bOut.y, 60, "anchored on the plotted PE line, not at ₹140 of the old strike");
+  assert.ok(bOut.title.includes("runs on 2700") && !bOut.tag.includes("@"), "strike only in the title");
+  const pb = m.peaks.find((p) => p.key === b.id + "|p")!;
+  assert.deepEqual([pb.top, pb.bot], [60, 55]);
+  // the 15:15 flat exit (no cycle) is on the line of its kind at that time
+  const flat = m.acts.find((x) => x.key === "t3|o")!;
+  assert.equal(flat.y, 55); assert.equal(flat.tag, "flat");
+  // every mark is on a line value
+  for (const x of m.acts) assert.ok([110, 90, 55, 60].includes(x.y), x.key + " off the lines at " + x.y);
+});
+
+test("cross mark at crossTs (where the lines met) when the row has it; nearestOnSegs reads the drawn line", () => {
+  const c = mk({ startTs: T + 30_000, v5: { crossPx: 100, crossTs: T + 5_000, peakTopPx: null, peakBotPx: null } as never });
+  assert.equal(v5Marks([c], { t0: T - 1, t1: T + 600_000 }).crosses[0]!.t, T + 5_000);
+  const segs = [[{ t: 0, v: 1 }, { t: 10_000, v: 2 }, { t: 20_000, v: 3 }], [{ t: 500_000, v: 9 }]];
+  assert.equal(nearestOnSegs(segs, 12_000), 2);
+  assert.equal(nearestOnSegs(segs, 490_000), 9);
+  assert.equal(nearestOnSegs(segs, 250_000), null);
 });

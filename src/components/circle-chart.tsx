@@ -3,7 +3,7 @@ import { loadCircleDay, type CircleDay } from "@/lib/dhan/circle-api";
 import { nextDelay, shortError, SingleFlight } from "@/lib/dhan/circle-poll";
 import { atmLines, checkTrades, circlesOf, clock, groupByCircle, marketSteps, paritySteps, replayDay, type Check, type Circle, type Step, type TapeLeg } from "@/lib/dhan/circle-chart";
 import { cn } from "@/lib/utils";
-import { strikeAt, v5Marks } from "@/lib/dhan/cycle-points";
+import { nearestOnSegs, strikeAt, v5Marks } from "@/lib/dhan/cycle-points";
 import { useLiveStream } from "@/lib/dhan/use-live";
 
 /** Read-only chart: the CE and PE of the pair the paper strategy watches (NIFTY: the weekly parity ATM; 1-minute closes,
@@ -276,7 +276,6 @@ export function CircleChart() {
   const nowEdge = today && data ? Math.min(view.t1, data.serverNow) : view.t1;
   const yVals = [
     ...visible.map((p) => p.v),
-    ...cycleTrades.flatMap((t) => [t.entryTs >= view.t0 && t.entryTs <= view.t1 ? (t.entryLtp ?? t.entryFill ?? NaN) : NaN, t.exitTs && t.exitTs >= view.t0 && t.exitTs <= view.t1 ? (t.exitLtp ?? t.exitFill ?? NaN) : NaN]),
   ].filter((v) => Number.isFinite(v));
   const lo = yVals.length ? Math.min(...yVals) : 0;
   const hi = yVals.length ? Math.max(...yVals) : 1;
@@ -292,7 +291,8 @@ export function CircleChart() {
 
   // Old desk circles (1-minute closes, desk ATM): only on request, and only on the desk's own lines.
   const circles = showDesk && (strikeView === "desk" || (strikeView === "strategy" && symbol !== "NIFTY")) ? (model?.circles ?? []).filter((c) => c.t >= view.t0 && c.t <= view.t1) : [];
-  const marks5 = v5Marks(cycleCycles, view, (t) => strikeAt(drawSteps, t));
+  // Marks always sit on the drawn lines (a cycle on another strike is anchored in time on the plotted pair; its strike is in the title).
+  const marks5 = v5Marks(cycleCycles, view, { lineStrike: (t) => strikeAt(drawSteps, t), lineAt: (k, t) => nearestOnSegs(k === "CE" ? drawn.ce : drawn.pe, t), trades: cycleTrades });
   // Cycle marks: small circles (cross, point 2, point 3), the ∠ total, ▲ 3 in and ▼ 2 out. Labels take the first free spot
   // inside the plot (never clipped at the edges, never on top of another label or mark); a label that fits nowhere is left out
   // (its mark keeps the full text as a tooltip / tap title).
@@ -301,19 +301,12 @@ export function CircleChart() {
     const obstacles: Box[] = [];
     for (const m of marks5.crosses) obstacles.push({ x: x(m.t) - 5, y: y(m.px) - 5, w: 10, h: 10 });
     for (const m of marks5.peaks) obstacles.push({ x: x(m.t) - 6, y: y(m.top) - 6, w: 12, h: 12 }, { x: x(m.t) - 6, y: y(m.bot) - 6, w: 12, h: 12 });
-    const tris: { key: string; up: boolean; cx: number; cy: number; leg: "CE" | "PE"; tag: string; title: string; point: string; off: boolean }[] = [];
-    for (const t of cycleTrades) {
-      const ein = t.entryLtp ?? t.entryFill;
-      const eout = t.exitLtp ?? t.exitFill;
-      const title = `paper v5 ${t.kind} ${t.strike} · in ${clock(t.entryTs)} @ ${money(t.entryLtp)} (fill ${money(t.entryFill)})${t.exitTs ? ` · out ${clock(t.exitTs)} @ ${money(t.exitLtp)} (fill ${money(t.exitFill)}, ${t.exitWhy ?? ""}) · real ₹${t.pnlReal?.toFixed(0) ?? "–"}` : " · holding"}`;
-      if (ein != null && t.entryTs >= view.t0 && t.entryTs <= view.t1) tris.push({ key: `i${t.id}`, up: true, cx: x(t.entryTs), cy: y(ein) + 8, leg: t.kind, tag: `${t.entryPoint ?? "3"} in${strikeAt(drawSteps, t.entryTs) !== t.strike ? ` @${t.strike}` : ""}`, title, point: t.entryPoint ?? "3", off: strikeAt(drawSteps, t.entryTs) !== t.strike });
-      if (t.exitTs != null && eout != null && t.exitTs >= view.t0 && t.exitTs <= view.t1)
-        tris.push({ key: `o${t.id}`, up: false, cx: x(t.exitTs), cy: y(eout) - 8, leg: t.kind, tag: (t.exitPoint === "flat" ? "flat" : `${t.exitPoint ?? "2"} out`) + (strikeAt(drawSteps, t.exitTs) !== t.strike ? ` @${t.strike}` : ""), title, point: t.exitPoint ?? "2", off: strikeAt(drawSteps, t.exitTs) !== t.strike });
-    }
+    // ▲ just below the point 3 circle, ▼ just above the point 2 circle (the same moment: the exit of one leg and the entry of the next)
+    const tris = marks5.acts.map((a) => ({ key: a.key, up: a.up, cx: x(a.t), cy: a.up ? y(a.y) + 11 : y(a.y) - 11, leg: a.kind, tag: a.tag, title: a.title, point: a.point }));
     for (const q of tris) obstacles.push({ x: q.cx - 5, y: q.cy - 5, w: 10, h: 10 });
     const items: LabelItem[] = [];
     for (const m of [...marks5.peaks].filter((m) => m.label).sort((a, b) => a.t - b.t)) {
-      const w = ((m.label ?? "").length + (m.off ? 7 : 0)) * 5.4 + 2, h = 11, px = x(m.t), py = y(m.top);
+      const w = (m.label ?? "").length * 5.4 + 2, h = 11, px = x(m.t), py = y(m.top);
       items.push({ key: m.key, w, h, cands: [{ x: px + 8, y: py - 15 }, { x: px + 8, y: py + 3 }, { x: px - w - 8, y: py - 15 }, { x: px - w - 8, y: py + 3 }, { x: px - w / 2, y: py - 26 }] });
     }
     for (const q of tris) {
@@ -323,7 +316,7 @@ export function CircleChart() {
         : [{ x: q.cx + 7, y: q.cy - 9 }, { x: q.cx - w - 7, y: q.cy - 9 }, { x: q.cx - w / 2, y: q.cy - 18 }] });
     }
     return { tris, spots: placeFirstFit(items, obstacles, bounds) };
-  }, [marks5, cycleTrades, drawSteps, view.t0, view.t1, width, y0, y1]);
+  }, [marks5, view.t0, view.t1, width, y0, y1]);
   const right = width - PAD.r;
   const markText = new Set(
     [...placeLabels(lines.strikeMarks, (m) => ({ x: x(m.t) + 4, y: 0, w: `@${m.strike}`.length * 6 + 8, h: 12 }))].map((m) => m.t),
@@ -613,7 +606,7 @@ export function CircleChart() {
               {showCycles ? (
                 <g data-v5-marks="1">
                   {marks5.crosses.map((m) => (
-                    <g key={m.key} data-cross-mark="1" opacity={m.off ? 0.5 : 1}>
+                    <g key={m.key} data-cross-mark="1">
                       <title>{m.title}</title>
                       <circle cx={x(m.t)} cy={y(m.px)} r="4" fill="var(--color-bg)" fillOpacity="0.6" stroke="var(--color-fg)" strokeWidth="1.4" />
                     </g>
@@ -623,13 +616,13 @@ export function CircleChart() {
                     const botC = m.topKind === "CE" ? "var(--color-down)" : "var(--color-up)";
                     const spot = lay.spots.get(m.key);
                     return (
-                      <g key={m.key} data-peak-mark="1" opacity={m.off ? 0.6 : 1}>
+                      <g key={m.key} data-peak-mark="1">
                         <title>{m.title}</title>
                         <circle cx={x(m.t)} cy={y(m.top)} r="5" fill={topC} stroke="var(--color-bg)" strokeWidth="1" />
                         <circle cx={x(m.t)} cy={y(m.bot)} r="5" fill={botC} stroke="var(--color-bg)" strokeWidth="1" />
                         <text x={x(m.t)} y={y(m.top) + 3} fontSize="8" fontWeight="700" textAnchor="middle" fill="var(--color-bg)">2</text>
                         <text x={x(m.t)} y={y(m.bot) + 3} fontSize="8" fontWeight="700" textAnchor="middle" fill="var(--color-bg)">3</text>
-                        {m.label && spot ? <text x={spot.x} y={spot.y + 9} fontSize="9.5" fontWeight="600" fill="var(--color-warn)" stroke="var(--color-bg)" strokeWidth="3" strokeLinejoin="round" paintOrder="stroke" data-angle-label="1">{m.label}{m.off ? <tspan fontWeight="400" fill="var(--color-muted)"> @{m.off}</tspan> : null}</text> : null}
+                        {m.label && spot ? <text x={spot.x} y={spot.y + 9} fontSize="9.5" fontWeight="600" fill="var(--color-warn)" stroke="var(--color-bg)" strokeWidth="3" strokeLinejoin="round" paintOrder="stroke" data-angle-label="1">{m.label}</text> : null}
                       </g>
                     );
                   })}
@@ -637,7 +630,7 @@ export function CircleChart() {
                     const c = q.leg === "CE" ? "var(--color-up)" : "var(--color-down)";
                     const spot = lay.spots.get(q.key);
                     return (
-                      <g key={q.key} opacity={q.off ? 0.65 : 1} {...(q.up ? { "data-cycle-entry": q.point } : { "data-cycle-exit": q.point })}>
+                      <g key={q.key} {...(q.up ? { "data-cycle-entry": q.point } : { "data-cycle-exit": q.point })}>
                         <title>{q.title}</title>
                         <path d={tri(q.cx, q.cy, q.up)} fill={c} stroke="var(--color-bg)" strokeWidth="1" />
                         {spot ? <text x={spot.x} y={spot.y + 9} fontSize="9" fill={c} stroke="var(--color-bg)" strokeWidth="3" strokeLinejoin="round" paintOrder="stroke" >{q.tag}</text> : null}
@@ -1025,7 +1018,7 @@ function Legend({ showCycles, showDesk, tune, frame, history, cut, server, bread
       <span><span className="text-up">━</span> CE · <span className="text-down">━</span> PE (line breaks at a strike change, <span className="text-fg">@strike</span>)</span>
       {showCycles ? (
         <span>
-          <span className="text-fg">○</span> cross · <span className="text-fg">②</span> top <span className="text-fg">③</span> bottom at max gap · <span className="text-warn">∠</span> opening angle (tap: CE / PE) · <span className="text-fg">▲</span> 3 in · <span className="text-fg">▼</span> 2 out · faded = on another strike
+          <span className="text-fg">○</span> cross · <span className="text-fg">②</span> top <span className="text-fg">③</span> bottom at max gap · <span className="text-warn">∠</span> opening angle (tap: CE / PE) · <span className="text-fg">▲</span> 3 in · <span className="text-fg">▼</span> 2 out (tap a mark for its fill)
         </span>
       ) : null}
       <span>Pinch or wheel: zoom · drag: pan · Reset</span>
