@@ -83,10 +83,13 @@ function dte(day: string, exp: string, tradingDays: Set<string>): number {
 type Cfg = { name: string; rule?: "v5"; params: Record<string, unknown> };
 // v5 on 1-minute bars: one observation per minute, so a quote is "fresh" for the bar it came from (staleMs = STALE_MIN).
 const V5_STALE = STALE_MIN * 60000 + 1;
-const CONFIGS: Cfg[] = [
-  { name: "v4", params: { ...V4_PARAMS, dirSec: 60 } },
-  ...[2, 3, 6].map((k) => ({ name: "v5_k" + k, rule: "v5" as const, params: { k, staleMs: V5_STALE } })),
-];
+// CONFIGS=file.json: [{ name, params }] v5 configs instead of the default set (staleMs is set to the bar rule here).
+const CONFIGS: Cfg[] = process.env.CONFIGS
+  ? (JSON.parse(readFileSync(process.env.CONFIGS, "utf8")) as Cfg[]).map((c) => ({ name: c.name, rule: "v5" as const, params: { ...c.params, staleMs: V5_STALE } }))
+  : [
+      { name: "v4", params: { ...V4_PARAMS, dirSec: 60 } },
+      ...[2, 3, 6].map((k) => ({ name: "v5_k" + k, rule: "v5" as const, params: { k, staleMs: V5_STALE } })),
+    ];
 type TradeRow = { cfg: string; sym: string; day: string; expiry: string; near: boolean; dte: number; dayType: string; exit: string; app: number; real: number; entryTs: number; exitTs: number; kind: string; staleExit: boolean; entryLtp: number };
 type CycRow = { sym: string; day: string; near: boolean; t0: number; end: number; maxGap: number; mid: number; pct: number; reached2: boolean; beats3x: boolean };
 
