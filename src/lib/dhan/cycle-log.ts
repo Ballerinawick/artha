@@ -88,6 +88,7 @@ export type CycleV5 = {
   crossPx: number; peakTopPx: number | null; peakBotPx: number | null;
   topSlope: number | null; botSlope: number | null; topSlopePctMin: number | null; botSlopePctMin: number | null;
   gapRate: number | null; riseAngleDeg: number | null; closeRate: number | null; closeAngleDeg: number | null; theta: number | null;
+  ceAngleDeg: number | null; peAngleDeg: number | null; openAngleDeg: number | null;
   entry3Ts: number | null; entry3Kind: string | null; entry3Px: number | null; entry3Fill: number | null;
   exit2Ts: number | null; exit2Kind: string | null; exit2Px: number | null; exit2Fill: number | null; exit2PnlReal: number | null; exit2PnlApp: number | null;
 };
@@ -96,9 +97,10 @@ export function v5Of(cy: AnyCycle): CycleV5 | null {
   if (!cy.shape || !cy.v5) return null;
   const s = cy.shape, v = cy.v5;
   return {
-    crossPx: s.mid0, peakTopPx: cy.p23Ts != null ? s.topPeak : null, peakBotPx: cy.p23Ts != null ? s.botPeak : null,
+    crossPx: s.mid0, peakTopPx: cy.p23Ts != null ? s.p23Top : null, peakBotPx: cy.p23Ts != null ? s.p23Bot : null,
     topSlope: s.topSlope, botSlope: s.botSlope, topSlopePctMin: s.topSlopePctMin, botSlopePctMin: s.botSlopePctMin,
     gapRate: s.gapRate, riseAngleDeg: s.riseAngleDeg, closeRate: s.closeRate, closeAngleDeg: s.closeAngleDeg, theta: v.theta,
+    ceAngleDeg: s.ceAngleDeg, peAngleDeg: s.peAngleDeg, openAngleDeg: s.openAngleDeg,
     entry3Ts: v.entry?.ts ?? null, entry3Kind: v.entry?.kind ?? null, entry3Px: v.entry?.ltp ?? null, entry3Fill: v.entry?.fill ?? null,
     exit2Ts: v.exit?.ts ?? null, exit2Kind: v.exit?.kind ?? null, exit2Px: v.exit?.ltp ?? null, exit2Fill: v.exit?.fill ?? null,
     exit2PnlReal: v.exit?.pnlReal ?? null, exit2PnlApp: v.exit?.pnlApp ?? null,
@@ -112,6 +114,8 @@ export const V5_COLS: [string, keyof CycleV5][] = [
   ["gap_rate", "gapRate"], ["rise_angle_deg", "riseAngleDeg"], ["close_rate", "closeRate"], ["close_angle_deg", "closeAngleDeg"], ["theta", "theta"],
   ["entry3_ts", "entry3Ts"], ["entry3_kind", "entry3Kind"], ["entry3_px", "entry3Px"], ["entry3_fill", "entry3Fill"],
   ["exit2_ts", "exit2Ts"], ["exit2_kind", "exit2Kind"], ["exit2_px", "exit2Px"], ["exit2_fill", "exit2Fill"], ["exit2_pnl_real", "exit2PnlReal"], ["exit2_pnl_app", "exit2PnlApp"],
+  // opening angle (information only; 1 ₹ = 1 min): CE and PE from the cross to the peak, and the total opening
+  ["ce_angle_deg", "ceAngleDeg"], ["pe_angle_deg", "peAngleDeg"], ["open_angle_deg", "openAngleDeg"],
 ];
 /** SQL type of each v5 column (schema in nifty-db.server.ts must match). */
 export function v5ColType(col: string): string {

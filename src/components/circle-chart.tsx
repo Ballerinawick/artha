@@ -3,7 +3,7 @@ import { loadCircleDay, type CircleDay } from "@/lib/dhan/circle-api";
 import { nextDelay, shortError, SingleFlight } from "@/lib/dhan/circle-poll";
 import { atmLines, checkTrades, circlesOf, clock, groupByCircle, marketSteps, paritySteps, replayDay, type Check, type Circle, type Step, type TapeLeg } from "@/lib/dhan/circle-chart";
 import { cn } from "@/lib/utils";
-import { cyclePoints, strikeAt, v5Marks } from "@/lib/dhan/cycle-points";
+import { strikeAt, v5Marks } from "@/lib/dhan/cycle-points";
 import { useLiveStream } from "@/lib/dhan/use-live";
 
 /** Read-only chart: the CE and PE of the pair the paper strategy watches (NIFTY: the weekly parity ATM; 1-minute closes,
@@ -271,15 +271,12 @@ export function CircleChart() {
   }, [ltp, liveTrace]);
   const tailPts: Pt[] = tail ? [...(tail.ce != null ? [{ t: tail.t, v: tail.ce }] : []), ...(tail.pe != null ? [{ t: tail.t, v: tail.pe }] : [])] : [];
   const visible = [...drawn.ce, ...drawn.pe, tailPts].flat().filter((p) => p.t >= view.t0 && p.t <= view.t1);
-  const fills = (data?.fills ?? []).filter((f) => f.avgPrice != null && (f.fillTs ?? f.seenTs) != null);
-  const paper = data?.paper ?? [];
   const cycleCycles = showCycles ? (data?.cycleMarks?.cycles ?? []) : [];
-  const cycleTrades = showCycles ? (data?.cycleMarks?.trades ?? []) : [];
+  const cycleTrades = showCycles ? (data?.cycleMarks?.trades ?? []).filter((t) => t.ruleVer === "v5") : [];
   const nowEdge = today && data ? Math.min(view.t1, data.serverNow) : view.t1;
   const yVals = [
     ...visible.map((p) => p.v),
     ...cycleTrades.flatMap((t) => [t.entryTs >= view.t0 && t.entryTs <= view.t1 ? (t.entryLtp ?? t.entryFill ?? NaN) : NaN, t.exitTs && t.exitTs >= view.t0 && t.exitTs <= view.t1 ? (t.exitLtp ?? t.exitFill ?? NaN) : NaN]),
-    ...paper.flatMap((t) => [t.entryTs >= view.t0 && t.entryTs <= view.t1 ? t.entry : NaN, t.exitTs && t.exitTs >= view.t0 && t.exitTs <= view.t1 ? (t.exit ?? NaN) : NaN]),
   ].filter((v) => Number.isFinite(v));
   const lo = yVals.length ? Math.min(...yVals) : 0;
   const hi = yVals.length ? Math.max(...yVals) : 1;
@@ -295,10 +292,38 @@ export function CircleChart() {
 
   // Old desk circles (1-minute closes, desk ATM): only on request, and only on the desk's own lines.
   const circles = showDesk && (strikeView === "desk" || (strikeView === "strategy" && symbol !== "NIFTY")) ? (model?.circles ?? []).filter((c) => c.t >= view.t0 && c.t <= view.t1) : [];
-  const marks5 = v5Marks(cycleCycles, view);
-  const angleText = new Set(
-    [...placeLabels([...marks5.peaks].filter((m) => m.label).sort((a, b) => a.t - b.t), (m) => ({ x: x(m.t) + 5, y: y(m.top) - 16, w: (m.label ?? "").length * 6.2 + 4, h: 12 }))].map((m) => m.key),
-  );
+  const marks5 = v5Marks(cycleCycles, view, (t) => strikeAt(drawSteps, t));
+  // Cycle marks: small circles (cross, point 2, point 3), the ∠ total, ▲ 3 in and ▼ 2 out. Labels take the first free spot
+  // inside the plot (never clipped at the edges, never on top of another label or mark); a label that fits nowhere is left out
+  // (its mark keeps the full text as a tooltip / tap title).
+  const lay = useMemo(() => {
+    const bounds = { x0: PAD.l + 1, x1: width - PAD.r - 1, y0: PAD.t + 1, y1: PAD.t + plotH - 1 };
+    const obstacles: Box[] = [];
+    for (const m of marks5.crosses) obstacles.push({ x: x(m.t) - 5, y: y(m.px) - 5, w: 10, h: 10 });
+    for (const m of marks5.peaks) obstacles.push({ x: x(m.t) - 6, y: y(m.top) - 6, w: 12, h: 12 }, { x: x(m.t) - 6, y: y(m.bot) - 6, w: 12, h: 12 });
+    const tris: { key: string; up: boolean; cx: number; cy: number; leg: "CE" | "PE"; tag: string; title: string; point: string; off: boolean }[] = [];
+    for (const t of cycleTrades) {
+      const ein = t.entryLtp ?? t.entryFill;
+      const eout = t.exitLtp ?? t.exitFill;
+      const title = `paper v5 ${t.kind} ${t.strike} · in ${clock(t.entryTs)} @ ${money(t.entryLtp)} (fill ${money(t.entryFill)})${t.exitTs ? ` · out ${clock(t.exitTs)} @ ${money(t.exitLtp)} (fill ${money(t.exitFill)}, ${t.exitWhy ?? ""}) · real ₹${t.pnlReal?.toFixed(0) ?? "–"}` : " · holding"}`;
+      if (ein != null && t.entryTs >= view.t0 && t.entryTs <= view.t1) tris.push({ key: `i${t.id}`, up: true, cx: x(t.entryTs), cy: y(ein) + 8, leg: t.kind, tag: `${t.entryPoint ?? "3"} in${strikeAt(drawSteps, t.entryTs) !== t.strike ? ` @${t.strike}` : ""}`, title, point: t.entryPoint ?? "3", off: strikeAt(drawSteps, t.entryTs) !== t.strike });
+      if (t.exitTs != null && eout != null && t.exitTs >= view.t0 && t.exitTs <= view.t1)
+        tris.push({ key: `o${t.id}`, up: false, cx: x(t.exitTs), cy: y(eout) - 8, leg: t.kind, tag: (t.exitPoint === "flat" ? "flat" : `${t.exitPoint ?? "2"} out`) + (strikeAt(drawSteps, t.exitTs) !== t.strike ? ` @${t.strike}` : ""), title, point: t.exitPoint ?? "2", off: strikeAt(drawSteps, t.exitTs) !== t.strike });
+    }
+    for (const q of tris) obstacles.push({ x: q.cx - 5, y: q.cy - 5, w: 10, h: 10 });
+    const items: LabelItem[] = [];
+    for (const m of [...marks5.peaks].filter((m) => m.label).sort((a, b) => a.t - b.t)) {
+      const w = ((m.label ?? "").length + (m.off ? 7 : 0)) * 5.4 + 2, h = 11, px = x(m.t), py = y(m.top);
+      items.push({ key: m.key, w, h, cands: [{ x: px + 8, y: py - 15 }, { x: px + 8, y: py + 3 }, { x: px - w - 8, y: py - 15 }, { x: px - w - 8, y: py + 3 }, { x: px - w / 2, y: py - 26 }] });
+    }
+    for (const q of tris) {
+      const w = q.tag.length * 5.2 + 2, h = 11;
+      items.push({ key: q.key, w, h, cands: q.up
+        ? [{ x: q.cx + 7, y: q.cy - 2 }, { x: q.cx - w - 7, y: q.cy - 2 }, { x: q.cx - w / 2, y: q.cy + 6 }]
+        : [{ x: q.cx + 7, y: q.cy - 9 }, { x: q.cx - w - 7, y: q.cy - 9 }, { x: q.cx - w / 2, y: q.cy - 18 }] });
+    }
+    return { tris, spots: placeFirstFit(items, obstacles, bounds) };
+  }, [marks5, cycleTrades, drawSteps, view.t0, view.t1, width, y0, y1]);
   const right = width - PAD.r;
   const markText = new Set(
     [...placeLabels(lines.strikeMarks, (m) => ({ x: x(m.t) + 4, y: 0, w: `@${m.strike}`.length * 6 + 8, h: 12 }))].map((m) => m.t),
@@ -568,20 +593,6 @@ export function CircleChart() {
                       strokeOpacity="0.45" strokeDasharray="4 3" data-desk-hold={t.id} />
                   ))
                 : null}
-              {cycleTrades.map((t) => (
-                <rect key={`cb${t.id}`} x={x(t.entryTs)} y={PAD.t} width={Math.max(1, x(t.exitTs ?? nowEdge) - x(t.entryTs))} height={plotH}
-                  fill={t.kind === "CE" ? "var(--color-up)" : "var(--color-down)"} fillOpacity={t.exitTs == null ? 0.2 : 0.14} data-cycle-hold={t.id} />
-              ))}
-              {cyclePoints(cycleCycles, view, (t) => strikeAt(drawSteps, t)).map((m) => (
-                <g key={`cp${m.key}`} data-cycle-point={m.label}>
-                  <title>{m.title}</title>
-                  <line x1={x(m.t)} x2={x(m.t)} y1={PAD.t} y2={PAD.t + plotH} stroke={m.small ? "var(--color-subtle)" : m.label === "2/3" ? "var(--color-warn)" : "var(--color-fg)"}
-                    strokeOpacity={m.small ? 0.45 : 0.7} strokeDasharray={m.label === "2/3" ? "2 3" : "5 3"} />
-                  <text x={x(m.t) + 3} y={PAD.t + plotH - 4} fontSize="10" fontWeight="600" fill={m.small ? "var(--color-subtle)" : m.label === "2/3" ? "var(--color-warn)" : "var(--color-fg)"}>
-                    {m.label}{m.strikeNote ? ` @${m.strikeNote}` : ""}
-                  </text>
-                </g>
-              ))}
               {lines.strikeMarks.map((m) => (
                 <g key={`s${m.t}`} data-strike-switch={m.strike}>
                   {markText.has(m.t) ? <text x={x(m.t) + 4} y={PAD.t + 10} fontSize="10" fill="var(--color-muted)">@{m.strike}</text> : null}
@@ -599,60 +610,42 @@ export function CircleChart() {
                 </g>
               ) : null}
               {circles.map((c) => <CircleMark key={c.id} c={c} x={x(c.t)} y={y(c.price)} right={width - PAD.r} label={circleText.has(c.id)} />)}
-              {paper.map((t) => (
-                <g key={`pt${t.id}`}>
-                  <title>{`${t.kind} ${t.strike} · circle ${t.circleTs ? clock(t.circleTs) : "?"} · buy ${clock(t.entryTs)} @ ${money(t.entry)}${t.exitTs ? ` · sell ${clock(t.exitTs)} @ ${money(t.exit)}` : ""}`}</title>
-                  <path d={tri(x(t.entryTs), y(t.entry), true)} fill="var(--color-fg)" />
-                  {t.exitTs != null && t.exit != null ? (
-                    <>
-                      <line x1={x(t.entryTs)} y1={y(t.entry)} x2={x(t.exitTs)} y2={y(t.exit)} stroke="var(--color-fg)" strokeOpacity="0.5" strokeDasharray="3 3" />
-                      <path d={tri(x(t.exitTs), y(t.exit), false)} fill="var(--color-fg)" />
-                    </>
-                  ) : null}
+              {showCycles ? (
+                <g data-v5-marks="1">
+                  {marks5.crosses.map((m) => (
+                    <g key={m.key} data-cross-mark="1" opacity={m.off ? 0.5 : 1}>
+                      <title>{m.title}</title>
+                      <circle cx={x(m.t)} cy={y(m.px)} r="4" fill="var(--color-bg)" fillOpacity="0.6" stroke="var(--color-fg)" strokeWidth="1.4" />
+                    </g>
+                  ))}
+                  {marks5.peaks.map((m) => {
+                    const topC = m.topKind === "CE" ? "var(--color-up)" : "var(--color-down)";
+                    const botC = m.topKind === "CE" ? "var(--color-down)" : "var(--color-up)";
+                    const spot = lay.spots.get(m.key);
+                    return (
+                      <g key={m.key} data-peak-mark="1" opacity={m.off ? 0.6 : 1}>
+                        <title>{m.title}</title>
+                        <circle cx={x(m.t)} cy={y(m.top)} r="5" fill={topC} stroke="var(--color-bg)" strokeWidth="1" />
+                        <circle cx={x(m.t)} cy={y(m.bot)} r="5" fill={botC} stroke="var(--color-bg)" strokeWidth="1" />
+                        <text x={x(m.t)} y={y(m.top) + 3} fontSize="8" fontWeight="700" textAnchor="middle" fill="var(--color-bg)">2</text>
+                        <text x={x(m.t)} y={y(m.bot) + 3} fontSize="8" fontWeight="700" textAnchor="middle" fill="var(--color-bg)">3</text>
+                        {m.label && spot ? <text x={spot.x} y={spot.y + 9} fontSize="9.5" fontWeight="600" fill="var(--color-warn)" stroke="var(--color-bg)" strokeWidth="3" strokeLinejoin="round" paintOrder="stroke" data-angle-label="1">{m.label}{m.off ? <tspan fontWeight="400" fill="var(--color-muted)"> @{m.off}</tspan> : null}</text> : null}
+                      </g>
+                    );
+                  })}
+                  {lay.tris.map((q) => {
+                    const c = q.leg === "CE" ? "var(--color-up)" : "var(--color-down)";
+                    const spot = lay.spots.get(q.key);
+                    return (
+                      <g key={q.key} opacity={q.off ? 0.65 : 1} {...(q.up ? { "data-cycle-entry": q.point } : { "data-cycle-exit": q.point })}>
+                        <title>{q.title}</title>
+                        <path d={tri(q.cx, q.cy, q.up)} fill={c} stroke="var(--color-bg)" strokeWidth="1" />
+                        {spot ? <text x={spot.x} y={spot.y + 9} fontSize="9" fill={c} stroke="var(--color-bg)" strokeWidth="3" strokeLinejoin="round" paintOrder="stroke" >{q.tag}</text> : null}
+                      </g>
+                    );
+                  })}
                 </g>
-              ))}
-              {cycleTrades.map((t) => {
-                // At the exact tick: time and LTP (the marker sits on the line); the fill (bid/ask) is in the title.
-                const ein = t.entryLtp ?? t.entryFill;
-                const eout = t.exitLtp ?? t.exitFill;
-                const inTag = t.entryPoint === "3" ? "3 in" : t.entryPoint ? `${t.entryPoint} in` : `${t.leg} in`;
-                const outTag = t.exitPoint === "2" ? "2 out" : t.exitPoint ? `${t.exitPoint} out` : `${t.leg} out`;
-                return (
-                  <g key={`cm${t.id}`} data-cycle-trade={t.ruleVer ?? ""}>
-                    <title>{`paper ${t.ruleVer ?? ""} ${t.kind} ${t.strike} · entry (point ${t.entryPoint ?? "?"}) ${clock(t.entryTs)} LTP ${money(t.entryLtp)} fill ${money(t.entryFill)}${t.exitTs ? ` · exit (point ${t.exitPoint ?? "?"}) ${clock(t.exitTs)} LTP ${money(t.exitLtp)} fill ${money(t.exitFill)} (${t.exitWhy ?? ""}) · real ₹${t.pnlReal?.toFixed(0) ?? "–"} · app ₹${t.pnlApp?.toFixed(0) ?? "–"}` : " · holding"}`}</title>
-                    {ein != null ? <path d={tri(x(t.entryTs), y(ein), true)} fill="var(--color-up)" stroke="var(--color-bg)" strokeWidth="1" data-cycle-entry={t.entryPoint ?? ""} /> : null}
-                    {ein != null && width >= 640 ? <text x={x(t.entryTs) + 7} y={y(ein) + 14} fontSize="9" fill="var(--color-up)">{inTag}</text> : null}
-                    {t.exitTs != null && eout != null ? (
-                      <>
-                        {ein != null ? <line x1={x(t.entryTs)} y1={y(ein)} x2={x(t.exitTs)} y2={y(eout)} stroke="var(--color-fg)" strokeOpacity="0.5" strokeWidth="1.2" strokeDasharray="3 3" /> : null}
-                        <path d={tri(x(t.exitTs), y(eout), false)} fill={t.exitPoint === "escape" || t.exitPoint === "stop" ? "var(--color-warn)" : "var(--color-down)"} stroke="var(--color-bg)" strokeWidth="1" data-cycle-exit={t.exitPoint ?? ""} />
-                        {width >= 640 ? <text x={x(t.exitTs) + 7} y={y(eout) - 8} fontSize="9" fill={t.exitPoint === "escape" || t.exitPoint === "stop" ? "var(--color-warn)" : "var(--color-down)"}>{outTag}</text> : null}
-                      </>
-                    ) : null}
-                  </g>
-                );
-              })}
-              {marks5.crosses.map((m) => (
-                <g key={m.key} data-cross-mark="1">
-                  <title>{m.title}</title>
-                  <path d={`M${x(m.t) - 4},${y(m.px) - 4} L${x(m.t) + 4},${y(m.px) + 4} M${x(m.t) - 4},${y(m.px) + 4} L${x(m.t) + 4},${y(m.px) - 4}`} stroke="var(--color-fg)" strokeWidth="1.8" />
-                </g>
-              ))}
-              {marks5.peaks.map((m) => (
-                <g key={m.key} data-peak-mark="1">
-                  <title>{m.title}</title>
-                  <line x1={x(m.t)} x2={x(m.t)} y1={y(m.top)} y2={y(m.bot)} stroke="var(--color-warn)" strokeOpacity="0.8" strokeWidth="1.2" />
-                  <circle cx={x(m.t)} cy={y(m.top)} r="3.5" fill="var(--color-warn)" />
-                  <circle cx={x(m.t)} cy={y(m.bot)} r="3.5" fill="var(--color-warn)" />
-                  <text x={x(m.t) - 9} y={y(m.top) + 3} fontSize="9" fontWeight="700" fill="var(--color-warn)" textAnchor="end">2</text>
-                  <text x={x(m.t) - 9} y={y(m.bot) + 3} fontSize="9" fontWeight="700" fill="var(--color-warn)" textAnchor="end">3</text>
-                  {m.label && angleText.has(m.key) ? <text x={x(m.t) + 5} y={y(m.top) - 6} fontSize="10" fill="var(--color-warn)" data-angle-label="1">{m.label}</text> : null}
-                </g>
-              ))}
-              {fills.map((f) => {
-                const at = (f.fillTs ?? f.seenTs)!;
-                return <path key={`f${f.orderId}`} d={diamond(x(at), y(f.avgPrice!))} fill="var(--color-warn)" stroke="var(--color-bg)" strokeWidth="1" />;
-              })}
+              ) : null}
               {hover != null ? <line x1={x(hover)} x2={x(hover)} y1={PAD.t} y2={PAD.t + plotH} stroke="var(--color-border-strong)" /> : null}
             </g>
           </svg>
@@ -668,7 +661,7 @@ export function CircleChart() {
         ) : null}
       </div>
 
-      <Legend tune={data?.tune} frame={data?.frame} history={data?.history} cut={data?.cut} server={!!model?.server} breadth={data?.symbol === "NIFTY" ? undefined : data?.breadth} skipped={data?.replay?.skipped} />
+      <Legend showCycles={showCycles} showDesk={showDesk} tune={data?.tune} frame={data?.frame} history={data?.history} cut={data?.cut} server={!!model?.server} breadth={data?.symbol === "NIFTY" ? undefined : data?.breadth} skipped={data?.replay?.skipped} />
 
       <TradesByCircle
         trades={data?.allTrades ?? []}
@@ -911,14 +904,29 @@ function priceTicks(lo: number, hi: number): number[] {
   return out;
 }
 
-function tri(cx: number, cy: number, up: boolean): string {
-  const s = 6;
-  return up ? `M${cx},${cy - s} L${cx + s},${cy + s} L${cx - s},${cy + s} Z` : `M${cx},${cy + s} L${cx + s},${cy - s} L${cx - s},${cy - s} Z`;
+type Box = { x: number; y: number; w: number; h: number };
+type LabelItem = { key: string; w: number; h: number; cands: { x: number; y: number }[] };
+const overlap = (a: Box, b: Box) => a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+/** Each label takes its first candidate spot that lies inside the plot and touches no earlier label or mark; none fits = no label. */
+function placeFirstFit(items: LabelItem[], obstacles: Box[], b: { x0: number; x1: number; y0: number; y1: number }): Map<string, { x: number; y: number }> {
+  const placed: Box[] = [];
+  const out = new Map<string, { x: number; y: number }>();
+  for (const it of items) {
+    for (const c of it.cands) {
+      const box = { x: c.x, y: c.y, w: it.w, h: it.h };
+      if (box.x < b.x0 || box.y < b.y0 || box.x + box.w > b.x1 || box.y + box.h > b.y1) continue;
+      if (placed.some((p) => overlap(box, p)) || obstacles.some((o) => overlap(box, o))) continue;
+      placed.push(box);
+      out.set(it.key, c);
+      break;
+    }
+  }
+  return out;
 }
 
-function diamond(cx: number, cy: number): string {
-  const s = 5.5;
-  return `M${cx},${cy - s} L${cx + s},${cy} L${cx},${cy + s} L${cx - s},${cy} Z`;
+function tri(cx: number, cy: number, up: boolean): string {
+  const s = 4.5;
+  return up ? `M${cx},${cy - s} L${cx + s},${cy + s} L${cx - s},${cy + s} Z` : `M${cx},${cy + s} L${cx + s},${cy - s} L${cx - s},${cy - s} Z`;
 }
 
 /** Labels that would overlap an earlier one are left out (the mark stays; hover/tap still zooms). */
@@ -1002,44 +1010,41 @@ function CheckRow({ row, onPick }: { row: Check; onPick: () => void }) {
   );
 }
 
-function Legend({ tune, frame, history, cut, server, breadth, skipped }: { tune?: CircleDay["tune"]; frame?: CircleDay["frame"]; history?: CircleDay["history"]; cut?: CircleDay["cut"]; server?: boolean; breadth?: CircleDay["breadth"]; skipped?: NonNullable<CircleDay["replay"]>["skipped"] }) {
+function Legend({ showCycles, showDesk, tune, frame, history, cut, server, breadth, skipped }: { showCycles: boolean; showDesk: boolean; tune?: CircleDay["tune"]; frame?: CircleDay["frame"]; history?: CircleDay["history"]; cut?: CircleDay["cut"]; server?: boolean; breadth?: CircleDay["breadth"]; skipped?: NonNullable<CircleDay["replay"]>["skipped"] }) {
   const hhmm = (m: number) => `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
   const exit = tune?.exit;
+  const exitText = !exit
+    ? ""
+    : exit.mode === "dyn"
+      ? ` · exit: stop ${exit.dyn?.kInit ?? "?"}× the contract's own 1-minute noise below entry until it is ${exit.dyn?.armK ?? "?"}× noise up, then sell when the LTP is ${exit.dyn?.k ?? "?"}× noise back from its peak (each distance ${exit.dyn?.floorPct ?? "?"}–${exit.dyn?.capPct ?? "?"}% of premium)${exit.dyn?.lockAt ? `, never below costs once ${exit.dyn.lockAt}× costs up` : ""}`
+      : exit.mode === "watch"
+        ? ` · exit: lead gives back max(₹${exit.giveMin}${exit.giveMinPct ? `, ${exit.giveMinPct}% of premium` : ""}, ${exit.givePct}% of gain) from its peak`
+        : " · exit: turned (old rule)";
   return (
     <div className="flex flex-wrap gap-x-5 gap-y-1 text-xs text-muted">
-      <span><span className="text-up">━</span> CE · <span className="text-down">━</span> PE of the strategy pair (NIFTY: weekly ATM by CE/PE parity; stocks: the ATM nearest the future) · LTP only: 1-second prices (1 s / 1m) or one point per bar (5m / 15m), live end streamed · the line breaks at an ATM strike change, marked @strike</span>
-      <span>
-        Cycle-speed v5 (paper): <span className="text-fg">×</span> live cross (point 1, where CE = PE) · <span className="text-warn">● 2</span> top leg and <span className="text-warn">● 3</span> bottom leg at the cycle's max expansion (confirmed live once the gap has shrunk by θ = 6 × the pair's live noise) · <span className="text-warn">∠°</span> angle of expansion (gap widening in % of premium per minute; 10 %/min = 45°; tap for slopes) · <span className="text-fg">┆4/1</span> next cross · <span className="text-up">▲ 3 in</span> buy the bottom leg at point 3 · <span className="text-down">▼ 2 out</span> sell it at the next cycle's point 2 (and buy that cycle's bottom leg) · ▼ flat at 15:15 · solid band = holding (green CE, red PE) · @strike when the cycle runs on another strike than the lines · small cycle in grey
-      </span>
-      <span>Wheel or pinch: zoom · drag: pan · drag the price or time axis: stretch · Reset</span>
-      <span>Old desk (off by default): ◯ circle <span className="text-fg">bright</span> entered · <span className="text-warn">amber</span> confirmed, not taken · grey no entry; hatched = its replay holds</span>
-      <span>▲▼ paper buy / sell · <span className="text-warn">◆</span> Dhan fill (price, exchange time)</span>
-      <span>Shaded: desk replay of these candles</span>
-      {tune ? (
+      <span><span className="text-up">━</span> CE · <span className="text-down">━</span> PE (line breaks at a strike change, <span className="text-fg">@strike</span>)</span>
+      {showCycles ? (
+        <span>
+          <span className="text-fg">○</span> cross · <span className="text-fg">②</span> top <span className="text-fg">③</span> bottom at max gap · <span className="text-warn">∠</span> opening angle (tap: CE / PE) · <span className="text-fg">▲</span> 3 in · <span className="text-fg">▼</span> 2 out · faded = on another strike
+        </span>
+      ) : null}
+      <span>Pinch or wheel: zoom · drag: pan · Reset</span>
+      {showDesk ? <span>Old desk: ◯ circle <span className="text-fg">bright</span> entered · <span className="text-warn">amber</span> confirmed, not taken · grey no entry</span> : null}
+      {showDesk && tune ? (
         <span>
           Rule: {frame === "close" ? "confirmed 1m close" : `frame ${frame}`}, gap ≥ max(₹{tune.minGap}, {tune.minGapPct}%), {tune.confirmBars} close{tune.confirmBars > 1 ? "s" : ""}
-          {exit
-            ? exit.mode === "dyn"
-              ? ` · exit: stop ${exit.dyn?.kInit ?? "?"}× the contract's own 1-minute noise below entry until it is ${exit.dyn?.armK ?? "?"}× noise up, then sell when the LTP is ${exit.dyn?.k ?? "?"}× noise back from its peak (each distance ${exit.dyn?.floorPct ?? "?"}–${exit.dyn?.capPct ?? "?"}% of premium)${exit.dyn?.lockAt ? `, never below costs once ${exit.dyn.lockAt}× costs up` : ""}`
-              : exit.mode === "watch"
-                ? ` · exit: lead gives back max(₹${exit.giveMin}${exit.giveMinPct ? `, ${exit.giveMinPct}% of premium` : ""}, ${exit.givePct}% of gain) from its peak`
-                : " · exit: turned (old rule)"
-            : ""}
-          {cut ? ` · entries ${hhmm(cut.firstEntry ?? 555)}–${hhmm(cut.lastEntry)}, square-off ${hhmm(cut.flat)}` : ""}
+          {exitText}
+          {cut ? `  · entries ${hhmm(cut.firstEntry ?? 555)}–${hhmm(cut.lastEntry)}, square-off ${hhmm(cut.flat)}` : ""}
           {server ? " · replay with 1 s prices (server)" : " · replay on closes"}
         </span>
       ) : null}
-      {breadth?.mode === "contra" ? (
+      {showDesk && breadth?.mode === "contra" ? (
         <span className="text-warn">
           Isolated-cross gate ON: a circle is skipped (paper entry only) when more than {Math.round(breadth.maxAligned * 100)}% of the other Nifty 50 stocks' futures moved the same way over the last {breadth.mins} min.{" "}
-          {skipped?.length
-            ? `Skipped today: ${skipped.map((s) => `${clock(s.t)} ${s.side} ${s.strike} (${s.aligned}/${s.all} moved the same way)`).join(" · ")}`
-            : server
-              ? "No circle skipped on this day."
-              : ""}
+          {skipped?.length ? `Skipped today: ${skipped.map((s) => `${clock(s.t)} ${s.side} ${s.strike} (${s.aligned}/${s.all} moved the same way)`).join(" · ")}` : server ? "No circle skipped on this day." : ""}
         </span>
       ) : null}
-      {history ? (
+      {showDesk && history ? (
         <span>
           History {history.enabled ? "recording" : "off"} · keeps {history.keepDays} days{history.queued ? ` · ${history.queued} min queued` : ""}
           {history.dropped ? ` · ${history.dropped} min dropped` : ""}
@@ -1048,4 +1053,3 @@ function Legend({ tune, frame, history, cut, server, breadth, skipped }: { tune?
     </div>
   );
 }
-

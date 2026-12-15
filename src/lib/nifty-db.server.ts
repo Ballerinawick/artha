@@ -187,6 +187,10 @@ alter table cycle_log add column if not exists exit2_px double precision;
 alter table cycle_log add column if not exists exit2_fill double precision;
 alter table cycle_log add column if not exists exit2_pnl_real double precision;
 alter table cycle_log add column if not exists exit2_pnl_app double precision;
+-- opening angle (information only, 1 ₹ = 1 minute): CE and PE legs from the cross to the peak (CE up +, PE down −) and the total opening
+alter table cycle_log add column if not exists ce_angle_deg double precision;
+alter table cycle_log add column if not exists pe_angle_deg double precision;
+alter table cycle_log add column if not exists open_angle_deg double precision;
 `;
 
 let ready: Promise<void> | null = null;

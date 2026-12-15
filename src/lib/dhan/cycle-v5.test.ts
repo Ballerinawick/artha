@@ -2,11 +2,11 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { CycleEngine, statutory, type CycleTrade, type LegQuote, type Obs } from "./cycle-speed.ts";
-import { V5Engine, V5_PARAMS, V5_K, legFresh, switchCost, type V5Cycle } from "./cycle-v5.ts";
+import { V5Engine, V5_PARAMS, V5_K, legFresh, switchCost, openingAngles, type V5Cycle } from "./cycle-v5.ts";
 import { liveEvent, livePair, liveSnapshot, liveSubscribe, liveThrottle, liveTick, sseFrame } from "./live-bus.ts";
 import { paritySteps, type TapeLeg } from "./circle-chart.ts";
 import { pickExpiry, contractIsLive } from "./week.ts";
-import { CycleTracker, cycleRowOf } from "./cycle-log.ts";
+import { CycleTracker, cycleRowOf, v5Of } from "./cycle-log.ts";
 
 const T0 = Date.UTC(2026, 11, 14, 4, 30); // 10:00 IST
 const minOf = (t: number) => Math.floor(t / 60_000 + 330) % 1440;
@@ -272,7 +272,11 @@ test("v5 angle of expansion: slopes in ₹/s and %/min, gap rate, degrees with 1
   assert.ok(closed[0]!.v5!.riseAngleDeg! > 0);
   assert.ok(closed[0]!.v5!.entry3Ts != null && closed[0]!.v5!.entry3Kind === "PE");
   assert.ok(closed[1]!.v5!.exit2Ts != null && closed[1]!.v5!.exit2Kind === "PE" && closed[1]!.v5!.exit2PnlReal! > 0);
-  assert.equal(cycleRowOf(closed[0]!).length, 57);
+  assert.equal(cycleRowOf(closed[0]!).length, 60);
+  // opening angle: carried into the cycle log, signed per leg, total = |CE| + |PE|
+  const v = closed[0]!.v5!;
+  assert.ok(v.ceAngleDeg != null && v.peAngleDeg != null && v.openAngleDeg != null);
+  assert.ok(Math.abs(v.openAngleDeg! - (Math.abs(v.ceAngleDeg!) + Math.abs(v.peAngleDeg!))) < 1e-9);
 });
 
 test("v4 stays reproducible beside v5 (same engine, its own rule)", () => {
@@ -329,4 +333,55 @@ test("weekly expiry: Monday 14 Dec trades the 15 Dec weekly; it stays on expiry 
   assert.equal(pickExpiry(list, "2026-12-16"), "2026-12-22");
   assert.ok(contractIsLive("2026-12-15", "2026-12-15"));
   assert.ok(!contractIsLive("2026-12-15", "2026-12-16"));
+});
+
+test("opening angle: horizontal right from the cross = 0°, atan(Δ₹ / Δmin) per leg at a fixed 1 ₹ = 1 min, total |CE| + |PE|", () => {
+  // 1 minute after the cross: CE +10 ₹, PE −10 ₹  ->  ±atan(10) = ±84.29°, total 168.58°
+  const a = openingAngles(100, 0, 60_000, 110, 90)!;
+  assert.ok(Math.abs(a.ce - (Math.atan(10) * 180) / Math.PI) < 1e-9);
+  assert.ok(Math.abs(a.pe + (Math.atan(10) * 180) / Math.PI) < 1e-9);
+  assert.ok(Math.abs(a.open - 2 * a.ce) < 1e-9);
+  // 45° when a leg moves 1 ₹ per minute; a flat leg is 0°; a PE-on-top cycle gives PE positive and CE negative
+  assert.ok(Math.abs(openingAngles(100, 0, 120_000, 102, 100)!.ce - 45) < 1e-9);
+  assert.equal(openingAngles(100, 0, 60_000, 100, 100)!.open, 0);
+  const pe = openingAngles(100, 0, 30_000, 97, 106)!;
+  assert.ok(pe.ce < 0 && pe.pe > 0);
+  // the scale is fixed: the same ₹ move takes the same angle however the chart is zoomed (no zoom input exists), and a slower
+  // peak lowers the angle
+  assert.ok(openingAngles(100, 0, 240_000, 110, 90)!.ce < openingAngles(100, 0, 60_000, 110, 90)!.ce);
+  // no span, no angle
+  assert.equal(openingAngles(100, 5, 5, 110, 90), null);
+});
+
+test("opening angle is set at the peak confirmation from the cross and peak the engine holds, and never changes afterwards", () => {
+  const eng = new V5Engine("NIFTY", 65);
+  const px = new Map<string, LegQuote>();
+  let atConfirm: { ce: number; pe: number; open: number; top: number; bot: number } | null = null;
+  let final: V5Cycle | null = null;
+  for (const x of series(DIAMOND)) {
+    for (const [id, v] of [["ce", x.ce], ["pe", x.pe]] as const) px.set(id, { id, ltp: v, t: x.t, quote: { bid: v - 0.05, ask: v + 0.05, t: x.t } });
+    const before = eng.cyc;
+    eng.step({ t: x.t, minute: minOf(x.t), ce: px.get("ce")!, pe: px.get("pe")!, strike: 26000, future: 26000 }, (id) => px.get(id));
+    const cy = eng.cyc;
+    if (cy && !atConfirm && cy.p23Ts != null) {
+      atConfirm = { ce: cy.shape.ceAngleDeg!, pe: cy.shape.peAngleDeg!, open: cy.shape.openAngleDeg!, top: cy.shape.topPeak!, bot: cy.shape.botPeak! };
+      // causal: computed from the cross (t0, mid0) and the peak (tMax, topPeak, botPeak) held right now
+      const mins = (cy.tMax - cy.t0) / 60_000;
+      const cePk = cy.topKind === "CE" ? cy.shape.topPeak! : cy.shape.botPeak!;
+      assert.ok(Math.abs(cy.shape.ceAngleDeg! - (Math.atan((cePk - cy.shape.mid0) / mins) * 180) / Math.PI) < 1e-9);
+    }
+    if (before && before !== eng.cyc && !final) final = before;
+  }
+  assert.ok(atConfirm && final);
+  assert.equal(final!.shape.ceAngleDeg, atConfirm!.ce);
+  assert.equal(final!.shape.peAngleDeg, atConfirm!.pe);
+  assert.equal(final!.shape.openAngleDeg, atConfirm!.open);
+  // the marked point 2 / point 3 prices are the ones at the confirmed peak, even if the cycle later made a wider gap
+  assert.equal(final!.shape.p23Top, atConfirm!.top);
+  assert.equal(final!.shape.p23Bot, atConfirm!.bot);
+  assert.equal(v5Of(final!)!.peakTopPx, atConfirm!.top);
+  assert.equal(v5Of(final!)!.peakBotPx, atConfirm!.bot);
+  // the top leg went up and the bottom leg down from the cross
+  const topIsCe = final!.topKind === "CE";
+  assert.ok((topIsCe ? atConfirm!.ce : atConfirm!.pe) > 0 && (topIsCe ? atConfirm!.pe : atConfirm!.ce) < 0);
 });

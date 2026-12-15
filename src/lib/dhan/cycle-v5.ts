@@ -76,6 +76,8 @@ export type CycleShape = {
   /** Prices of the top and bottom legs at the cross, at the peak; the average premium at the cross. */
   top0: number; bot0: number; mid0: number;
   topPeak: number | null; botPeak: number | null;
+  /** The top and bottom prices at the confirmed peak (point 2 / point 3), frozen at confirmation. topPeak / botPeak keep following later, wider gaps of the same cycle. */
+  p23Top: number | null; p23Bot: number | null;
   /** Seconds from the cross to the peak. */
   tPeakSec: number | null;
   /** ₹ per second, cross -> peak (bottom usually negative). */
@@ -86,6 +88,9 @@ export type CycleShape = {
   gapRate: number | null; riseAngleDeg: number | null;
   /** Peak -> end of the cycle (next cross / end): ₹ per second of narrowing, and its angle. */
   closeRate: number | null; closeAngleDeg: number | null;
+  /** Opening angle (information only), see openingAngles(): CE and PE each from the cross to the peak at a fixed 1 ₹ = 1 minute,
+   *  signed (CE up = +, PE down = −), and the total opening |CE| + |PE|. */
+  ceAngleDeg: number | null; peAngleDeg: number | null; openAngleDeg: number | null;
 };
 
 export type V5Info = {
@@ -113,6 +118,22 @@ const keyOf = (ce: string, pe: string) => ce + "|" + pe;
 /** Angle scale: ANGLE_UNIT % of the premium per minute = 45° (zoom-free). 10 keeps typical ATM cycles (5–30 %/min) mid-scale. */
 export const ANGLE_UNIT = 10;
 export const deg = (pctPerMin: number) => (Math.atan(pctPerMin / ANGLE_UNIT) * 180) / Math.PI;
+
+/** Fixed chart scale of the opening angle: 1 ₹ of price = 1 minute of time (independent of any zoom). */
+export const OPEN_ANGLE_RS_PER_MIN = 1;
+/**
+ * The opening angle of a cycle, measured from the cross (point 1) with the horizontal to the right = 0°.
+ * Each leg: angle = atan(Δprice ₹ / Δtime min) from the cross price/time to that leg's price at the peak, at the fixed
+ * scale 1 ₹ = 1 min. Signed: a leg that rose is positive, one that fell is negative (the top leg goes up, the bottom one down).
+ * open = |CE| + |PE|. Pure and causal: it reads only the cross and the peak the engine already holds. Null for a zero time span.
+ */
+export function openingAngles(crossPx: number, crossT: number, peakT: number, cePeak: number, pePeak: number): { ce: number; pe: number; open: number } | null {
+  const min = (peakT - crossT) / 60_000;
+  if (!(min > 0) || !(crossPx > 0) || !(cePeak > 0) || !(pePeak > 0)) return null;
+  const a = (px: number) => (Math.atan(((px - crossPx) / OPEN_ANGLE_RS_PER_MIN) / min) * 180) / Math.PI;
+  const ce = a(cePeak), pe = a(pePeak);
+  return { ce, pe, open: Math.abs(ce) + Math.abs(pe) };
+}
 
 /** Newest time we heard about a contract (tick or quote). */
 export function seenAt(q: LegQuote | undefined): number {
@@ -268,6 +289,7 @@ export class V5Engine {
       shape: {
         top0: topIsCe ? ce.ltp : pe.ltp, bot0: topIsCe ? pe.ltp : ce.ltp, mid0: mid, topPeak: topIsCe ? ce.ltp : pe.ltp, botPeak: topIsCe ? pe.ltp : ce.ltp,
         tPeakSec: null, topSlope: null, botSlope: null, topSlopePctMin: null, botSlopePctMin: null, gapRate: null, riseAngleDeg: null, closeRate: null, closeAngleDeg: null,
+        ceAngleDeg: null, peAngleDeg: null, openAngleDeg: null, p23Top: null, p23Bot: null,
       },
       v5: { pairKey: key, theta: null, noise: this.noise.get(key)?.n ?? 0, confGap: null, entry: null, exit: null, pending: false, lastGap: Math.abs(d), lastT: o.t },
     };
@@ -289,6 +311,11 @@ export class V5Engine {
       s.gapRate = (cy.maxGap - cy.gap0) / sec;
       s.riseAngleDeg = deg((100 * 60 * s.gapRate) / s.mid0);
     }
+    // Opening angle (1 ₹ = 1 min), from the cross to the peak: known at this tick, never changes afterwards.
+    const topPk = s.topPeak ?? s.top0, botPk = s.botPeak ?? s.bot0;
+    s.p23Top = topPk; s.p23Bot = botPk;
+    const oa = openingAngles(s.mid0, cy.t0, cy.tMax, cy.topKind === "CE" ? topPk : botPk, cy.topKind === "CE" ? botPk : topPk);
+    if (oa) { s.ceAngleDeg = oa.ce; s.peAngleDeg = oa.pe; s.openAngleDeg = oa.open; }
   }
 
   /** Point 2 exit of the held leg and the point 3 entry, as far as the quotes allow now. */
