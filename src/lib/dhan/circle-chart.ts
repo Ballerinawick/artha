@@ -254,6 +254,42 @@ export function paritySteps(input: TapeLeg[], until = Number.POSITIVE_INFINITY):
   return steps;
 }
 
+/** Every strike that has both a CE and a PE leg with at least one recorded minute, sorted ascending. */
+export function availableStrikes(legs: TapeLeg[]): number[] {
+  const by = new Map<number, { ce: boolean; pe: boolean }>();
+  for (const leg of legs) {
+    if ((leg.kind !== "CE" && leg.kind !== "PE") || !(leg.strike > 0) || !leg.minutes.length) continue;
+    const row = by.get(leg.strike) ?? { ce: false, pe: false };
+    if (leg.kind === "CE") row.ce = true; else row.pe = true;
+    by.set(leg.strike, row);
+  }
+  return [...by.entries()].filter(([, r]) => r.ce && r.pe).map(([s]) => s).sort((a, b) => a - b);
+}
+
+/**
+ * Single-strike end-to-end steps: ONLY one strike's CE and PE for the whole day (never mixed or stitched
+ * with ITM/OTM strikes). Includes every minute where CE or PE has a recorded close.
+ */
+export function singleStrikeSteps(legs: TapeLeg[], strike: number, until?: number): Step[] {
+  if (!(strike > 0)) return [];
+  const fut = legs.find((leg) => leg.kind === "FUT");
+  const ceLeg = legs.find((leg) => leg.kind === "CE" && leg.strike === strike);
+  const peLeg = legs.find((leg) => leg.kind === "PE" && leg.strike === strike);
+  if (!ceLeg || !peLeg) return [];
+  const ceMap = new Map(ceLeg.minutes.map((row) => [row.t, row.close]));
+  const peMap = new Map(peLeg.minutes.map((row) => [row.t, row.close]));
+  const mins = [...new Set([...ceMap.keys(), ...peMap.keys()])].sort((a, b) => a - b);
+  const steps: Step[] = [];
+  for (const m of mins) {
+    if (until != null && m + MINUTE > until) break;
+    const ce = ceMap.get(m) ?? null;
+    const pe = peMap.get(m) ?? null;
+    if (ce == null && pe == null) continue;
+    steps.push({ t: m + MINUTE, strike, ceId: ceLeg.securityId, peId: peLeg.securityId, ce, pe, anchor: priceAt(fut, m + MINUTE) ?? 0 });
+  }
+  return steps;
+}
+
 function flat(book: BookSnap, byId: Map<string, TapeLeg>, now: number): BookSnap {
   const open = book.trades.find((trade) => trade.status === "open");
   if (!open) return book;

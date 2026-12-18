@@ -73,3 +73,57 @@ test("cross mark at crossTs (where the lines met) when the row has it; nearestOn
   assert.equal(nearestOnSegs(segs, 490_000), 9);
   assert.equal(nearestOnSegs(segs, 250_000), null);
 });
+
+import { availableStrikes, singleStrikeSteps, type TapeLeg } from "./circle-chart.ts";
+
+test("availableStrikes and singleStrikeSteps: strictly one strike end-to-end, never stitched", () => {
+  const legs: TapeLeg[] = [
+    { securityId: "f", kind: "FUT", strike: 0, minutes: [{ t: T, close: 25600 }, { t: T + 60_000, close: 25700 }] },
+    { securityId: "c1", kind: "CE", strike: 25600, minutes: [{ t: T, close: 120 }, { t: T + 60_000, close: 155 }] },
+    { securityId: "p1", kind: "PE", strike: 25600, minutes: [{ t: T, close: 118 }, { t: T + 60_000, close: 88 }] },
+    { securityId: "c2", kind: "CE", strike: 25700, minutes: [{ t: T, close: 70 }, { t: T + 60_000, close: 102 }] },
+    { securityId: "p2", kind: "PE", strike: 25700, minutes: [{ t: T, close: 168 }, { t: T + 60_000, close: 132 }] },
+    { securityId: "c3", kind: "CE", strike: 25800, minutes: [{ t: T, close: 40 }] }, // missing PE: excluded
+  ];
+  assert.deepEqual(availableStrikes(legs), [25600, 25700]);
+  const s25600 = singleStrikeSteps(legs, 25600);
+  assert.equal(s25600.length, 2);
+  assert.ok(s25600.every((st) => st.strike === 25600 && st.ceId === "c1" && st.peId === "p1"));
+  const s25700 = singleStrikeSteps(legs, 25700);
+  assert.equal(s25700.length, 2);
+  assert.ok(s25700.every((st) => st.strike === 25700 && st.ceId === "c2" && st.peId === "p2"));
+});
+
+test("v5Marks strikeFilter isolates marks to one strike and populates PeakDetail with volume-force & entry/exit", () => {
+  const c1 = mk({
+    id: "c25600", strike: 25600, topKind: "CE", no: 1, maxGap: 24, maxGapPct: 20,
+    startTs: T, p23PeakTs: T + 60_000, p23Ts: T + 70_000, p23Gap: 24,
+    v5: {
+      crossPx: 110, crossTs: T, peakTopPx: 122, peakBotPx: 98, openAngleDeg: 58, ceAngleDeg: 30, peAngleDeg: -28,
+      entry3Ts: T + 70_000, entry3Kind: "PE", entry3Px: 98.5, entry3Fill: 98.6,
+      exit2Ts: T + 70_000, exit2Kind: "CE", exit2Px: 121.5, exit2Fill: 121.4, exit2PnlReal: 920, exit2PnlApp: 980,
+      volForce: 42.5, bounceWeight: 0.78, predBouncePx: 16.3, volLabel: "Reversal surge",
+    } as never,
+  });
+  const c2 = mk({
+    id: "c25700", strike: 25700, topKind: "PE", no: 2, maxGap: 18, maxGapPct: 15,
+    startTs: T + 120_000, p23PeakTs: T + 180_000, p23Ts: T + 190_000, p23Gap: 18,
+    v5: { crossPx: 100, crossTs: T + 120_000, peakTopPx: 109, peakBotPx: 91, openAngleDeg: 45 } as never,
+  });
+  const m = v5Marks([c1, c2], { t0: T - 1, t1: T + 600_000 }, { strikeFilter: 25600 });
+  assert.equal(m.crosses.length, 1);
+  assert.equal(m.peaks.length, 1);
+  assert.equal(m.peaks[0]!.cycleId, "c25600");
+  const d = m.peaks[0]!.detail;
+  assert.equal(d.strike, 25600);
+  assert.equal(d.topPx, 122);
+  assert.equal(d.botPx, 98);
+  assert.equal(d.maxGap, 24);
+  assert.equal(d.entry3?.px, 98.5);
+  assert.equal(d.exit2?.px, 121.5);
+  assert.equal(d.volForce, 42.5);
+  assert.equal(d.bounceWeight, 0.78);
+  assert.equal(d.predBouncePx, 16.3);
+  assert.equal(d.volLabel, "Reversal surge");
+  assert.ok(m.acts.every((a) => a.cycleId === "c25600"));
+});

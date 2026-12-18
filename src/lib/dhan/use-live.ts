@@ -2,9 +2,9 @@ import { useEffect, useRef, useState } from "react";
 
 /** One live message from /api/live: the strategy's pair and only its CE and PE prices. */
 export type LiveSnap = {
-  symbol: string; t: number; strike: number; expiry: string;
-  ce: { id: string; ltp: number; bid: number | null; ask: number | null; t: number } | null;
-  pe: { id: string; ltp: number; bid: number | null; ask: number | null; t: number } | null;
+  symbol: string; t: number; strike: number; atmStrike?: number; expiry: string;
+  ce: { id: string; ltp: number; bid: number | null; ask: number | null; vol?: number | null; t: number } | null;
+  pe: { id: string; ltp: number; bid: number | null; ask: number | null; vol?: number | null; t: number } | null;
 };
 export type LiveStatus = "off" | "connecting" | "live" | "down";
 export type LivePoint = { t: number; strike: number; ce: number | null; pe: number | null };
@@ -18,7 +18,7 @@ const MAX_POINTS = 4000;
  * (an error, or silence > 35 s) the status says so and the page falls back to polling until it is back.
  * `onMark` runs when a paper trade or cycle of the symbol changed (reload the marks).
  */
-export function useLiveStream(symbol: string, enabled: boolean, onMark: () => void, ms = 500) {
+export function useLiveStream(symbol: string, enabled: boolean, onMark: () => void, ms = 500, strike: number | null = null) {
   const [snap, setSnap] = useState<LiveSnap | null>(null);
   const [status, setStatus] = useState<LiveStatus>("off");
   const [points, setPoints] = useState<LivePoint[]>([]);
@@ -38,7 +38,8 @@ export function useLiveStream(symbol: string, enabled: boolean, onMark: () => vo
     const open = () => {
       if (closed) return;
       setStatus((s) => (s === "live" ? s : "connecting"));
-      es = new EventSource(`/api/live?symbol=${encodeURIComponent(symbol)}&ms=${ms}`);
+      const q = strike != null && strike > 0 ? `&strike=${strike}` : "";
+      es = new EventSource(`/api/live?symbol=${encodeURIComponent(symbol)}&ms=${ms}${q}`);
       es.onopen = () => { heard = Date.now(); setStatus("live"); };
       es.addEventListener("px", (e) => {
         heard = Date.now();
@@ -82,6 +83,6 @@ export function useLiveStream(symbol: string, enabled: boolean, onMark: () => vo
       window.clearInterval(watch);
       es?.close();
     };
-  }, [symbol, enabled, ms]);
+  }, [symbol, enabled, ms, strike]);
   return { snap, status, points };
 }

@@ -1,9 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { loadCircleDay, type CircleDay } from "@/lib/dhan/circle-api";
 import { nextDelay, shortError, SingleFlight } from "@/lib/dhan/circle-poll";
-import { atmLines, checkTrades, circlesOf, clock, groupByCircle, marketSteps, paritySteps, replayDay, type Check, type Circle, type Step, type TapeLeg } from "@/lib/dhan/circle-chart";
+import { atmLines, availableStrikes, checkTrades, circlesOf, clock, groupByCircle, paritySteps, replayDay, singleStrikeSteps, type Check, type Circle, type Step, type TapeLeg } from "@/lib/dhan/circle-chart";
 import { cn } from "@/lib/utils";
-import { nearestOnSegs, strikeAt, v5Marks } from "@/lib/dhan/cycle-points";
+import { nearestOnSegs, strikeAt, v5Marks, type PeakDetail } from "@/lib/dhan/cycle-points";
 import { useLiveStream } from "@/lib/dhan/use-live";
 
 /** Read-only chart: the CE and PE of the pair the paper strategy watches (NIFTY: the weekly parity ATM; 1-minute closes,
@@ -84,7 +84,9 @@ export function CircleChart() {
   const [showReplay, setShowReplay] = useState(false);
   const [showDesk, setShowDesk] = useState(false);
   const [showCycles, setShowCycles] = useState(true);
-  const [strikeView, setStrikeView] = useState<StrikeView>("strategy");
+  /** "auto" follows the live futures/strategy ATM strike; a number locks the chart end-to-end to that single strike. */
+  const [strikeMode, setStrikeMode] = useState<StrikeMode>("auto");
+  const [selectedCycleId, setSelectedCycleId] = useState<string | null>(null);
   const [width, setWidth] = useState(900);
   const box = useRef<HTMLDivElement>(null);
   const legsRef = useRef<TapeLeg[]>([]);
@@ -92,7 +94,7 @@ export function CircleChart() {
   const today = day === istDay();
   // Live CE/PE over Server-Sent Events (today only). A "mark" message (new paper trade or cycle) reloads the data now.
   const kickRef = useRef<() => void>(() => undefined);
-  const live = useLiveStream(symbol, today, () => kickRef.current());
+  const live = useLiveStream(symbol, today, () => kickRef.current(), 500, strikeMode === "auto" ? null : strikeMode);
   const liveRef = useRef(live.status);
   liveRef.current = live.status;
 
@@ -119,6 +121,7 @@ export function CircleChart() {
     setData(null);
     setWin(null);
     setYWin(null);
+    setSelectedCycleId(null);
     setError("");
     const tick = async () => {
       if (stop) return;
@@ -200,18 +203,30 @@ export function CircleChart() {
   const symbols = data?.symbols?.length ? data.symbols : ["NIFTY"];
 
   const byId = useMemo(() => new Map(legs.map((leg) => [leg.securityId, leg])), [legs]);
-  // Lines only: circles, trades and checks always come from the desk replay above.
-  const drawSteps = useMemo(() => {
-    if (!data) return steps;
-    if (strikeView === "strategy") {
-      if (symbol !== "NIFTY") return steps;
-      const closes = legs.map((leg) => ({ ...leg, minutes: leg.minutes.map((row) => ({ t: row.t, close: row.close })) }));
-      return paritySteps(closes, today ? data.serverNow : undefined);
+  // Available strikes for this day (each has both CE and PE).
+  const allStrikes = useMemo(() => availableStrikes(legs), [closesKey]);
+  // Current ATM strike (auto mode follows this cleanly without stitching multiple strikes onto one chart).
+  const atmStrike = useMemo(() => {
+    if (today && live.snap) {
+      const liveAtm = live.snap.atmStrike ?? live.snap.strike;
+      if (liveAtm > 0 && (!allStrikes.length || allStrikes.includes(liveAtm))) return liveAtm;
     }
-    if (strikeView === "desk") return steps;
+    if (data && symbol === "NIFTY") {
+      const closes = legs.map((leg) => ({ ...leg, minutes: leg.minutes.map((row) => ({ t: row.t, close: row.close })) }));
+      const pSteps = paritySteps(closes, today ? data.serverNow : undefined);
+      if (pSteps.length) return pSteps[pSteps.length - 1]!.strike;
+    }
+    if (steps.length) return steps[steps.length - 1]!.strike;
+    return allStrikes.length ? allStrikes[Math.floor(allStrikes.length / 2)]! : null;
+  }, [today, live.snap?.atmStrike, live.snap?.strike, allStrikes, data, symbol, closesKey, steps]);
+  const activeStrike = strikeMode === "auto" ? atmStrike : (allStrikes.includes(strikeMode) ? strikeMode : atmStrike);
+
+  // Single-strike end-to-end chart: ONLY activeStrike's CE and PE for the entire day, never stitched.
+  const drawSteps = useMemo(() => {
+    if (!data || activeStrike == null) return [];
     const closes = legs.map((leg) => ({ ...leg, minutes: leg.minutes.map((row) => ({ t: row.t, close: row.close })) }));
-    return marketSteps(closes, STRIKE_OFFSET[strikeView], today ? data.serverNow : undefined);
-  }, [strikeView, steps, closesKey, data]);
+    return singleStrikeSteps(closes, activeStrike, today ? data.serverNow : undefined);
+  }, [activeStrike, closesKey, data, today]);
   const lines = useMemo(() => {
     const out = buildLines(drawSteps, byId, view);
     if (tf === "5m" || tf === "15m") {
@@ -289,10 +304,11 @@ export function CircleChart() {
   const y = (v: number) => PAD.t + (1 - (v - y0) / (y1 - y0)) * plotH;
   const path = (seg: Pt[]) => seg.filter((p) => p.t >= view.t0 - 5 * MINUTE && p.t <= view.t1 + 5 * MINUTE).map((p, i) => `${i ? "L" : "M"}${x(p.t).toFixed(1)},${y(p.v).toFixed(1)}`).join("");
 
-  // Old desk circles (1-minute closes, desk ATM): only on request, and only on the desk's own lines.
-  const circles = showDesk && (strikeView === "desk" || (strikeView === "strategy" && symbol !== "NIFTY")) ? (model?.circles ?? []).filter((c) => c.t >= view.t0 && c.t <= view.t1) : [];
-  // Marks always sit on the drawn lines (a cycle on another strike is anchored in time on the plotted pair; its strike is in the title).
-  const marks5 = v5Marks(cycleCycles, view, { lineStrike: (t) => strikeAt(drawSteps, t), lineAt: (k, t) => nearestOnSegs(k === "CE" ? drawn.ce : drawn.pe, t), trades: cycleTrades });
+  // Old desk circles (1-minute closes): only on request, filtered strictly to the displayed strike.
+  const circles = showDesk ? (model?.circles ?? []).filter((c) => c.t >= view.t0 && c.t <= view.t1 && (activeStrike == null || c.strike === activeStrike)) : [];
+  // Strictly filter all v5 crosses, 2/3 peaks, angles, and 3-in / 2-out marks to the currently displayed strike.
+  const marks5 = v5Marks(cycleCycles, view, { lineStrike: (t) => strikeAt(drawSteps, t), lineAt: (k, t) => nearestOnSegs(k === "CE" ? drawn.ce : drawn.pe, t), trades: cycleTrades, strikeFilter: activeStrike });
+  const selectedPeak = useMemo(() => (selectedCycleId ? marks5.peaks.find((p) => p.cycleId === selectedCycleId)?.detail ?? null : null), [selectedCycleId, marks5.peaks]);
   // Cycle marks: small circles (cross, point 2, point 3), the ∠ total, ▲ 3 in and ▼ 2 out. Labels take the first free spot
   // inside the plot (never clipped at the edges, never on top of another label or mark); a label that fits nowhere is left out
   // (its mark keeps the full text as a tooltip / tap title).
@@ -302,7 +318,7 @@ export function CircleChart() {
     for (const m of marks5.crosses) obstacles.push({ x: x(m.t) - 5, y: y(m.px) - 5, w: 10, h: 10 });
     for (const m of marks5.peaks) obstacles.push({ x: x(m.t) - 6, y: y(m.top) - 6, w: 12, h: 12 }, { x: x(m.t) - 6, y: y(m.bot) - 6, w: 12, h: 12 });
     // ▲ just below the point 3 circle, ▼ just above the point 2 circle (the same moment: the exit of one leg and the entry of the next)
-    const tris = marks5.acts.map((a) => ({ key: a.key, up: a.up, cx: x(a.t), cy: a.up ? y(a.y) + 11 : y(a.y) - 11, leg: a.kind, tag: a.tag, title: a.title, point: a.point }));
+    const tris = marks5.acts.map((a) => ({ key: a.key, cycleId: a.cycleId, up: a.up, cx: x(a.t), cy: a.up ? y(a.y) + 11 : y(a.y) - 11, leg: a.kind, tag: a.tag, title: a.title, point: a.point }));
     for (const q of tris) obstacles.push({ x: q.cx - 5, y: q.cy - 5, w: 10, h: 10 });
     const items: LabelItem[] = [];
     for (const m of [...marks5.peaks].filter((m) => m.label).sort((a, b) => a.t - b.t)) {
@@ -333,8 +349,8 @@ export function CircleChart() {
       },
     )].map((c) => c.id),
   );
-  const replay = model?.book.trades ?? [];
-  const hoverStep = hover == null ? null : nearestStep(steps, hover);
+  const replay = (model?.book.trades ?? []).filter((t) => activeStrike == null || t.buy.strike === activeStrike);
+  const hoverStep = hover == null ? null : nearestStep(drawSteps, hover);
 
   function zoomTo(t0: number, t1: number) {
     const lo = full.t0;
@@ -503,17 +519,29 @@ export function CircleChart() {
           Cycles
         </label>
         <select
-          value={strikeView}
-          onChange={(e) => setStrikeView(e.target.value as StrikeView)}
-          title="Which strike's CE and PE lines to draw. Circles are marked on the desk's ATM only."
+          value={strikeMode === "auto" ? "auto" : String(activeStrike ?? "auto")}
+          onChange={(e) => {
+            const v = e.target.value;
+            setSelectedCycleId(null);
+            setStrikeMode(v === "auto" ? "auto" : Number(v));
+          }}
+          aria-label="Strike selector"
+          data-testid="strike-select"
+          title="Auto follows the live ATM strike cleanly end-to-end; pick any strike to lock the chart to that single strike."
           className="h-9 rounded-full bg-surface px-3 text-sm shadow-[var(--shadow-border)]"
         >
-          <option value="strategy">{symbol === "NIFTY" ? "Weekly ATM (strategy pair)" : "ATM (strategy pair)"}</option>
-          <option value="desk">Desk ATM (old desk)</option>
-          <option value="atm">Market ATM (nearest the future)</option>
-          <option value="lower">One strike lower (CE ITM / PE OTM)</option>
-          <option value="higher">One strike higher (CE OTM / PE ITM)</option>
+          <option value="auto">Auto (ATM{atmStrike != null ? ` · ${atmStrike}` : ""})</option>
+          {allStrikes.map((s) => (
+            <option key={s} value={String(s)}>
+              {s}{s === atmStrike ? " · ATM" : ""}
+            </option>
+          ))}
         </select>
+        {activeStrike != null ? (
+          <span className="rounded-full bg-surface-2 px-2.5 py-1 text-xs font-medium tabular-nums" data-active-strike={activeStrike}>
+            {activeStrike} CE / PE · {strikeMode === "auto" ? "Auto ATM" : "Manual"}
+          </span>
+        ) : null}
         {today ? (
           <span className={cn("rounded-full bg-surface-2 px-2.5 py-1 text-xs", live.status === "live" ? "text-up" : "text-warn")} data-live-status={live.status}>
             {live.status === "live" ? "Live · streaming" : live.status === "connecting" ? "Live · connecting…" : "Live stream down · polling every 5 s"}
@@ -568,6 +596,12 @@ export function CircleChart() {
               <pattern id="desk-hatch-pe" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
                 <line x1="0" y1="0" x2="0" y2="6" stroke="var(--color-down)" strokeOpacity="0.35" strokeWidth="1.2" />
               </pattern>
+              <marker id="gap-arrow-up" viewBox="0 0 8 8" refX="4" refY="2" markerWidth="6" markerHeight="6" orient="0">
+                <path d="M1,7 L4,1 L7,7" fill="none" stroke="var(--color-warn)" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+              </marker>
+              <marker id="gap-arrow-down" viewBox="0 0 8 8" refX="4" refY="6" markerWidth="6" markerHeight="6" orient="0">
+                <path d="M1,1 L4,7 L7,1" fill="none" stroke="var(--color-warn)" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+              </marker>
             </defs>
             {ticksY.map((v) => (
               <g key={`y${v}`}>
@@ -615,13 +649,66 @@ export function CircleChart() {
                     const topC = m.topKind === "CE" ? "var(--color-up)" : "var(--color-down)";
                     const botC = m.topKind === "CE" ? "var(--color-down)" : "var(--color-up)";
                     const spot = lay.spots.get(m.key);
+                    const px = x(m.t), yTop = y(m.top), yBot = y(m.bot);
+                    const gapSpan = Math.abs(yBot - yTop);
+                    const isSelected = selectedCycleId === m.cycleId;
+                    const togglePeak = (e: React.SyntheticEvent) => {
+                      e.stopPropagation();
+                      setSelectedCycleId((cur) => (cur === m.cycleId ? null : m.cycleId));
+                    };
                     return (
-                      <g key={m.key} data-peak-mark="1">
+                      <g
+                        key={m.key}
+                        data-peak-mark="1"
+                        data-cycle-id={m.cycleId}
+                        style={{ cursor: "pointer" }}
+                        onPointerDown={(e) => e.stopPropagation()}
+                        onClick={togglePeak}
+                      >
                         <title>{m.title}</title>
-                        <circle cx={x(m.t)} cy={y(m.top)} r="5" fill={topC} stroke="var(--color-bg)" strokeWidth="1" />
-                        <circle cx={x(m.t)} cy={y(m.bot)} r="5" fill={botC} stroke="var(--color-bg)" strokeWidth="1" />
-                        <text x={x(m.t)} y={y(m.top) + 3} fontSize="8" fontWeight="700" textAnchor="middle" fill="var(--color-bg)">2</text>
-                        <text x={x(m.t)} y={y(m.bot) + 3} fontSize="8" fontWeight="700" textAnchor="middle" fill="var(--color-bg)">3</text>
+                        {/* Generous invisible hit area for mobile tap */}
+                        <rect x={px - 14} y={Math.min(yTop, yBot) - 10} width={28} height={gapSpan + 20} fill="transparent" />
+                        {/* Max-gap captured arrowed line from point 2 to point 3 */}
+                        {gapSpan > 14 ? (
+                          <g data-gap-arrow={m.cycleId}>
+                            <line
+                              x1={px}
+                              y1={Math.min(yTop, yBot) + 7}
+                              x2={px}
+                              y2={Math.max(yTop, yBot) - 7}
+                              stroke="var(--color-warn)"
+                              strokeWidth={isSelected ? 2.2 : 1.5}
+                              strokeDasharray={isSelected ? undefined : "3 2"}
+                              markerStart="url(#gap-arrow-up)"
+                              markerEnd="url(#gap-arrow-down)"
+                            />
+                            {gapSpan > 34 ? (
+                              <text
+                                x={px + 5}
+                                y={(yTop + yBot) / 2 + 3}
+                                fontSize="8.5"
+                                fontWeight="600"
+                                fill="var(--color-warn)"
+                                stroke="var(--color-bg)"
+                                strokeWidth="3"
+                                strokeLinejoin="round"
+                                paintOrder="stroke"
+                              >
+                                ₹{m.detail.maxGap.toFixed(1)}
+                              </text>
+                            ) : null}
+                          </g>
+                        ) : null}
+                        {isSelected ? (
+                          <>
+                            <circle cx={px} cy={yTop} r="8.5" fill="none" stroke="var(--color-warn)" strokeWidth="1.6" />
+                            <circle cx={px} cy={yBot} r="8.5" fill="none" stroke="var(--color-warn)" strokeWidth="1.6" />
+                          </>
+                        ) : null}
+                        <circle cx={px} cy={yTop} r="5.5" fill={topC} stroke="var(--color-bg)" strokeWidth="1.1" />
+                        <circle cx={px} cy={yBot} r="5.5" fill={botC} stroke="var(--color-bg)" strokeWidth="1.1" />
+                        <text x={px} y={yTop + 3} fontSize="8" fontWeight="700" textAnchor="middle" fill="var(--color-bg)">2</text>
+                        <text x={px} y={yBot + 3} fontSize="8" fontWeight="700" textAnchor="middle" fill="var(--color-bg)">3</text>
                         {m.label && spot ? <text x={spot.x} y={spot.y + 9} fontSize="9.5" fontWeight="600" fill="var(--color-warn)" stroke="var(--color-bg)" strokeWidth="3" strokeLinejoin="round" paintOrder="stroke" data-angle-label="1">{m.label}</text> : null}
                       </g>
                     );
@@ -630,7 +717,13 @@ export function CircleChart() {
                     const c = q.leg === "CE" ? "var(--color-up)" : "var(--color-down)";
                     const spot = lay.spots.get(q.key);
                     return (
-                      <g key={q.key} {...(q.up ? { "data-cycle-entry": q.point } : { "data-cycle-exit": q.point })}>
+                      <g
+                        key={q.key}
+                        {...(q.up ? { "data-cycle-entry": q.point } : { "data-cycle-exit": q.point })}
+                        style={q.cycleId ? { cursor: "pointer" } : undefined}
+                        onPointerDown={q.cycleId ? (e) => e.stopPropagation() : undefined}
+                        onClick={q.cycleId ? (e) => { e.stopPropagation(); setSelectedCycleId((cur) => (cur === q.cycleId ? null : q.cycleId!)); } : undefined}
+                      >
                         <title>{q.title}</title>
                         <path d={tri(q.cx, q.cy, q.up)} fill={c} stroke="var(--color-bg)" strokeWidth="1" />
                         {spot ? <text x={spot.x} y={spot.y + 9} fontSize="9" fill={c} stroke="var(--color-bg)" strokeWidth="3" strokeLinejoin="round" paintOrder="stroke" >{q.tag}</text> : null}
@@ -645,12 +738,15 @@ export function CircleChart() {
         ) : null}
         {hoverStep ? (
           <div className="pointer-events-none absolute top-2 right-3 rounded-md bg-bg/90 px-2.5 py-1.5 text-xs shadow-[var(--shadow-border)]">
-            <p className="text-muted">{clock(hoverStep.t)} close · ATM {hoverStep.strike}</p>
+            <p className="text-muted">{clock(hoverStep.t)} IST · Strike {hoverStep.strike}</p>
             <p>
               <span className="text-up">CE {money(hoverStep.ce)}</span> · <span className="text-down">PE {money(hoverStep.pe)}</span> · gap{" "}
               {hoverStep.ce != null && hoverStep.pe != null ? signed(hoverStep.ce - hoverStep.pe) : "–"}
             </p>
           </div>
+        ) : null}
+        {selectedPeak ? (
+          <PeakDetailCard peak={selectedPeak} onClose={() => setSelectedCycleId(null)} />
         ) : null}
       </div>
 
@@ -797,8 +893,88 @@ function TradesByCircle(props: {
   );
 }
 
-type StrikeView = "strategy" | "desk" | "atm" | "lower" | "higher";
-const STRIKE_OFFSET: Record<Exclude<StrikeView, "desk" | "strategy">, number> = { atm: 0, lower: -1, higher: 1 };
+type StrikeMode = "auto" | number;
+
+function PeakDetailCard({ peak, onClose }: { peak: PeakDetail; onClose: () => void }) {
+  const topCls = peak.topKind === "CE" ? "text-up" : "text-down";
+  const botCls = peak.botKind === "CE" ? "text-up" : "text-down";
+  const wtPct = peak.bounceWeight != null ? Math.round(peak.bounceWeight * 100) : null;
+  return (
+    <div
+      data-testid="peak-detail-card"
+      data-peak-detail={peak.cycleId}
+      className="border-t border-border bg-surface-2/80 px-3 py-2.5 text-xs"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2 pb-1.5">
+        <div className="flex flex-wrap items-center gap-2 font-medium">
+          <span className="rounded-full bg-surface px-2 py-0.5 tabular-nums shadow-[var(--shadow-border)]">
+            {peak.strike} · Cycle {peak.cycleNo ?? "–"}
+          </span>
+          <span className={topCls}>② {peak.topKind} top</span>
+          <span className="text-muted">↔</span>
+          <span className={botCls}>③ {peak.botKind} bot</span>
+          <span className="text-warn tabular-nums font-semibold">
+            Max gap ₹{peak.maxGap.toFixed(2)} ({peak.maxGapPct.toFixed(1)}%)
+          </span>
+        </div>
+        <button
+          type="button"
+          onClick={onClose}
+          aria-label="Close peak details"
+          className="rounded-full bg-surface px-2 py-0.5 text-xs text-muted hover:text-fg shadow-[var(--shadow-border)]"
+        >
+          ×
+        </button>
+      </div>
+      <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2 lg:grid-cols-3 tabular-nums">
+        <div className="rounded-md bg-surface px-2.5 py-1.5 shadow-[var(--shadow-border)]">
+          <p className="text-[11px] text-muted">Point ② ({peak.topKind} top) · Point ③ ({peak.botKind} bot)</p>
+          <p className="mt-0.5">
+            <span className={topCls}>② ₹{peak.topPx.toFixed(2)}</span> · <span className={botCls}>③ ₹{peak.botPx.toFixed(2)}</span>
+          </p>
+          <p className="text-[11px] text-muted">
+            Peak {clock(peak.peakTs)} IST{peak.confirmTs ? ` · conf ${clock(peak.confirmTs)} IST` : ""}
+          </p>
+        </div>
+        <div className="rounded-md bg-surface px-2.5 py-1.5 shadow-[var(--shadow-border)]">
+          <p className="text-[11px] text-muted">Entry (3 in) · Exit (2 out)</p>
+          <p className="mt-0.5">
+            {peak.entry3 ? (
+              <span>
+                <span className="font-medium text-up">3 in</span> {peak.entry3.kind} ₹{peak.entry3.px.toFixed(2)}
+                {peak.entry3.fill != null && Math.abs(peak.entry3.fill - peak.entry3.px) >= 0.01 ? ` (fill ₹${peak.entry3.fill.toFixed(2)})` : ""} @ {clock(peak.entry3.ts)} IST
+              </span>
+            ) : (
+              <span className="text-muted">3 in: {peak.skipped ?? "none"}</span>
+            )}
+          </p>
+          <p className="mt-0.5">
+            {peak.exit2 ? (
+              <span>
+                <span className="font-medium text-down">2 out</span> {peak.exit2.kind} ₹{peak.exit2.px.toFixed(2)}
+                {peak.exit2.fill != null && Math.abs(peak.exit2.fill - peak.exit2.px) >= 0.01 ? ` (fill ₹${peak.exit2.fill.toFixed(2)})` : ""} @ {clock(peak.exit2.ts)} IST
+                {peak.exit2.pnlReal != null ? ` · Real ${signed(peak.exit2.pnlReal, 0, "₹")}` : ""}
+              </span>
+            ) : (
+              <span className="text-muted">2 out: —</span>
+            )}
+          </p>
+        </div>
+        <div className="rounded-md bg-surface px-2.5 py-1.5 shadow-[var(--shadow-border)]">
+          <p className="text-[11px] text-muted">Live Volume Force · Angle</p>
+          {wtPct != null ? (
+            <p className="mt-0.5">
+              <span className="font-medium">{peak.volLabel ?? "Live"}</span> · Force {signed(peak.volForce, 1)} · Wt {wtPct}% · Pred bounce ₹{money(peak.predBouncePx)}
+            </p>
+          ) : (
+            <p className="mt-0.5 text-muted">No live volume recorded on this cycle</p>
+          )}
+          <p className="text-[11px] text-muted">{peak.angleSplitText ?? (peak.openAngleDeg != null ? `∠${Math.round(peak.openAngleDeg)}°` : "Angle —")}</p>
+        </div>
+      </div>
+    </div>
+  );
+}
 
 function buildLines(steps: Step[], byId: Map<string, TapeLeg>, view: Win) {
   const { ce, pe, joins, marks } = atmLines(steps);
@@ -1015,7 +1191,7 @@ function Legend({ showCycles, showDesk, tune, frame, history, cut, server, bread
         : " · exit: turned (old rule)";
   return (
     <div className="flex flex-wrap gap-x-5 gap-y-1 text-xs text-muted">
-      <span><span className="text-up">━</span> CE · <span className="text-down">━</span> PE (line breaks at a strike change, <span className="text-fg">@strike</span>)</span>
+      <span><span className="text-up">━</span> CE · <span className="text-down">━</span> PE (single strike end-to-end; Auto follows live ATM; tap ②/③ for entry/exit & live volume force)</span>
       {showCycles ? (
         <span>
           <span className="text-fg">○</span> cross · <span className="text-fg">②</span> top <span className="text-fg">③</span> bottom at max gap · <span className="text-warn">∠</span> opening angle (tap: CE / PE) · <span className="text-fg">▲</span> 3 in · <span className="text-fg">▼</span> 2 out (tap a mark for its fill)

@@ -43,6 +43,7 @@ export function shapeTitle(c: CycleMark): string {
     `closing ₹${r2(v.closeRate)}/s (∠${r2(v.closeAngleDeg, 0)}°)`,
     v.entry3Ts ? `point 3 entry ${v.entry3Kind} ${clock(v.entry3Ts)} @ ${r2(v.entry3Px)} (fill ${r2(v.entry3Fill)})` : c.skipped ? `no entry: ${c.skipped}` : "",
     v.exit2Ts ? `point 2 exit ${v.exit2Kind} ${clock(v.exit2Ts)} @ ${r2(v.exit2Px)} · real ₹${r2(v.exit2PnlReal, 0)} · app ₹${r2(v.exit2PnlApp, 0)}` : "",
+    v.bounceWeight != null ? `live volume force: ${v.volLabel ?? "Live"} · force ${r2(v.volForce, 1)} · weight ${Math.round(v.bounceWeight * 100)}% · pred bounce ₹${r2(v.predBouncePx)}` : "",
     "angle: horizontal right from the cross = 0°; each leg atan((Δ₹ / scale) / Δmin), scale NIFTY ₹30 = 1 min, stocks ₹1 = 1 min; total = |CE| + |PE|",
   ].filter(Boolean).join("\n");
 }
@@ -62,7 +63,30 @@ export function nearestOnSegs(segs: readonly (readonly Pt[])[], t: number, maxMs
   return best && Math.abs(best.t - t) <= maxMs ? best.v : null;
 }
 
-export type V5Act = { key: string; t: number; y: number; kind: "CE" | "PE"; up: boolean; tag: string; point: string; title: string };
+export type PeakDetail = {
+  cycleId: string;
+  cycleNo: number | null;
+  strike: number;
+  topKind: "CE" | "PE";
+  botKind: "CE" | "PE";
+  peakTs: number;
+  confirmTs: number | null;
+  topPx: number;
+  botPx: number;
+  maxGap: number;
+  maxGapPct: number;
+  openAngleDeg: number | null;
+  angleSplitText: string | null;
+  entry3: { kind: string; ts: number; px: number; fill: number | null } | null;
+  exit2: { kind: string; ts: number; px: number; fill: number | null; pnlReal: number | null; pnlApp: number | null } | null;
+  skipped: string | null;
+  volForce: number | null;
+  bounceWeight: number | null;
+  predBouncePx: number | null;
+  volLabel: string | null;
+};
+
+export type V5Act = { key: string; cycleId?: string; t: number; y: number; kind: "CE" | "PE"; up: boolean; tag: string; point: string; title: string };
 
 /** v5 marks of each cycle in view, always ON the drawn lines:
  *  - the cross (point 1) where CE and PE really met (crossTs / crossPx; older rows: the cycle start);
@@ -74,18 +98,19 @@ export type V5Act = { key: string; t: number; y: number; kind: "CE" | "PE"; up: 
  *  the line of their kind at the exit time. */
 export function v5Marks(
   cycles: CycleMark[], view: { t0: number; t1: number },
-  opts: { lineStrike?: (t: number) => number | null; lineAt?: (kind: "CE" | "PE", t: number) => number | null; trades?: TradeMark[] } = {},
+  opts: { lineStrike?: (t: number) => number | null; lineAt?: (kind: "CE" | "PE", t: number) => number | null; trades?: TradeMark[]; strikeFilter?: number | null } = {},
 ) {
-  const { lineStrike, lineAt } = opts;
-  const trades = opts.trades ?? [];
+  const { lineStrike, lineAt, strikeFilter } = opts;
+  const filteredCycles = strikeFilter != null ? cycles.filter((c) => c.strike === strikeFilter) : cycles;
+  const trades = strikeFilter != null ? (opts.trades ?? []).filter((tr) => tr.strike === strikeFilter) : (opts.trades ?? []);
   const off = (strike: number, t: number) => { const s = lineStrike?.(t) ?? null; return strike > 0 && s != null && s !== strike ? strike : null; };
   const inView = (t: number) => t >= view.t0 && t <= view.t1;
   const crosses: { key: string; t: number; px: number; off: number | null; title: string }[] = [];
-  const peaks: { key: string; t: number; top: number; bot: number; topKind: "CE" | "PE"; label: string | null; off: number | null; title: string }[] = [];
+  const peaks: { key: string; cycleId: string; t: number; top: number; bot: number; topKind: "CE" | "PE"; label: string | null; off: number | null; title: string; detail: PeakDetail }[] = [];
   const acts: V5Act[] = [];
   const usedExit = new Set<string>(), usedEntry = new Set<string>();
   const strikeNote = (strike: number, t: number) => { const s = lineStrike?.(t); return s != null && strike > 0 && s !== strike ? " · runs on " + strike + " (the chart shows " + s + ")" : ""; };
-  for (const c of cycles) {
+  for (const c of filteredCycles) {
     const v = c.v5;
     if (!v) continue;
     const ct = v.crossTs ?? c.startTs;
@@ -102,20 +127,44 @@ export function v5Marks(
     const top = o == null ? v.peakTopPx : lineAt?.(c.topKind, t) ?? null;
     const bot = o == null ? v.peakBotPx : lineAt?.(botKind, t) ?? null;
     if (top == null || bot == null) continue;
-    peaks.push({ key: c.id + "|p", t, top, bot, topKind: c.topKind, label: angleLabel(c), off: o, title: shapeTitle(c) + strikeNote(c.strike, t) });
+    const trExit2 = v.exit2Ts != null ? trades.find((x) => x.exitTs === v.exit2Ts && x.exitPoint === "2") : undefined;
+    const trEntry3 = v.entry3Ts != null ? trades.find((x) => x.entryTs === v.entry3Ts && x.entryPoint === "3") : undefined;
+    const detail: PeakDetail = {
+      cycleId: c.id,
+      cycleNo: c.no,
+      strike: c.strike,
+      topKind: c.topKind,
+      botKind,
+      peakTs: t,
+      confirmTs: c.p23Ts,
+      topPx: v.peakTopPx,
+      botPx: v.peakBotPx,
+      maxGap: c.p23Gap ?? c.maxGap,
+      maxGapPct: c.maxGapPct,
+      openAngleDeg: v.openAngleDeg ?? null,
+      angleSplitText: angleSplit(c),
+      entry3: v.entry3Ts != null ? { kind: trEntry3?.kind ?? v.entry3Kind ?? botKind, ts: v.entry3Ts, px: trEntry3?.entryLtp ?? v.entry3Px ?? v.peakBotPx, fill: trEntry3?.entryFill ?? v.entry3Fill ?? null } : null,
+      exit2: v.exit2Ts != null ? { kind: trExit2?.kind ?? v.exit2Kind ?? c.topKind, ts: v.exit2Ts, px: trExit2?.exitLtp ?? v.exit2Px ?? v.peakTopPx, fill: trExit2?.exitFill ?? v.exit2Fill ?? null, pnlReal: v.exit2PnlReal ?? trExit2?.pnlReal ?? null, pnlApp: v.exit2PnlApp ?? trExit2?.pnlApp ?? null } : null,
+      skipped: c.skipped,
+      volForce: v.volForce ?? null,
+      bounceWeight: v.bounceWeight ?? null,
+      predBouncePx: v.predBouncePx ?? null,
+      volLabel: v.volLabel ?? null,
+    };
+    peaks.push({ key: c.id + "|p", cycleId: c.id, t, top, bot, topKind: c.topKind, label: angleLabel(c), off: o, title: shapeTitle(c) + strikeNote(c.strike, t), detail });
     if (v.exit2Ts != null) {
       const tr = trades.find((x) => x.exitTs === v.exit2Ts && x.exitPoint === "2");
       if (tr) usedExit.add(tr.id);
       const k = (tr?.kind ?? v.exit2Kind ?? c.topKind) as "CE" | "PE";
       const fill = tr?.exitFill ?? v.exit2Fill;
-      acts.push({ key: c.id + "|o", t, y: top, kind: k, up: false, tag: "2 out", point: "2",
+      acts.push({ key: c.id + "|o", cycleId: c.id, t, y: top, kind: k, up: false, tag: "2 out", point: "2",
         title: "2 out: sell " + k + " " + (tr?.strike ?? c.strike) + " · fill " + clock(v.exit2Ts) + " @ " + r2(fill) + " (LTP " + r2(tr?.exitLtp ?? v.exit2Px) + ")" + (v.exit2PnlReal != null ? " · real ₹" + v.exit2PnlReal.toFixed(0) : "") + strikeNote(tr?.strike ?? c.strike, t) });
     }
     if (v.entry3Ts != null) {
       const tr = trades.find((x) => x.entryTs === v.entry3Ts && x.entryPoint === "3");
       if (tr) usedEntry.add(tr.id);
       const k = (tr?.kind ?? v.entry3Kind ?? botKind) as "CE" | "PE";
-      acts.push({ key: c.id + "|i", t, y: bot, kind: k, up: true, tag: "3 in", point: "3",
+      acts.push({ key: c.id + "|i", cycleId: c.id, t, y: bot, kind: k, up: true, tag: "3 in", point: "3",
         title: "3 in: buy " + k + " " + (tr?.strike ?? c.strike) + " · fill " + clock(v.entry3Ts) + " @ " + r2(tr?.entryFill ?? v.entry3Fill) + " (LTP " + r2(tr?.entryLtp ?? v.entry3Px) + ")" + strikeNote(tr?.strike ?? c.strike, t) });
     }
   }
