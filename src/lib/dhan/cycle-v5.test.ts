@@ -275,7 +275,7 @@ test("v5 angle of expansion: slopes in ₹/s and %/min, gap rate, degrees with 1
   assert.ok(closed[0]!.v5!.riseAngleDeg! > 0);
   assert.ok(closed[0]!.v5!.entry3Ts != null && closed[0]!.v5!.entry3Kind === "PE");
   assert.ok(closed[1]!.v5!.exit2Ts != null && closed[1]!.v5!.exit2Kind === "PE" && closed[1]!.v5!.exit2PnlReal! > 0);
-  assert.equal(cycleRowOf(closed[0]!).length, 61);
+  assert.equal(cycleRowOf(closed[0]!).length, 65);
   // opening angle: carried into the cycle log, signed per leg, total = |CE| + |PE|
   const v = closed[0]!.v5!;
   assert.ok(v.ceAngleDeg != null && v.peAngleDeg != null && v.openAngleDeg != null);

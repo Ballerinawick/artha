@@ -4,7 +4,7 @@
  * Kept on globalThis so the watcher and the route share one bus even if a dev server loads a module twice.
  * READ ONLY for the strategy: nothing here can place an order or change a trade.
  */
-export type LivePx = { id: string; kind: string; strike: number; ltp: number; bid: number | null; ask: number | null; t: number };
+export type LivePx = { id: string; kind: string; strike: number; ltp: number; bid: number | null; ask: number | null; vol?: number | null; t: number };
 /** The CE/PE pair the paper strategy watches for a symbol (NIFTY: the weekly parity ATM), and its option expiry. */
 export type LivePair = { strike: number; ceId: string; peId: string; expiry: string; t: number };
 export type LiveEvent = { symbol: string; type: "trade" | "cycle"; t: number };
@@ -21,11 +21,11 @@ function bus(): Bus {
 }
 
 /** One tick (called by the watcher for every option/future tick of a desk leg). Never throws. */
-export function liveTick(symbol: string, id: string, kind: string, strike: number, ltp: number, bid: number, ask: number, t: number): void {
+export function liveTick(symbol: string, id: string, kind: string, strike: number, ltp: number, bid: number, ask: number, t: number, vol = 0): void {
   if (!(ltp > 0) || !id) return;
   const b = bus();
   const m = b.px.get(symbol) ?? b.px.set(symbol, new Map()).get(symbol)!;
-  m.set(id, { id, kind, strike, ltp, bid: bid > 0 ? bid : null, ask: ask > 0 ? ask : null, t });
+  m.set(id, { id, kind, strike, ltp, bid: bid > 0 ? bid : null, ask: ask > 0 ? ask : null, vol: vol > 0 ? vol : null, t });
   b.version.set(symbol, (b.version.get(symbol) ?? 0) + 1);
 }
 export function livePair(symbol: string, pair: LivePair | null): void {
@@ -45,14 +45,23 @@ export function liveListeners(): number { return bus().listeners.size; }
 export function liveVersion(symbol: string): number { return bus().version.get(symbol) ?? 0; }
 
 /** The snapshot one SSE message carries: the strategy's pair and only its CE and PE prices. Null with no pair or no price. */
-export function liveSnapshot(symbol: string, now = Date.now()): { symbol: string; t: number; strike: number; expiry: string; ce: LivePx | null; pe: LivePx | null } | null {
+export function liveSnapshot(symbol: string, now = Date.now(), wantedStrike?: number | null): { symbol: string; t: number; strike: number; atmStrike: number; expiry: string; ce: LivePx | null; pe: LivePx | null } | null {
   const b = bus();
   const p = b.pair.get(symbol);
   const m = b.px.get(symbol);
   if (!p || !m) return null;
+  if (wantedStrike != null && wantedStrike > 0 && wantedStrike !== p.strike) {
+    let ce: LivePx | null = null, pe: LivePx | null = null;
+    for (const px of m.values()) {
+      if (px.strike !== wantedStrike) continue;
+      if (px.kind === "CE") ce = px;
+      else if (px.kind === "PE") pe = px;
+    }
+    if (ce || pe) return { symbol, t: now, strike: wantedStrike, atmStrike: p.strike, expiry: p.expiry, ce, pe };
+  }
   const ce = m.get(p.ceId) ?? null, pe = m.get(p.peId) ?? null;
   if (!ce && !pe) return null;
-  return { symbol, t: now, strike: p.strike, expiry: p.expiry, ce, pe };
+  return { symbol, t: now, strike: p.strike, atmStrike: p.strike, expiry: p.expiry, ce, pe };
 }
 
 /** Client side: throttle for the SSE stream in ms (phones: never faster than 250 ms, never slower than 2 s). */

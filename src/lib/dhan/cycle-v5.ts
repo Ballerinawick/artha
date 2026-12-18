@@ -48,6 +48,7 @@ import {
   APP_BROKERAGE, CYCLE_TUNE, STRATEGY_ID, dayProfile, deadBand, fillPrice, quoteFresh, statutory,
   type Cycle, type CycleTrade, type DayProfile, type ExitPoint, type LegQuote, type Obs, type Quote,
 } from "./cycle-speed.ts";
+import { VolumeForceTracker, type VolumeForceSnap } from "./volume-force.ts";
 
 export const RULE_VER_V5 = "v5";
 
@@ -106,6 +107,8 @@ export type CycleShape = {
   ceAngleDeg: number | null; peAngleDeg: number | null; openAngleDeg: number | null;
   /** Where the lines really met: the last sign change of CE − PE before this cycle started (time, average price). */
   crossTs: number; crossPx: number;
+  /** Live causal Volume-as-Force bounce & weight metrics frozen at 2/3 confirmation (null when volume is absent). */
+  volForce?: number | null; bounceWeight?: number | null; predBouncePx?: number | null; volLabel?: string | null;
 };
 
 export type V5Info = {
@@ -192,6 +195,7 @@ export class V5Engine {
   private halfSpread = new Map<string, number>();
   /** Per pair: the sign of CE − PE and where it last changed (time, average price). */
   private zero = new Map<string, { sgn: number; t: number; mid: number }>();
+  private volForce = new VolumeForceTracker();
   private lastT = -Infinity;
   private seq = 0;
   constructor(symbol: string, lot: number, params: Partial<V5Params> = {}) {
@@ -199,7 +203,7 @@ export class V5Engine {
   }
   setProfile(p: DayProfile) { this.profile = p; }
   /** A new trading day: no cycle, side or noise carries over (an open trade is closed by the 15:15 square-off before). */
-  newDay() { this.cyc = null; this.open = null; this.sides.clear(); this.noise.clear(); this.zero.clear(); this.lastT = -Infinity; }
+  newDay() { this.cyc = null; this.open = null; this.sides.clear(); this.noise.clear(); this.zero.clear(); this.volForce.resetDay(); this.lastT = -Infinity; }
   seedHistory(pcts: number[]) { this.hist = pcts.filter((x) => Number.isFinite(x) && x > 0).slice(-CYCLE_TUNE.histMax); }
   typicalHalfPct(id: string): number | null { return this.halfSpread.get(id) ?? null; }
   /** After a restart: today's open v5 paper trade becomes the held leg again (its row id is kept). */
@@ -247,17 +251,18 @@ export class V5Engine {
             cy.maxGap = gap; cy.tMax = o.t; cy.midAtMax = (ce.ltp + pe.ltp) / 2;
             cy.shape.topPeak = cy.side > 0 ? ce.ltp : pe.ltp; cy.shape.botPeak = cy.side > 0 ? pe.ltp : ce.ltp;
           }
+          const vf = this.volForce.observe({ pairKey: cy.v5.pairKey, side: cy.side, ceId: cy.ceId, peId: cy.peId, ceVol: ce.volume, peVol: pe.volume, gap, maxGap: cy.maxGap, t: o.t });
           if (cy.p23Ts == null) {
             const theta = this.theta(cy.v5.pairKey, ce, pe, o.t);
             const pull = cy.maxGap - gap;
             cy.v5.dipNow = Math.max(cy.v5.dipNow ?? 0, pull);
-            // smart threshold: never below θ; optionally a share of the widening so far and a multiple of the deepest dip already recovered
-            const need = Math.max(theta, P.confRetrace * (cy.maxGap - cy.gap0), P.confSwing * (cy.v5.dipRecovered ?? 0));
+            // smart threshold: causal live volume-force multiplier (strictly 1.0 when volume is absent; bounded [0.80, 1.20] when live)
+            const need = Math.max(theta * vf.thetaMult, P.confRetrace * (cy.maxGap - cy.gap0), P.confSwing * (cy.v5.dipRecovered ?? 0));
             cy.v5.theta = need;
             if (pull >= need && o.t > cy.tMax) {
               if (cy.maxGap - cy.gap0 >= theta) {
                 if (cy.v5.pullSince == null) cy.v5.pullSince = o.t;
-                if (o.t - cy.v5.pullSince >= P.confHoldSec * 1000) this.confirm(cy, o, gap);
+                if (o.t - cy.v5.pullSince >= P.confHoldSec * 1000) this.confirm(cy, o, gap, vf);
               } else if (!cy.v5.noExpansion) { cy.v5.noExpansion = true; this.stats.noExpansion++; } // not a peak yet: the gap never widened
             } else cy.v5.pullSince = null;
           }
@@ -343,15 +348,17 @@ export class V5Engine {
         top0: topIsCe ? ce.ltp : pe.ltp, bot0: topIsCe ? pe.ltp : ce.ltp, mid0: mid, topPeak: topIsCe ? ce.ltp : pe.ltp, botPeak: topIsCe ? pe.ltp : ce.ltp,
         tPeakSec: null, topSlope: null, botSlope: null, topSlopePctMin: null, botSlopePctMin: null, gapRate: null, riseAngleDeg: null, closeRate: null, closeAngleDeg: null,
         ceAngleDeg: null, peAngleDeg: null, openAngleDeg: null, p23Top: null, p23Bot: null, crossTs, crossPx,
+        volForce: null, bounceWeight: null, predBouncePx: null, volLabel: null,
       },
       v5: { pairKey: key, theta: null, noise: this.noise.get(key)?.n ?? 0, confGap: null, entry: null, exit: null, pending: false, lastGap: Math.abs(d), lastT: o.t },
     };
     this.cyc = cy;
+    this.volForce.startCycle(key, cy.side, cy.gap0, o.t);
     this.stats.cycles++;
   }
 
   /** The max expansion of this cycle is confirmed: freeze the shape and queue the action set. */
-  private confirm(cy: V5Cycle, o: Obs, gap: number) {
+  private confirm(cy: V5Cycle, o: Obs, gap: number, vf?: VolumeForceSnap) {
     cy.p23Ts = o.t; cy.p23PeakTs = cy.tMax; cy.p23Gap = cy.maxGap; cy.v5.confGap = gap; cy.v5.pending = true;
     this.stats.peaks++;
     const s = cy.shape, sec = (cy.tMax - cy.t0) / 1000;
@@ -369,6 +376,12 @@ export class V5Engine {
     s.p23Top = topPk; s.p23Bot = botPk;
     const oa = openingAngles(s.crossPx, s.crossTs, cy.tMax, cy.topKind === "CE" ? topPk : botPk, cy.topKind === "CE" ? botPk : topPk, angleScaleOf(this.symbol));
     if (oa) { s.ceAngleDeg = oa.ce; s.peAngleDeg = oa.pe; s.openAngleDeg = oa.open; }
+    if (vf && vf.hasVolume) {
+      s.volForce = vf.volForce;
+      s.bounceWeight = vf.bounceWeight;
+      s.predBouncePx = vf.predBouncePx;
+      s.volLabel = vf.volLabel;
+    }
   }
 
   /** Point 2 exit of the held leg and the point 3 entry, as far as the quotes allow now. */
@@ -417,6 +430,7 @@ export class V5Engine {
     }
     const pct = cy.midAtMax > 0 ? (100 * cy.maxGap) / cy.midAtMax : 0;
     if (pct > 0) { this.hist.push(pct); if (this.hist.length > CYCLE_TUNE.histMax) this.hist.shift(); }
+    this.volForce.endCycle();
     this.cyc = null;
   }
 

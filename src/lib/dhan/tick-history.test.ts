@@ -176,7 +176,7 @@ test("recorder carries the watch flag; desk rows default to watch=false", () => 
   const rows = rec.take(10);
   assert.deepEqual(rows.map((r) => [r.securityId, r.watch]), [["1", false], ["2", true]]);
   const cols = minuteColumns(rows);
-  assert.equal(cols.length, 11); // + bid, ask (ten1)
+  assert.equal(cols.length, 12); // + bid, ask (ten1) + vol
   assert.deepEqual(cols[8], [false, true]);
 });
 
@@ -196,7 +196,19 @@ test("recorder keeps best bid/ask per second next to the price; no quote -> null
   const pe = rows.find((row) => row.securityId === "8")!;
   assert.equal(pe.bid, null);
   const cols = minuteColumns(rows);
-  assert.equal(cols.length, 11);
+  assert.equal(cols.length, 12);
   assert.ok(String(cols[9]![rows.indexOf(ce)]).startsWith("{NULL,99.95,NULL"));
   assert.equal(cols[10]![rows.indexOf(pe)], null);
+  assert.equal(cols[11]![rows.indexOf(pe)], null);
+});
+
+test("recorder stores per-second volume deltas from cumulative Dhan volume", () => {
+  const rec = new MinuteRecorder();
+  rec.add("NIFTY", "7", "CE", 26000, ist(11, 2, 1), 100, 99.9, 100.1, false, 5000);
+  rec.add("NIFTY", "7", "CE", 26000, ist(11, 2, 2), 101, 100.9, 101.1, false, 5450);
+  rec.add("NIFTY", "7", "CE", 26000, ist(11, 2, 2, 600), 101.2, 101.1, 101.3, false, 5700);
+  rec.roll(ist(11, 3));
+  const rows = rec.take(10);
+  assert.equal(rows[0]!.vol![1], null); // first tick seeds baseline
+  assert.equal(rows[0]!.vol![2], 700); // 450 + 250 in second 2
 });

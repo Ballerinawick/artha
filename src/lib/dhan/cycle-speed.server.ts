@@ -26,6 +26,8 @@ export type CycleRun = {
 };
 
 const quotes = new Map<string, Quote>();
+/** Latest cumulative day volume per contract (from Dhan live binary packets). */
+const volumes = new Map<string, number>();
 /** When each contract was last heard of (tick arrival time, ms): v5 never acts on a contract older than its staleMs. */
 const seen = new Map<string, number>();
 type Engine = CycleEngine | V5Engine;
@@ -58,9 +60,10 @@ export function cycleSpeedEnabled(env: Record<string, string | undefined> = proc
 /** Called for every feed tick (cheap: one map write). The quote is stamped with the time it ARRIVED: a full
  *  packet's own time is the last TRADE time, which on a thin stock option is often minutes old, so the 30 s
  *  freshness check failed and stock fills fell back to LTP ± 0.5 %. */
-export function cycleSpeedQuote(securityId: string, bid: number, ask: number, _tradeTs: number, now = Date.now()): void {
+export function cycleSpeedQuote(securityId: string, bid: number, ask: number, _tradeTs: number, now = Date.now(), volume = 0): void {
   seen.set(securityId, now);
   if (bid > 0 && ask > 0 && ask >= bid) quotes.set(securityId, { bid, ask, t: now });
+  if (volume > 0 && Number.isFinite(volume)) volumes.set(securityId, volume);
 }
 
 /** Recent finished cycles' max gap % per instrument from cycle_log (the engine's history, "extra sense"). SELECT only. */
@@ -143,7 +146,7 @@ export function cycleSpeedStep(runs: readonly CycleRun[], now = Date.now()): voi
       try { livePair(run.symbol, pair ? { strike: pair.strike, ceId: pair.ce, peId: pair.pe, expiry: run.expiry, t: now } : null); } catch { /* chart only */ }
       const priceOf = (id: string): LegQuote | undefined => {
         const leg = run.legs.get(id);
-        return leg ? { id, ltp: leg.ltp, quote: quotes.get(id), t: seen.get(id) } : undefined;
+        return leg ? { id, ltp: leg.ltp, quote: quotes.get(id), t: seen.get(id), volume: volumes.get(id) } : undefined;
       };
       const future = run.legs.get(run.futureId)?.ltp ?? 0;
       const ce = pair ? priceOf(pair.ce) : undefined, pe = pair ? priceOf(pair.pe) : undefined;

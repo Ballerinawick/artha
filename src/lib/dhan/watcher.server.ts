@@ -39,7 +39,7 @@ import { breadthConfig, breadthGate } from "./breadth";
 import { cycleSpeedQuote, cycleSpeedStep, loadNiftyWeeklyChain } from "./cycle-speed.server";
 // Live chart stream (/api/live): one map write per tick, read by the SSE route. Never affects the desk.
 import { liveTick } from "./live-bus";
-import { chainFromLegs, niftyWindow, parityCentre, parityCheckLine, parityForward } from "./cycle-speed";
+import { chainFromLegs, NIFTY_DESK_WING, NIFTY_PARITY_WING, niftyWindow, parityCentre, parityCheckLine, parityForward } from "./cycle-speed";
 import { observeOrders, recordTick } from "./tick-history.server";
 import { feedMessages, type ChainStrike } from "./tick-history";
 import { circleTimeOf, followStep, startState, windowStrikes, type FollowState } from "./atm-follow";
@@ -598,8 +598,9 @@ async function feed(env: DhanEnv, _creds: Creds, runs: Run[]) {
 }
 
 const LEGS_MS = 5000;
-/** Most option legs one run may follow in a session (ATM±2 is 10; each strike move adds 2). */
+/** Most option legs one run may follow in a session (stocks ATM±2 = 10, NIFTY ATM±4 = 18; each strike move adds 2). */
 const LEG_CAP = 40;
+const NIFTY_LEG_CAP = 50;
 /** Last NIFTY parity-ATM centre of the subscription window (cycle-speed); subscriptions only. */
 const parityCentreOf = new Map<string, number>();
 
@@ -647,7 +648,8 @@ function syncLegs(runs: Run[], socket: WebSocket | null): void {
       }
       let options = [...run.legs.values()].filter((leg) => leg.kind !== "FUT").length;
       const strikes = chain.map((row) => row.strike);
-      let want = new Set(windowStrikes(strikes, anchor, 2));
+      const deskWing = index ? NIFTY_DESK_WING : 2;
+      let want = new Set(windowStrikes(strikes, anchor, deskWing));
       let centre: number | null = null;
       let forward: number | null = null;
       let pricedPairs = 0;
@@ -664,11 +666,12 @@ function syncLegs(runs: Run[], socket: WebSocket | null): void {
         if (centre !== before && centre != null) {
           console.log(`${stamp()} [cycle-speed] ${run.symbol} parity ATM ${before ?? "-"} -> ${centre} (forward ${forward?.toFixed(2)}; window parity±4 + desk ATM±2, subscriptions only)`);
         }
-        want = new Set(niftyWindow(strikes, anchor, centre));
+        want = new Set(niftyWindow(strikes, anchor, centre, NIFTY_DESK_WING, NIFTY_PARITY_WING));
       }
-      // Desk ATM±2 first, so the desk's own window is never crowded out by the extra parity strikes
-      // if LEG_CAP binds; then the parity±4 strikes nearest the parity centre.
-      const deskWant = new Set(windowStrikes(strikes, anchor, 2));
+      // Desk window first (NIFTY ATM±4, stocks ATM±2), so the desk's own window is never crowded out
+      // if the leg cap binds; then the parity±4 strikes nearest the parity centre.
+      const deskWant = new Set(windowStrikes(strikes, anchor, deskWing));
+      const legCap = index ? NIFTY_LEG_CAP : LEG_CAP;
       const centreNow = index ? centre ?? anchor : anchor;
       const ordered = index ? [...chain].sort((a, b) =>
         Number(!deskWant.has(a.strike)) - Number(!deskWant.has(b.strike)) || Math.abs(a.strike - centreNow) - Math.abs(b.strike - centreNow)) : chain;
@@ -676,8 +679,8 @@ function syncLegs(runs: Run[], socket: WebSocket | null): void {
         if (!want.has(row.strike)) continue;
         for (const [kind, id] of [["CE", row.ce], ["PE", row.pe]] as const) {
           if (!/^\d+$/.test(id) || run.legs.has(id)) continue;
-          if (options >= LEG_CAP) {
-            warnOnce(`legcap:${run.symbol}`, `[desk] ${run.symbol} follows ${LEG_CAP} option legs already; ${row.strike} ${kind} not added`);
+          if (options >= legCap) {
+            warnOnce(`legcap:${run.symbol}`, `[desk] ${run.symbol} follows ${legCap} option legs already; ${row.strike} ${kind} not added`);
             continue;
           }
           run.legs.set(id, { kind, strike: row.strike, contract: { securityId: id, type: kind, strike: row.strike }, ltp: 0, bars: [], prints: [] });
@@ -745,14 +748,14 @@ function onTicks(ticks: FeedTick[], runs: Run[], env: DhanEnv) {
         ltp: tick.ltp,
       });
       // Chart history: memory only, never throws, written later on its own connection.
-      recordTick(run.symbol, leg.contract.securityId, leg.kind, leg.strike, ts, tick.ltp, tick.bid, tick.ask);
+      recordTick(run.symbol, leg.contract.securityId, leg.kind, leg.strike, ts, tick.ltp, tick.bid, tick.ask, false, tick.volume);
       try {
-        cycleSpeedQuote(leg.contract.securityId, tick.bid, tick.ask, ts);
+        cycleSpeedQuote(leg.contract.securityId, tick.bid, tick.ask, ts, Date.now(), tick.volume);
       } catch {
         // paper-only side strategy; never affects the desk
       }
       try {
-        liveTick(run.symbol, leg.contract.securityId, leg.kind, leg.strike, tick.ltp, tick.bid, tick.ask, Date.now());
+        liveTick(run.symbol, leg.contract.securityId, leg.kind, leg.strike, tick.ltp, tick.bid, tick.ask, Date.now(), tick.volume);
       } catch {
         // chart stream only
       }

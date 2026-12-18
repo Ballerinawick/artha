@@ -65,7 +65,7 @@ export function v5FromRow(r: Record<string, unknown>): CycleV5 | null {
   const out: Record<string, number | string | null> = {};
   for (const [c, k] of V5_COLS) {
     const v = r[c];
-    out[k] = v == null ? null : c.endsWith("_kind") ? String(v) : Number(v);
+    out[k] = v == null ? null : c.endsWith("_kind") || c.endsWith("_label") ? String(v) : Number(v);
   }
   return out as unknown as CycleV5;
 }

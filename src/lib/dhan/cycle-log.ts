@@ -93,6 +93,8 @@ export type CycleV5 = {
   crossTs: number | null;
   entry3Ts: number | null; entry3Kind: string | null; entry3Px: number | null; entry3Fill: number | null;
   exit2Ts: number | null; exit2Kind: string | null; exit2Px: number | null; exit2Fill: number | null; exit2PnlReal: number | null; exit2PnlApp: number | null;
+  /** Live causal Volume-as-Force bounce & weight metrics at 2/3 confirmation (null when volume is absent). */
+  volForce?: number | null; bounceWeight?: number | null; predBouncePx?: number | null; volLabel?: string | null;
 };
 
 export function v5Of(cy: AnyCycle): CycleV5 | null {
@@ -106,6 +108,7 @@ export function v5Of(cy: AnyCycle): CycleV5 | null {
     entry3Ts: v.entry?.ts ?? null, entry3Kind: v.entry?.kind ?? null, entry3Px: v.entry?.ltp ?? null, entry3Fill: v.entry?.fill ?? null,
     exit2Ts: v.exit?.ts ?? null, exit2Kind: v.exit?.kind ?? null, exit2Px: v.exit?.ltp ?? null, exit2Fill: v.exit?.fill ?? null,
     exit2PnlReal: v.exit?.pnlReal ?? null, exit2PnlApp: v.exit?.pnlApp ?? null,
+    volForce: s.volForce ?? null, bounceWeight: s.bounceWeight ?? null, predBouncePx: s.predBouncePx ?? null, volLabel: s.volLabel ?? null,
   };
 }
 
@@ -120,10 +123,12 @@ export const V5_COLS: [string, keyof CycleV5][] = [
   ["ce_angle_deg", "ceAngleDeg"], ["pe_angle_deg", "peAngleDeg"], ["open_angle_deg", "openAngleDeg"],
   // the point where CE and PE really met (the separation band starts the cycle a little later)
   ["cross_ts", "crossTs"],
+  // live causal volume-force & bounce weight at 2/3 confirmation (null when volume is absent)
+  ["vol_force", "volForce"], ["bounce_weight", "bounceWeight"], ["pred_bounce_px", "predBouncePx"], ["vol_label", "volLabel"],
 ];
 /** SQL type of each v5 column (schema in nifty-db.server.ts must match). */
 export function v5ColType(col: string): string {
-  return col.endsWith("_kind") ? "text" : col.endsWith("_ts") ? "bigint" : "double precision";
+  return col.endsWith("_kind") || col.endsWith("_label") ? "text" : col.endsWith("_ts") ? "bigint" : "double precision";
 }
 
 type Cur = {

@@ -30,9 +30,11 @@ export type MinuteRow = {
    *  had no quote at all. Recorded from ten1 on; older rows have no bid/ask. */
   bid?: (number | null)[] | null;
   ask?: (number | null)[] | null;
+  /** Per-second volume delta in each second (from Dhan cumulative volume), null when none. */
+  vol?: (number | null)[] | null;
 };
 
-type Open = { symbol: string; securityId: string; kind: LegKind; strike: number; t: number; px: Float64Array; bid: Float64Array; ask: Float64Array; watch: boolean };
+type Open = { symbol: string; securityId: string; kind: LegKind; strike: number; t: number; px: Float64Array; bid: Float64Array; ask: Float64Array; vol: Float64Array; watch: boolean };
 
 function slots(values: Float64Array): (number | null)[] | null {
   const out: (number | null)[] = new Array(60);
@@ -63,7 +65,7 @@ function finish(open: Open): MinuteRow | null {
     } else px[i] = null;
   }
   if (!(close > 0)) return null;
-  return { day: istDateKey(new Date(open.t)), symbol: open.symbol, securityId: open.securityId, kind: open.kind, strike: open.strike, t: open.t, close, px, watch: open.watch, bid: slots(open.bid), ask: slots(open.ask) };
+  return { day: istDateKey(new Date(open.t)), symbol: open.symbol, securityId: open.securityId, kind: open.kind, strike: open.strike, t: open.t, close, px, watch: open.watch, bid: slots(open.bid), ask: slots(open.ask), vol: slots(open.vol) };
 }
 
 /**
@@ -72,6 +74,7 @@ function finish(open: Open): MinuteRow | null {
  */
 export class MinuteRecorder {
   private open = new Map<string, Open>();
+  private lastCumVol = new Map<string, number>();
   private done: MinuteRow[] = [];
   private dropped = 0;
   private readonly maxQueue: number;
@@ -81,7 +84,7 @@ export class MinuteRecorder {
     this.maxQueue = maxQueue;
   }
 
-  add(symbol: string, securityId: string, kind: LegKind, strike: number, ts: number, ltp: number, bid = 0, ask = 0, watch = false): void {
+  add(symbol: string, securityId: string, kind: LegKind, strike: number, ts: number, ltp: number, bid = 0, ask = 0, watch = false, cumVol = 0): void {
     if (!(ltp > 0) || !(ts > 0) || !securityId) return;
     const t = Math.floor(ts / MINUTE_MS) * MINUTE_MS;
     let cur = this.open.get(securityId);
@@ -91,7 +94,7 @@ export class MinuteRecorder {
       cur = undefined;
     }
     if (!cur) {
-      cur = { symbol, securityId, kind, strike, t, px: new Float64Array(60).fill(Number.NaN), bid: new Float64Array(60).fill(Number.NaN), ask: new Float64Array(60).fill(Number.NaN), watch };
+      cur = { symbol, securityId, kind, strike, t, px: new Float64Array(60).fill(Number.NaN), bid: new Float64Array(60).fill(Number.NaN), ask: new Float64Array(60).fill(Number.NaN), vol: new Float64Array(60).fill(Number.NaN), watch };
       this.open.set(securityId, cur);
     }
     const sec = Math.floor((ts - t) / 1000);
@@ -100,6 +103,14 @@ export class MinuteRecorder {
     if (bid > 0 && ask > 0 && ask >= bid) {
       cur.bid[sec] = bid;
       cur.ask[sec] = ask;
+    }
+    if (cumVol > 0 && Number.isFinite(cumVol)) {
+      const prev = this.lastCumVol.get(securityId);
+      this.lastCumVol.set(securityId, cumVol);
+      if (prev != null && cumVol > prev) {
+        const delta = cumVol - prev;
+        cur.vol[sec] = (Number.isFinite(cur.vol[sec]!) ? cur.vol[sec]! : 0) + delta;
+      }
     }
   }
 
@@ -173,6 +184,7 @@ export function minuteColumns(rows: MinuteRow[]) {
     rows.map((row) => row.watch === true),
     rows.map((row) => arrayText(row.bid)),
     rows.map((row) => arrayText(row.ask)),
+    rows.map((row) => arrayText(row.vol)),
   ];
 }
 

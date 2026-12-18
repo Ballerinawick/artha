@@ -158,7 +158,7 @@ export const APP_BROKERAGE = 60;
 
 export type Quote = { bid: number; ask: number; t: number };
 /** t = when this contract was last heard of (tick arrival, ms); v5 never acts on a contract older than its staleMs. */
-export type LegQuote = { id: string; ltp: number; quote?: Quote; t?: number };
+export type LegQuote = { id: string; ltp: number; quote?: Quote; t?: number; volume?: number };
 /** One 1-second observation of the current ATM pair (ids change when the ATM moves). */
 export type Obs = { t: number; minute: number; ce: LegQuote; pe: LegQuote; strike: number; future: number };
 
@@ -514,6 +514,8 @@ export function parityStrike(pairs: { strike: number; ce: number; pe: number }[]
  * >= NIFTY_PARITY_BAND x strike step (hysteresis, like pickAtm's band 0.2).
  */
 export const NIFTY_PARITY_WING = 4;
+/** NIFTY future-anchored desk subscription wing: ATM ± 4 (9 strikes: ATM + 4 above + 4 below). */
+export const NIFTY_DESK_WING = 4;
 export const NIFTY_PARITY_BAND = 0.5;
 
 export function parityForward(pairs: { strike: number; ce: number; pe: number }[]): number | null {

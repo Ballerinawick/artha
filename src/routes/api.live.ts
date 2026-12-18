@@ -19,6 +19,8 @@ export const Route = createFileRoute("/api/live")({
         if (clients >= MAX_CLIENTS) return new Response("busy", { status: 503, headers: { "retry-after": "10" } });
         const { liveSnapshot, liveSubscribe, liveThrottle, liveVersion, sseFrame } = await import("@/lib/dhan/live-bus");
         const every = liveThrottle(url.searchParams.get("ms"));
+        const rawStrike = Number(url.searchParams.get("strike"));
+        const wantedStrike = Number.isFinite(rawStrike) && rawStrike > 0 ? rawStrike : null;
         const enc = new TextEncoder();
         let timer: ReturnType<typeof setInterval> | null = null;
         let ping: ReturnType<typeof setInterval> | null = null;
@@ -48,10 +50,10 @@ export const Route = createFileRoute("/api/live")({
               const v = liveVersion(symbol);
               if (v === seen) return;
               seen = v;
-              const snap = liveSnapshot(symbol);
+              const snap = liveSnapshot(symbol, Date.now(), wantedStrike);
               if (!snap) return;
               // Only when the pair or one of its two prices/quotes changed (other legs' ticks are not sent).
-              const key = `${snap.strike}|${snap.ce?.ltp}|${snap.ce?.bid}|${snap.ce?.ask}|${snap.pe?.ltp}|${snap.pe?.bid}|${snap.pe?.ask}`;
+              const key = `${snap.strike}|${snap.atmStrike}|${snap.ce?.ltp}|${snap.ce?.bid}|${snap.ce?.ask}|${snap.ce?.vol}|${snap.pe?.ltp}|${snap.pe?.bid}|${snap.pe?.ask}|${snap.pe?.vol}`;
               if (key === last) return;
               last = key;
               send(sseFrame("px", snap, ++n));

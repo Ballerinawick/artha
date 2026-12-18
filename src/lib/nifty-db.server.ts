@@ -192,6 +192,11 @@ alter table cycle_log add column if not exists ce_angle_deg double precision;
 alter table cycle_log add column if not exists pe_angle_deg double precision;
 alter table cycle_log add column if not exists open_angle_deg double precision;
 alter table cycle_log add column if not exists cross_ts bigint;
+-- live causal volume-force & bounce weight at 2/3 confirmation
+alter table cycle_log add column if not exists vol_force double precision;
+alter table cycle_log add column if not exists bounce_weight double precision;
+alter table cycle_log add column if not exists pred_bounce_px double precision;
+alter table cycle_log add column if not exists vol_label text;
 `;
 
 let ready: Promise<void> | null = null;
