@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState } from "react";
+import type { LiveGapSnap } from "./cycle-v5";
 
 /** One live message from /api/live: the strategy's pair and only its CE and PE prices. */
 export type LiveSnap = {
   symbol: string; t: number; strike: number; atmStrike?: number; expiry: string;
   ce: { id: string; ltp: number; bid: number | null; ask: number | null; vol?: number | null; t: number } | null;
   pe: { id: string; ltp: number; bid: number | null; ask: number | null; vol?: number | null; t: number } | null;
+  gap?: LiveGapSnap | null;
 };
 export type LiveStatus = "off" | "connecting" | "live" | "down";
 export type LivePoint = { t: number; strike: number; ce: number | null; pe: number | null };

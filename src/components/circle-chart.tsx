@@ -552,6 +552,19 @@ export function CircleChart() {
             {live.snap.strike} <span className="text-up">CE {money(live.snap.ce?.ltp)}</span> · <span className="text-down">PE {money(live.snap.pe?.ltp)}</span>
           </span>
         ) : null}
+        {today && live.snap?.gap ? (
+          <span className="rounded-full bg-surface-2 px-2.5 py-1 text-xs tabular-nums" data-live-gap="1">
+            Gap <span className="font-medium">₹{live.snap.gap.currentGap.toFixed(1)}</span> · Widest <span className="font-medium text-warn">₹{live.snap.gap.maxGap.toFixed(1)}</span>{" "}
+            <span className={live.snap.gap.status === "locked" ? "text-up" : "text-warn"}>
+              ({live.snap.gap.status === "forming" ? "Forming ②/③" : live.snap.gap.status === "forming_sub" ? `Forming 2.${live.snap.gap.subIndex}/3.${live.snap.gap.subIndex}` : "Locked ②/③"})
+            </span>
+          </span>
+        ) : null}
+        {data?.dataSource === "1m" ? (
+          <span className="rounded-full bg-surface-2 px-2.5 py-1 text-xs text-warn" data-data-source="1m">
+            1-min Dhan history (1 s ticks unavailable)
+          </span>
+        ) : null}
         {expiryNote(symbol, live.snap?.expiry || data?.optionExpiry || data?.expiry || "") ? (
           <span className="rounded-full bg-surface-2 px-2.5 py-1 text-xs text-muted">{expiryNote(symbol, live.snap?.expiry || data?.optionExpiry || data?.expiry || "")}</span>
         ) : null}
@@ -713,6 +726,61 @@ export function CircleChart() {
                       </g>
                     );
                   })}
+                  {marks5.subPeaks.map((sp) => {
+                    const px = x(sp.t);
+                    const yTop = y(sp.top);
+                    const yBot = y(sp.bot);
+                    const gapSpan = Math.abs(yBot - yTop);
+                    const topC = sp.topKind === "CE" ? "var(--color-up)" : "var(--color-down)";
+                    const botC = sp.topKind === "CE" ? "var(--color-down)" : "var(--color-up)";
+                    return (
+                      <g
+                        key={sp.key}
+                        data-subpeak-mark={sp.label2}
+                        style={{ cursor: "pointer" }}
+                        onPointerDown={(e) => e.stopPropagation()}
+                        onClick={(e) => { e.stopPropagation(); setSelectedCycleId((cur) => (cur === sp.cycleId ? null : sp.cycleId)); }}
+                      >
+                        <title>{sp.title}</title>
+                        {gapSpan > 14 ? (
+                          <line
+                            x1={px} y1={Math.min(yTop, yBot) + 7} x2={px} y2={Math.max(yTop, yBot) - 7}
+                            stroke="var(--color-warn)" strokeWidth="1.4" strokeDasharray="2 2"
+                            markerStart="url(#gap-arrow-up)" markerEnd="url(#gap-arrow-down)"
+                          />
+                        ) : null}
+                        <rect x={px - 10} y={yTop - 6} width="20" height="12" rx="6" fill={topC} stroke="var(--color-bg)" strokeWidth="1" />
+                        <text x={px} y={yTop + 3} fontSize="7.5" fontWeight="700" textAnchor="middle" fill="var(--color-bg)">{sp.label2}</text>
+                        <rect x={px - 10} y={yBot - 6} width="20" height="12" rx="6" fill={botC} stroke="var(--color-bg)" strokeWidth="1" />
+                        <text x={px} y={yBot + 3} fontSize="7.5" fontWeight="700" textAnchor="middle" fill="var(--color-bg)">{sp.label3}</text>
+                      </g>
+                    );
+                  })}
+                  {today && live.snap?.gap && (live.snap.gap.status === "forming" || live.snap.gap.status === "forming_sub") && live.snap.gap.tMax != null && live.snap.gap.topPeak != null && live.snap.gap.botPeak != null && live.snap.gap.tMax >= view.t0 && live.snap.gap.tMax <= view.t1 ? (() => {
+                    const g = live.snap.gap!;
+                    const px = x(g.tMax!);
+                    const yTop = y(g.topPeak!);
+                    const yBot = y(g.botPeak!);
+                    const l2 = g.status === "forming_sub" ? `2.${g.subIndex}` : "2";
+                    const l3 = g.status === "forming_sub" ? `3.${g.subIndex}` : "3";
+                    return (
+                      <g data-forming-peak="1">
+                        <title>Forming {l2}/{l3} live · widest gap ₹{g.maxGap.toFixed(2)} at {clock(g.tMax!)} IST (moves live until confirmed)</title>
+                        <line
+                          x1={px} y1={Math.min(yTop, yBot) + 8} x2={px} y2={Math.max(yTop, yBot) - 8}
+                          stroke="var(--color-warn)" strokeWidth="1.6" strokeDasharray="4 3"
+                          markerStart="url(#gap-arrow-up)" markerEnd="url(#gap-arrow-down)"
+                        />
+                        <circle cx={px} cy={yTop} r="6.5" fill="var(--color-bg)" stroke="var(--color-warn)" strokeWidth="1.6" strokeDasharray="2 1.5" />
+                        <text x={px} y={yTop + 3} fontSize="7.5" fontWeight="700" textAnchor="middle" fill="var(--color-warn)">{l2}</text>
+                        <circle cx={px} cy={yBot} r="6.5" fill="var(--color-bg)" stroke="var(--color-warn)" strokeWidth="1.6" strokeDasharray="2 1.5" />
+                        <text x={px} y={yBot + 3} fontSize="7.5" fontWeight="700" textAnchor="middle" fill="var(--color-warn)">{l3}</text>
+                        <text x={px + 8} y={(yTop + yBot) / 2 + 3} fontSize="8.5" fontWeight="600" fill="var(--color-warn)" stroke="var(--color-bg)" strokeWidth="3" strokeLinejoin="round" paintOrder="stroke">
+                          Forming ₹{g.maxGap.toFixed(1)}
+                        </text>
+                      </g>
+                    );
+                  })() : null}
                   {lay.tris.map((q) => {
                     const c = q.leg === "CE" ? "var(--color-up)" : "var(--color-down)";
                     const spot = lay.spots.get(q.key);
@@ -941,19 +1009,29 @@ function PeakDetailCard({ peak, onClose }: { peak: PeakDetail; onClose: () => vo
           <p className="mt-0.5">
             {peak.entry3 ? (
               <span>
-                <span className="font-medium text-up">3 in</span> {peak.entry3.kind} ₹{peak.entry3.px.toFixed(2)}
-                {peak.entry3.fill != null && Math.abs(peak.entry3.fill - peak.entry3.px) >= 0.01 ? ` (fill ₹${peak.entry3.fill.toFixed(2)})` : ""} @ {clock(peak.entry3.ts)} IST
+                <span className="font-medium text-up">3 in (paper)</span> {peak.entry3.kind} fill ₹{(peak.entry3.fill ?? peak.entry3.px).toFixed(2)} @ {clock(peak.entry3.ts)} IST
               </span>
             ) : (
               <span className="text-muted">3 in: {peak.skipped ?? "none"}</span>
             )}
           </p>
+          {peak.adds.length > 0 ? (
+            <p className="mt-0.5 text-[11px]">
+              {peak.adds.map((a) => (
+                <span key={a.label} className="mr-2">
+                  <span className="font-medium text-up">+{a.label}</span> ₹{a.fill.toFixed(2)} @ {clock(a.ts)} IST
+                </span>
+              ))}
+            </p>
+          ) : null}
           <p className="mt-0.5">
             {peak.exit2 ? (
               <span>
-                <span className="font-medium text-down">2 out</span> {peak.exit2.kind} ₹{peak.exit2.px.toFixed(2)}
-                {peak.exit2.fill != null && Math.abs(peak.exit2.fill - peak.exit2.px) >= 0.01 ? ` (fill ₹${peak.exit2.fill.toFixed(2)})` : ""} @ {clock(peak.exit2.ts)} IST
-                {peak.exit2.pnlReal != null ? ` · Real ${signed(peak.exit2.pnlReal, 0, "₹")}` : ""}
+                <span className="font-medium text-down">2 out (paper)</span>{" "}
+                {peak.exit2.otherStrike ? <span className="text-warn">{peak.exit2.strike} </span> : null}
+                {peak.exit2.kind} ₹{(peak.exit2.fill ?? peak.exit2.px).toFixed(2)} @ {clock(peak.exit2.ts)} IST
+                {peak.exit2.pnlReal != null ? ` · Paper after costs ${signed(peak.exit2.pnlReal, 0, "₹")}` : ""}
+                {peak.exit2.otherStrike ? " (other strike)" : ""}
               </span>
             ) : (
               <span className="text-muted">2 out: —</span>

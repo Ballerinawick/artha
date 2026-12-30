@@ -127,3 +127,33 @@ test("v5Marks strikeFilter isolates marks to one strike and populates PeakDetail
   assert.equal(d.volLabel, "Reversal surge");
   assert.ok(m.acts.every((a) => a.cycleId === "c25600"));
 });
+
+test("v5Marks: cross-strike exit is labelled with its true strike and never plotted as this strike's exit mark", () => {
+  const t0 = Date.UTC(2026, 11, 30, 5, 10, 35);
+  const peakTs = t0 + 10_000;
+  const confTs = t0 + 64_000;
+  const cycle = {
+    id: "c18", no: 18, startTs: t0, endTs: t0 + 96_000, strike: 25450, topKind: "CE" as const,
+    maxGap: 14.55, maxGapPct: 9.8, small: false, skipped: null,
+    p23PeakTs: peakTs, p23Ts: confTs, p23Gap: 14.55, p4Ts: t0 + 96_000, endReason: "point-4",
+    tMaxSec: 10, durationSec: 96,
+    v5: {
+      crossPx: 148, crossTs: t0, peakTopPx: 154.55, peakBotPx: 140.0,
+      topSlope: 0.6, botSlope: -0.8, topSlopePctMin: 24, botSlopePctMin: -32,
+      gapRate: 1.4, riseAngleDeg: 55, closeRate: 0.5, closeAngleDeg: 20, theta: 6.28,
+      ceAngleDeg: 35, peAngleDeg: -38, openAngleDeg: 73,
+      entry3Ts: confTs, entry3Kind: "PE", entry3Px: 145.5, entry3Fill: 145.55,
+      exit2Ts: confTs, exit2Kind: "CE", exit2Px: 103.55, exit2Fill: 103.5, exit2PnlReal: -2827, exit2PnlApp: -2750,
+      exit2Strike: 25550,
+      subPeaksJson: JSON.stringify([{ index: 1, label2: "2.1", label3: "3.1", peakTs: peakTs + 20_000, confTs: confTs + 20_000, gap: 28.4, topPx: 162, botPx: 133.6, fillTs: confTs + 20_000, fillPx: 135.2, addDone: true }]),
+    },
+  };
+  const m = v5Marks([cycle], { t0: t0 - 60_000, t1: t0 + 180_000 }, { strikeFilter: 25450 });
+  assert.equal(m.peaks.length, 1);
+  assert.equal(m.peaks[0]!.detail.exit2?.strike, 25550);
+  assert.equal(m.peaks[0]!.detail.exit2?.otherStrike, true);
+  assert.equal(m.acts.some((a) => a.tag === "2 out"), false, "other-strike exit must NOT be plotted on 25450");
+  assert.equal(m.subPeaks.length, 1, "2.1/3.1 sub-peak is emitted");
+  assert.equal(m.subPeaks[0]!.label2, "2.1");
+  assert.equal(m.subPeaks[0]!.label3, "3.1");
+});

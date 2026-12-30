@@ -24,7 +24,7 @@ export type CycleMarks = {
   }[];
   trades: { id: string; leg: "A" | "B"; kind: "CE" | "PE"; strike: number; entryTs: number; entryFill: number | null; exitTs: number | null; exitFill: number | null; status: string; exitWhy: string | null; circleTs: number | null; entryPoint: string | null; exitPoint: string | null;
     /** LTP at the entry / exit tick (the marker sits on the line there); rule version; real and app P&L. */
-    entryLtp: number; exitLtp: number | null; ruleVer: string | null; pnlReal: number | null; pnlApp: number | null }[];
+    entryLtp: number; exitLtp: number | null; ruleVer: string | null; pnlReal: number | null; pnlApp: number | null; lots?: number; adds?: { index: number; label: string; ts: number; ltp: number; fill: number; peakTs?: number | null; peakPx?: number | null; gap?: number | null }[] }[];
 };
 
 export type PerDay = { day: string; cycles: number; peaks: number; avgAngle: number | null; avgGap: number | null; avgGapPct: number | null; entries3: number; exits2: number; pnl2Real: number };
@@ -124,9 +124,9 @@ export async function readCycleMarks(store: typeof import("./tick-history.server
     const rows = await store.historyQuery<{
       id: string; leg: string | null; kind: string; strike: number; entry_ts: number; entry: number; entry_fill: number | null; exit_ts: number | null; exit: number | null;
       exit_fill: number | null; status: string; exit_why: string | null; circle_ts: number | null; entry_point?: string | null; exit_point?: string | null;
-      rule_ver?: string | null; pnl_real?: number | null; pnl?: number | null;
+      rule_ver?: string | null; pnl_real?: number | null; pnl?: number | null; lots?: number | null; adds_json?: string | null;
     }>(
-      `select id, leg, kind, strike, entry_ts::float8 as entry_ts, entry, entry_fill, exit_ts::float8 as exit_ts, exit, exit_fill, status, exit_why, circle_ts::float8 as circle_ts, entry_point, exit_point, rule_ver, pnl_real, pnl
+      `select id, leg, kind, strike, entry_ts::float8 as entry_ts, entry, entry_fill, exit_ts::float8 as exit_ts, exit, exit_fill, status, exit_why, circle_ts::float8 as circle_ts, entry_point, exit_point, rule_ver, pnl_real, pnl, lots, adds_json
          from nifty_trade where day = $1 and symbol = $2 and strategy = 'cycle-speed' and kind in ('CE', 'PE') order by entry_ts`,
       [day, symbol],
     );
@@ -137,6 +137,8 @@ export async function readCycleMarks(store: typeof import("./tick-history.server
       entryPoint: r.entry_point ?? null, exitPoint: r.exit_point ?? null,
       entryLtp: Number(r.entry), exitLtp: r.exit == null ? null : Number(r.exit), ruleVer: r.rule_ver ?? null,
       pnlReal: r.pnl_real == null ? null : Number(r.pnl_real), pnlApp: r.pnl == null ? null : Number(r.pnl),
+      lots: r.lots == null ? 1 : Math.max(1, Number(r.lots)),
+      adds: r.adds_json ? (() => { try { return JSON.parse(r.adds_json); } catch { return []; } })() : [],
     }));
   } catch { /* strategy column appears with the cycle-speed deploy */ }
   return out;

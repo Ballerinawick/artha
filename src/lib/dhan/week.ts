@@ -26,3 +26,22 @@ export function niftyWeekday(date = new Date()): string {
   if (day === 2) return "Tuesday · expiry";
   return "Weekend · closed";
 }
+
+const DEFAULT_HOLIDAYS = new Set(["2026-12-25"]);
+
+/** Trading days (Mon–Fri, excluding NSE holidays) covering the whole current NIFTY expiry week plus the prior
+ *  expiry week when today is early in a new week (e.g. Wed day 1), newest first. */
+export function expiryWeekDays(today = istDateKey(), holidays: ReadonlySet<string> = DEFAULT_HOLIDAYS, count = 7): string[] {
+  const out: string[] = [];
+  const [y, m, d] = today.split("-").map(Number);
+  if (!y || !m || !d) return [today];
+  let cur = Date.UTC(y, m - 1, d);
+  for (let i = 0; i < 21 && out.length < count; i++) {
+    const dt = new Date(cur);
+    const wd = dt.getUTCDay();
+    const iso = dt.toISOString().slice(0, 10);
+    if (wd >= 1 && wd <= 5 && !holidays.has(iso)) out.push(iso);
+    cur -= 86_400_000;
+  }
+  return out;
+}

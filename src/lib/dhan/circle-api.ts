@@ -34,6 +34,8 @@ export type CircleDay = {
   /** Isolated-cross entry gate (breadth.ts, ARTHA_BREADTH_GATE). Stocks only; off by default. */
   breadth?: BreadthConfig;
   history: { enabled: boolean; queued: number; dropped: number; written: number; keepDays: number };
+  /** "1s" when recorded 1-second ticks exist; "1m" when backfilled from Dhan 1-minute history. */
+  dataSource?: "1s" | "1m";
   serverNow: number;
 };
 
@@ -201,7 +203,11 @@ export const loadCircleDay = createServerFn({ method: "POST" })
       if (known.has(row.orderId) || (row.symbol && row.symbol !== data.symbol)) continue;
       fills.push({ ...row, tradeId: null, seenTs: null });
     }
-    if (data.days && !days.includes(data.day)) days = [data.day, ...days];
+    if (data.days && data.symbol === "NIFTY") {
+      const { expiryWeekDays } = await import("./week");
+      const merged = new Set([...days, ...expiryWeekDays(), data.day]);
+      days = [...merged].sort((a, b) => b.localeCompare(a));
+    } else if (data.days && !days.includes(data.day)) days = [data.day, ...days];
     const { deskCut } = await import("./session-clock");
     const cut = deskCut();
     let optionExpiry = "";
@@ -230,8 +236,20 @@ export const loadCircleDay = createServerFn({ method: "POST" })
     } catch (err) {
       console.warn(`[history] server replay failed: ${err instanceof Error ? err.message : err}`);
     }
+    let dataSource: "1s" | "1m" = "1s";
+    if (data.symbol === "NIFTY" && legs.size === 0) {
+      try {
+        const { backfillNiftyDay1m } = await import("./intraday-backfill.server");
+        const bf = await backfillNiftyDay1m(data.day, optionExpiry || expiry);
+        if (bf.length > 0) {
+          for (const leg of bf) legs.set(leg.securityId, leg);
+          dataSource = "1m";
+        }
+      } catch { /* backfill optional */ }
+    }
     return {
       symbol: data.symbol,
+      dataSource,
       symbols: deskSymbols(),
       notTraded: [],
       allTrades,

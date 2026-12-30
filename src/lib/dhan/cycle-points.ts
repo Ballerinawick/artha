@@ -1,5 +1,6 @@
 /** Chart labels of the cycle-speed v2 points (pure, shared by the chart and its tests). */
 import type { CycleMarks } from "./cycles-api.ts";
+import type { SubPeak } from "./cycle-v5.ts";
 import { clock, type Step } from "./circle-chart.ts";
 
 export type CycleMark = CycleMarks["cycles"][number];
@@ -42,7 +43,7 @@ export function shapeTitle(c: CycleMark): string {
     `top leg ${r2(v.topSlope)} ₹/s (${r2(v.topSlopePctMin, 1)} %/min) · bottom leg ${r2(v.botSlope)} ₹/s (${r2(v.botSlopePctMin, 1)} %/min)`,
     `closing ₹${r2(v.closeRate)}/s (∠${r2(v.closeAngleDeg, 0)}°)`,
     v.entry3Ts ? `point 3 entry ${v.entry3Kind} ${clock(v.entry3Ts)} @ ${r2(v.entry3Px)} (fill ${r2(v.entry3Fill)})` : c.skipped ? `no entry: ${c.skipped}` : "",
-    v.exit2Ts ? `point 2 exit ${v.exit2Kind} ${clock(v.exit2Ts)} @ ${r2(v.exit2Px)} · real ₹${r2(v.exit2PnlReal, 0)} · app ₹${r2(v.exit2PnlApp, 0)}` : "",
+    v.exit2Ts ? `point 2 exit ${v.exit2Strike && v.exit2Strike !== c.strike ? v.exit2Strike + " " : ""}${v.exit2Kind} ${clock(v.exit2Ts)} @ ${r2(v.exit2Px)} · paper after costs ₹${r2(v.exit2PnlReal, 0)}` : "",
     v.bounceWeight != null ? `live volume force: ${v.volLabel ?? "Live"} · force ${r2(v.volForce, 1)} · weight ${Math.round(v.bounceWeight * 100)}% · pred bounce ₹${r2(v.predBouncePx)}` : "",
     "angle: horizontal right from the cross = 0°; each leg atan((Δ₹ / scale) / Δmin), scale NIFTY ₹30 = 1 min, stocks ₹1 = 1 min; total = |CE| + |PE|",
   ].filter(Boolean).join("\n");
@@ -78,7 +79,9 @@ export type PeakDetail = {
   openAngleDeg: number | null;
   angleSplitText: string | null;
   entry3: { kind: string; ts: number; px: number; fill: number | null } | null;
-  exit2: { kind: string; ts: number; px: number; fill: number | null; pnlReal: number | null; pnlApp: number | null } | null;
+  exit2: { kind: string; strike: number; otherStrike: boolean; ts: number; px: number; fill: number | null; pnlReal: number | null; pnlApp: number | null } | null;
+  subPeaks: SubPeak[];
+  adds: { label: string; ts: number; ltp: number; fill: number }[];
   skipped: string | null;
   volForce: number | null;
   bounceWeight: number | null;
@@ -102,11 +105,13 @@ export function v5Marks(
 ) {
   const { lineStrike, lineAt, strikeFilter } = opts;
   const filteredCycles = strikeFilter != null ? cycles.filter((c) => c.strike === strikeFilter) : cycles;
-  const trades = strikeFilter != null ? (opts.trades ?? []).filter((tr) => tr.strike === strikeFilter) : (opts.trades ?? []);
+  const allTrades = opts.trades ?? [];
+  const trades = strikeFilter != null ? allTrades.filter((tr) => tr.strike === strikeFilter) : allTrades;
   const off = (strike: number, t: number) => { const s = lineStrike?.(t) ?? null; return strike > 0 && s != null && s !== strike ? strike : null; };
   const inView = (t: number) => t >= view.t0 && t <= view.t1;
   const crosses: { key: string; t: number; px: number; off: number | null; title: string }[] = [];
   const peaks: { key: string; cycleId: string; t: number; top: number; bot: number; topKind: "CE" | "PE"; label: string | null; off: number | null; title: string; detail: PeakDetail }[] = [];
+  const subPeaksOut: { key: string; cycleId: string; t: number; top: number; bot: number; topKind: "CE" | "PE"; label2: string; label3: string; gap: number; title: string }[] = [];
   const acts: V5Act[] = [];
   const usedExit = new Set<string>(), usedEntry = new Set<string>();
   const strikeNote = (strike: number, t: number) => { const s = lineStrike?.(t); return s != null && strike > 0 && s !== strike ? " · runs on " + strike + " (the chart shows " + s + ")" : ""; };
@@ -127,8 +132,16 @@ export function v5Marks(
     const top = o == null ? v.peakTopPx : lineAt?.(c.topKind, t) ?? null;
     const bot = o == null ? v.peakBotPx : lineAt?.(botKind, t) ?? null;
     if (top == null || bot == null) continue;
-    const trExit2 = v.exit2Ts != null ? trades.find((x) => x.exitTs === v.exit2Ts && x.exitPoint === "2") : undefined;
+    const trExit2All = v.exit2Ts != null ? allTrades.find((x) => x.exitTs === v.exit2Ts && x.exitPoint === "2") : undefined;
+    const trExit2 = trExit2All && (strikeFilter == null || trExit2All.strike === strikeFilter) ? trExit2All : undefined;
+    const exitStrike = v.exit2Strike ?? trExit2All?.strike ?? c.strike;
+    const otherStrikeExit = exitStrike > 0 && c.strike > 0 && exitStrike !== c.strike;
     const trEntry3 = v.entry3Ts != null ? trades.find((x) => x.entryTs === v.entry3Ts && x.entryPoint === "3") : undefined;
+    let parsedSub: SubPeak[] = [];
+    if (v.subPeaksJson) {
+      try { parsedSub = JSON.parse(v.subPeaksJson) as SubPeak[]; } catch { parsedSub = []; }
+    }
+    const adds = (trEntry3?.adds ?? []).map((a) => ({ label: a.label, ts: a.ts, ltp: a.ltp, fill: a.fill }));
     const detail: PeakDetail = {
       cycleId: c.id,
       cycleNo: c.no,
@@ -144,7 +157,9 @@ export function v5Marks(
       openAngleDeg: v.openAngleDeg ?? null,
       angleSplitText: angleSplit(c),
       entry3: v.entry3Ts != null ? { kind: trEntry3?.kind ?? v.entry3Kind ?? botKind, ts: v.entry3Ts, px: trEntry3?.entryLtp ?? v.entry3Px ?? v.peakBotPx, fill: trEntry3?.entryFill ?? v.entry3Fill ?? null } : null,
-      exit2: v.exit2Ts != null ? { kind: trExit2?.kind ?? v.exit2Kind ?? c.topKind, ts: v.exit2Ts, px: trExit2?.exitLtp ?? v.exit2Px ?? v.peakTopPx, fill: trExit2?.exitFill ?? v.exit2Fill ?? null, pnlReal: v.exit2PnlReal ?? trExit2?.pnlReal ?? null, pnlApp: v.exit2PnlApp ?? trExit2?.pnlApp ?? null } : null,
+      exit2: v.exit2Ts != null ? { kind: trExit2All?.kind ?? v.exit2Kind ?? c.topKind, strike: exitStrike, otherStrike: otherStrikeExit, ts: v.exit2Ts, px: trExit2All?.exitLtp ?? v.exit2Px ?? v.peakTopPx, fill: trExit2All?.exitFill ?? v.exit2Fill ?? null, pnlReal: v.exit2PnlReal ?? trExit2All?.pnlReal ?? null, pnlApp: v.exit2PnlApp ?? trExit2All?.pnlApp ?? null } : null,
+      subPeaks: parsedSub,
+      adds,
       skipped: c.skipped,
       volForce: v.volForce ?? null,
       bounceWeight: v.bounceWeight ?? null,
@@ -152,13 +167,20 @@ export function v5Marks(
       volLabel: v.volLabel ?? null,
     };
     peaks.push({ key: c.id + "|p", cycleId: c.id, t, top, bot, topKind: c.topKind, label: angleLabel(c), off: o, title: shapeTitle(c) + strikeNote(c.strike, t), detail });
-    if (v.exit2Ts != null) {
-      const tr = trades.find((x) => x.exitTs === v.exit2Ts && x.exitPoint === "2");
-      if (tr) usedExit.add(tr.id);
-      const k = (tr?.kind ?? v.exit2Kind ?? c.topKind) as "CE" | "PE";
-      const fill = tr?.exitFill ?? v.exit2Fill;
+    for (const sp of parsedSub) {
+      if (!inView(sp.peakTs)) continue;
+      subPeaksOut.push({
+        key: `${c.id}|sp|${sp.index}`, cycleId: c.id, t: sp.peakTs, top: sp.topPx, bot: sp.botPx,
+        topKind: c.topKind, label2: sp.label2, label3: sp.label3, gap: sp.gap,
+        title: `${sp.label2}/${sp.label3}: gap ₹${sp.gap.toFixed(2)} · peak ${clock(sp.peakTs)} · conf ${clock(sp.confTs)}${sp.addDone && sp.fillPx != null ? ` · +1 lot @ ₹${sp.fillPx.toFixed(2)}` : ""}`,
+      });
+    }
+    if (v.exit2Ts != null && !otherStrikeExit) {
+      if (trExit2) usedExit.add(trExit2.id);
+      const k = (trExit2?.kind ?? v.exit2Kind ?? c.topKind) as "CE" | "PE";
+      const fill = trExit2?.exitFill ?? v.exit2Fill;
       acts.push({ key: c.id + "|o", cycleId: c.id, t, y: top, kind: k, up: false, tag: "2 out", point: "2",
-        title: "2 out: sell " + k + " " + (tr?.strike ?? c.strike) + " · fill " + clock(v.exit2Ts) + " @ " + r2(fill) + " (LTP " + r2(tr?.exitLtp ?? v.exit2Px) + ")" + (v.exit2PnlReal != null ? " · real ₹" + v.exit2PnlReal.toFixed(0) : "") + strikeNote(tr?.strike ?? c.strike, t) });
+        title: "2 out: sell " + k + " " + exitStrike + " · fill " + clock(v.exit2Ts) + " @ " + r2(fill) + " (LTP " + r2(trExit2?.exitLtp ?? v.exit2Px) + ")" + (v.exit2PnlReal != null ? " · paper after costs ₹" + v.exit2PnlReal.toFixed(0) : "") + strikeNote(exitStrike, t) });
     }
     if (v.entry3Ts != null) {
       const tr = trades.find((x) => x.entryTs === v.entry3Ts && x.entryPoint === "3");
@@ -177,10 +199,10 @@ export function v5Marks(
     if (!usedExit.has(tr.id) && tr.exitTs != null && inView(tr.exitTs)) {
       const y = lineAt?.(tr.kind, tr.exitTs) ?? (off(tr.strike, tr.exitTs) == null ? tr.exitLtp : null);
       const tag = tr.exitPoint === "flat" ? "flat" : tr.exitPoint === "stop" ? "stop" : (tr.exitPoint ?? "2") + " out";
-      if (y != null) acts.push({ key: tr.id + "|o", t: tr.exitTs, y, kind: tr.kind, up: false, tag, point: tr.exitPoint ?? "2", title: "sell " + tr.kind + " " + tr.strike + " · fill " + clock(tr.exitTs) + " @ " + r2(tr.exitFill) + " (" + (tr.exitWhy ?? "") + ") · real ₹" + (tr.pnlReal?.toFixed(0) ?? "–") + strikeNote(tr.strike, tr.exitTs) });
+      if (y != null) acts.push({ key: tr.id + "|o", t: tr.exitTs, y, kind: tr.kind, up: false, tag, point: tr.exitPoint ?? "2", title: "sell " + tr.kind + " " + tr.strike + " · fill " + clock(tr.exitTs) + " @ " + r2(tr.exitFill) + " (" + (tr.exitWhy ?? "") + ") · paper after costs ₹" + (tr.pnlReal?.toFixed(0) ?? "–") + strikeNote(tr.strike, tr.exitTs) });
     }
   }
-  return { crosses, peaks, acts };
+  return { crosses, peaks, subPeaks: subPeaksOut, acts };
 }
 
 /** Labels of the cycle-speed points: "1" at a cross, "2/3" at the confirmed max gap (its peak), "4/1" where one cycle's
