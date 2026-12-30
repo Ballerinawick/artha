@@ -307,6 +307,9 @@ export class V5Engine {
     if (this.cyc) this.cyc.v5.pending = false;
   }
 
+  /** Hand volume over from saved per-second deltas to Dhan's live day total without a false surge. */
+  rebaseVolume() { this.volForce.rebaseCumulative(); }
+
   /** Causal replay step (restart recovery only): runs the exact same cycle/peak/sub-peak logic with trading actions disabled. */
   replayStep(o: Obs, priceOf: (id: string) => LegQuote | undefined, allPairs?: readonly StrikePair[]): void {
     const prev = this.replaying;
@@ -906,6 +909,7 @@ export function replayTickMinutes(eng: V5Engine, rows: readonly TickMinuteRow[],
     }
   }
   eng.clearPending();
+  eng.rebaseVolume();
   return { seconds, strikes: eng.strikeCycles.size };
 }
 

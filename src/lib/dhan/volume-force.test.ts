@@ -130,3 +130,17 @@ test("V5Engine freezes live volume-force metrics on CycleShape at 2/3 confirmati
   assert.ok(eng.cyc.shape.predBouncePx != null && eng.cyc.shape.predBouncePx > 0, "predBouncePx should be frozen");
   assert.ok(typeof eng.cyc.shape.volLabel === "string" && eng.cyc.shape.volLabel.length > 0);
 });
+
+test("restart handover: live day volume after a replay of saved deltas is not counted as a surge", () => {
+  const run = (rebase: boolean) => {
+    const v = new VolumeForceTracker();
+    const at = (s: number, vol: number) => v.observe({ pairKey: "k", side: 1, ceId: "c", peId: "p", ceVol: vol, peVol: vol, gap: 10 + (s % 3), maxGap: 14, t: 1_000_000 + s * 1000 });
+    for (let s = 1; s <= 60; s++) at(s, s * 100); // replay: sum of saved deltas
+    if (rebase) v.rebaseCumulative();
+    at(61, 50_000_000); // live: exchange day total
+    return at(62, 50_000_100);
+  };
+  assert.ok(run(false).botRelVol! > 3, "without the handover the jump looks like a surge");
+  const ok = run(true).botRelVol!;
+  assert.ok(ok > 0.5 && ok < 1.5, `steady volume stays steady, got ${ok}`);
+});

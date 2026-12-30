@@ -81,6 +81,12 @@ export class VolumeForceTracker {
     this.lastSnap = emptyVolumeSnap();
   }
 
+  /** After a restart replay: saved volume is a sum of deltas, live volume is the exchange's day total. Take the next
+   *  live reading as the new starting point, so the difference is never counted as one huge burst of volume. */
+  rebaseCumulative(): void {
+    for (const st of this.legs.values()) st.lastCum = null;
+  }
+
   /** Start tracking a new cycle (keeps per-leg baseline volume rates from earlier today). */
   startCycle(pairKey: string, side: number, gap0: number, t: number): void {
     this.cyc = {
