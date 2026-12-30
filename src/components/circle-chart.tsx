@@ -308,19 +308,84 @@ export function CircleChart() {
   const circles = showDesk ? (model?.circles ?? []).filter((c) => c.t >= view.t0 && c.t <= view.t1 && (activeStrike == null || c.strike === activeStrike)) : [];
   // Strictly filter all v5 crosses, 2/3 peaks, angles, and 3-in / 2-out marks to the currently displayed strike.
   const marks5 = v5Marks(cycleCycles, view, { lineStrike: (t) => strikeAt(drawSteps, t), lineAt: (k, t) => nearestOnSegs(k === "CE" ? drawn.ce : drawn.pe, t), trades: cycleTrades, strikeFilter: activeStrike });
+  const liveGapActive = today && live.snap?.gap && live.snap.gap.status !== "idle" && (activeStrike == null || live.snap.gap.strike === activeStrike) ? live.snap.gap : null;
+  // Merge any freshly-confirmed live sub-peaks from SSE before the 5s cycle_log DB flush completes.
+  const allSubPeaks = useMemo(() => {
+    const out = [...marks5.subPeaks];
+    if (!liveGapActive || !liveGapActive.subPeaks?.length) return out;
+    const latestCycleId = marks5.peaks[marks5.peaks.length - 1]?.cycleId ?? "";
+    const topKind = liveGapActive.topKind ?? "PE";
+    for (const sp of liveGapActive.subPeaks) {
+      if (sp.peakTs < view.t0 || sp.peakTs > view.t1) continue;
+      if (out.some((x) => x.label2 === sp.label2 && Math.abs(x.t - sp.peakTs) <= 5000)) continue;
+      out.push({
+        key: `live|sp|${sp.index}|${sp.peakTs}`,
+        cycleId: latestCycleId,
+        t: sp.peakTs,
+        top: sp.topPx,
+        bot: sp.botPx,
+        topKind,
+        label2: sp.label2,
+        label3: sp.label3,
+        gap: sp.gap,
+        title: `${sp.label2}/${sp.label3}: gap ₹${sp.gap.toFixed(2)} · peak ${clock(sp.peakTs)} · conf ${clock(sp.confTs)}${sp.addDone && sp.fillPx != null ? ` · +1 lot @ ₹${sp.fillPx.toFixed(2)}` : ""}`,
+      });
+    }
+    return out.sort((a, b) => a.t - b.t);
+  }, [marks5.subPeaks, marks5.peaks, liveGapActive, view.t0, view.t1]);
   const selectedPeak = useMemo(() => (selectedCycleId ? marks5.peaks.find((p) => p.cycleId === selectedCycleId)?.detail ?? null : null), [selectedCycleId, marks5.peaks]);
-  // Cycle marks: small circles (cross, point 2, point 3), the ∠ total, ▲ 3 in and ▼ 2 out. Labels take the first free spot
-  // inside the plot (never clipped at the edges, never on top of another label or mark); a label that fits nowhere is left out
-  // (its mark keeps the full text as a tooltip / tap title).
+  // Cycle marks: small circles (cross, point 2, point 3, 2.1/3.1), the ∠ total, gap ₹ labels, ▲ 3 in and ▼ 2 out.
+  // Labels take the first free spot inside the plot (never clipped, never overlapping at phone width); any label that
+  // fits nowhere is omitted (its mark keeps the full text as a tooltip / tap title).
   const lay = useMemo(() => {
     const bounds = { x0: PAD.l + 1, x1: width - PAD.r - 1, y0: PAD.t + 1, y1: PAD.t + plotH - 1 };
     const obstacles: Box[] = [];
     for (const m of marks5.crosses) obstacles.push({ x: x(m.t) - 5, y: y(m.px) - 5, w: 10, h: 10 });
     for (const m of marks5.peaks) obstacles.push({ x: x(m.t) - 6, y: y(m.top) - 6, w: 12, h: 12 }, { x: x(m.t) - 6, y: y(m.bot) - 6, w: 12, h: 12 });
+    for (const sp of allSubPeaks) obstacles.push({ x: x(sp.t) - 11, y: y(sp.top) - 7, w: 22, h: 14 }, { x: x(sp.t) - 11, y: y(sp.bot) - 7, w: 22, h: 14 });
+    if (tail && tail.t >= view.t0 && tail.t <= view.t1) {
+      const tx = x(tail.t);
+      if (tail.ce != null) obstacles.push({ x: tx - 3, y: y(tail.ce) - 14, w: 46, h: 16 });
+      if (tail.pe != null) obstacles.push({ x: tx - 3, y: y(tail.pe) - 2, w: 46, h: 16 });
+    }
     // ▲ just below the point 3 circle, ▼ just above the point 2 circle (the same moment: the exit of one leg and the entry of the next)
     const tris = marks5.acts.map((a) => ({ key: a.key, cycleId: a.cycleId, up: a.up, cx: x(a.t), cy: a.up ? y(a.y) + 11 : y(a.y) - 11, leg: a.kind, tag: a.tag, title: a.title, point: a.point }));
     for (const q of tris) obstacles.push({ x: q.cx - 5, y: q.cy - 5, w: 10, h: 10 });
     const items: LabelItem[] = [];
+    // Live right-edge gap label (highest priority so current live gap is always readable)
+    if (liveGapActive && tail && tail.ce != null && tail.pe != null && tail.t >= view.t0 && tail.t <= view.t1) {
+      const txt = `₹${Math.abs(tail.ce - tail.pe).toFixed(1)}`;
+      const w = txt.length * 5.4 + 4, h = 11;
+      const tx = x(tail.t), ym = (y(tail.ce) + y(tail.pe)) / 2 - 5;
+      items.push({ key: "live|gap", w, h, cands: [{ x: tx + 5, y: ym }, { x: tx - w - 5, y: ym }, { x: tx - w - 5, y: ym - 13 }, { x: tx - w - 5, y: ym + 13 }] });
+    }
+    // Locked 2-3 gap labels and 2.1-3.1 sub-peak gap labels
+    for (const m of [...marks5.peaks].sort((a, b) => a.t - b.t)) {
+      const px = x(m.t), yTop = y(m.top), yBot = y(m.bot);
+      if (Math.abs(yBot - yTop) > 16) {
+        const txt = `₹${m.detail.maxGap.toFixed(1)}`;
+        const w = txt.length * 5.2 + 2, h = 11, ym = (yTop + yBot) / 2 - 5;
+        items.push({ key: `${m.key}|gap`, w, h, cands: [{ x: px + 5, y: ym }, { x: px - w - 5, y: ym }, { x: px + 5, y: ym - 13 }, { x: px + 5, y: ym + 13 }, { x: px - w - 5, y: ym - 13 }] });
+      }
+    }
+    for (const sp of allSubPeaks) {
+      const px = x(sp.t), yTop = y(sp.top), yBot = y(sp.bot);
+      if (Math.abs(yBot - yTop) > 16) {
+        const txt = `₹${sp.gap.toFixed(1)}`;
+        const w = txt.length * 5.2 + 2, h = 11, ym = (yTop + yBot) / 2 - 5;
+        items.push({ key: `${sp.key}|gap`, w, h, cands: [{ x: px + 5, y: ym }, { x: px - w - 5, y: ym }, { x: px + 5, y: ym - 13 }, { x: px + 5, y: ym + 13 }, { x: px - w - 5, y: ym - 13 }] });
+      }
+    }
+    // Forming widest-point label (when separate from live right edge)
+    if (liveGapActive && (liveGapActive.status === "forming" || liveGapActive.status === "forming_sub") && liveGapActive.tMax != null && liveGapActive.topPeak != null && liveGapActive.botPeak != null && liveGapActive.tMax >= view.t0 && liveGapActive.tMax <= view.t1) {
+      const fx = x(liveGapActive.tMax);
+      const nearTail = tail != null && Math.abs(fx - x(tail.t)) <= 6;
+      if (!nearTail) {
+        const txt = `Forming ₹${liveGapActive.maxGap.toFixed(1)}`;
+        const w = txt.length * 5.2 + 2, h = 11, ym = (y(liveGapActive.topPeak) + y(liveGapActive.botPeak)) / 2 - 5;
+        items.push({ key: "forming|gap", w, h, cands: [{ x: fx + 7, y: ym }, { x: fx - w - 7, y: ym }, { x: fx + 7, y: ym - 13 }, { x: fx - w - 7, y: ym - 13 }] });
+      }
+    }
     for (const m of [...marks5.peaks].filter((m) => m.label).sort((a, b) => a.t - b.t)) {
       const w = (m.label ?? "").length * 5.4 + 2, h = 11, px = x(m.t), py = y(m.top);
       items.push({ key: m.key, w, h, cands: [{ x: px + 8, y: py - 15 }, { x: px + 8, y: py + 3 }, { x: px - w - 8, y: py - 15 }, { x: px - w - 8, y: py + 3 }, { x: px - w / 2, y: py - 26 }] });
@@ -332,7 +397,7 @@ export function CircleChart() {
         : [{ x: q.cx + 7, y: q.cy - 9 }, { x: q.cx - w - 7, y: q.cy - 9 }, { x: q.cx - w / 2, y: q.cy - 18 }] });
     }
     return { tris, spots: placeFirstFit(items, obstacles, bounds) };
-  }, [marks5, view.t0, view.t1, width, y0, y1]);
+  }, [marks5, allSubPeaks, liveGapActive, tail, view.t0, view.t1, width, y0, y1]);
   const right = width - PAD.r;
   const markText = new Set(
     [...placeLabels(lines.strikeMarks, (m) => ({ x: x(m.t) + 4, y: 0, w: `@${m.strike}`.length * 6 + 8, h: 12 }))].map((m) => m.t),
@@ -681,24 +746,25 @@ export function CircleChart() {
                         <title>{m.title}</title>
                         {/* Generous invisible hit area for mobile tap */}
                         <rect x={px - 14} y={Math.min(yTop, yBot) - 10} width={28} height={gapSpan + 20} fill="transparent" />
-                        {/* Max-gap captured arrowed line from point 2 to point 3 */}
-                        {gapSpan > 14 ? (
-                          <g data-gap-arrow={m.cycleId}>
-                            <line
-                              x1={px}
-                              y1={Math.min(yTop, yBot) + 7}
-                              x2={px}
-                              y2={Math.max(yTop, yBot) - 7}
-                              stroke="var(--color-warn)"
-                              strokeWidth={isSelected ? 2.2 : 1.5}
-                              strokeDasharray={isSelected ? undefined : "3 2"}
-                              markerStart="url(#gap-arrow-up)"
-                              markerEnd="url(#gap-arrow-down)"
-                            />
-                            {gapSpan > 34 ? (
+                        {/* Locked dotted vertical line from point 2 (top) to point 3 (bottom) */}
+                        <g data-gap-arrow={m.cycleId} data-locked-gap-line="2-3">
+                          <line
+                            x1={px}
+                            y1={gapSpan > 14 ? Math.min(yTop, yBot) + 7 : Math.min(yTop, yBot)}
+                            x2={px}
+                            y2={gapSpan > 14 ? Math.max(yTop, yBot) - 7 : Math.max(yTop, yBot)}
+                            stroke="var(--color-warn)"
+                            strokeWidth={isSelected ? 2.2 : 1.5}
+                            strokeDasharray={isSelected ? undefined : "2 2.5"}
+                            markerStart={gapSpan > 14 ? "url(#gap-arrow-up)" : undefined}
+                            markerEnd={gapSpan > 14 ? "url(#gap-arrow-down)" : undefined}
+                          />
+                          {(() => {
+                            const gs = lay.spots.get(`${m.key}|gap`);
+                            return gs ? (
                               <text
-                                x={px + 5}
-                                y={(yTop + yBot) / 2 + 3}
+                                x={gs.x}
+                                y={gs.y + 8.5}
                                 fontSize="8.5"
                                 fontWeight="600"
                                 fill="var(--color-warn)"
@@ -709,9 +775,9 @@ export function CircleChart() {
                               >
                                 ₹{m.detail.maxGap.toFixed(1)}
                               </text>
-                            ) : null}
-                          </g>
-                        ) : null}
+                            ) : null;
+                          })()}
+                        </g>
                         {isSelected ? (
                           <>
                             <circle cx={px} cy={yTop} r="8.5" fill="none" stroke="var(--color-warn)" strokeWidth="1.6" />
@@ -726,28 +792,47 @@ export function CircleChart() {
                       </g>
                     );
                   })}
-                  {marks5.subPeaks.map((sp) => {
+                  {allSubPeaks.map((sp) => {
                     const px = x(sp.t);
                     const yTop = y(sp.top);
                     const yBot = y(sp.bot);
                     const gapSpan = Math.abs(yBot - yTop);
                     const topC = sp.topKind === "CE" ? "var(--color-up)" : "var(--color-down)";
                     const botC = sp.topKind === "CE" ? "var(--color-down)" : "var(--color-up)";
+                    const gs = lay.spots.get(`${sp.key}|gap`);
                     return (
                       <g
                         key={sp.key}
                         data-subpeak-mark={sp.label2}
-                        style={{ cursor: "pointer" }}
-                        onPointerDown={(e) => e.stopPropagation()}
-                        onClick={(e) => { e.stopPropagation(); setSelectedCycleId((cur) => (cur === sp.cycleId ? null : sp.cycleId)); }}
+                        data-locked-gap-line={`${sp.label2}-${sp.label3}`}
+                        style={{ cursor: sp.cycleId ? "pointer" : undefined }}
+                        onPointerDown={sp.cycleId ? (e) => e.stopPropagation() : undefined}
+                        onClick={sp.cycleId ? (e) => { e.stopPropagation(); setSelectedCycleId((cur) => (cur === sp.cycleId ? null : sp.cycleId)); } : undefined}
                       >
                         <title>{sp.title}</title>
-                        {gapSpan > 14 ? (
-                          <line
-                            x1={px} y1={Math.min(yTop, yBot) + 7} x2={px} y2={Math.max(yTop, yBot) - 7}
-                            stroke="var(--color-warn)" strokeWidth="1.4" strokeDasharray="2 2"
-                            markerStart="url(#gap-arrow-up)" markerEnd="url(#gap-arrow-down)"
-                          />
+                        <line
+                          x1={px}
+                          y1={gapSpan > 14 ? Math.min(yTop, yBot) + 7 : Math.min(yTop, yBot)}
+                          x2={px}
+                          y2={gapSpan > 14 ? Math.max(yTop, yBot) - 7 : Math.max(yTop, yBot)}
+                          stroke="var(--color-warn)" strokeWidth="1.5" strokeDasharray="2 2.5"
+                          markerStart={gapSpan > 14 ? "url(#gap-arrow-up)" : undefined}
+                          markerEnd={gapSpan > 14 ? "url(#gap-arrow-down)" : undefined}
+                        />
+                        {gs ? (
+                          <text
+                            x={gs.x}
+                            y={gs.y + 8.5}
+                            fontSize="8.5"
+                            fontWeight="600"
+                            fill="var(--color-warn)"
+                            stroke="var(--color-bg)"
+                            strokeWidth="3"
+                            strokeLinejoin="round"
+                            paintOrder="stroke"
+                          >
+                            ₹{sp.gap.toFixed(1)}
+                          </text>
                         ) : null}
                         <rect x={px - 10} y={yTop - 6} width="20" height="12" rx="6" fill={topC} stroke="var(--color-bg)" strokeWidth="1" />
                         <text x={px} y={yTop + 3} fontSize="7.5" fontWeight="700" textAnchor="middle" fill="var(--color-bg)">{sp.label2}</text>
@@ -756,28 +841,77 @@ export function CircleChart() {
                       </g>
                     );
                   })}
-                  {today && live.snap?.gap && (live.snap.gap.status === "forming" || live.snap.gap.status === "forming_sub") && live.snap.gap.tMax != null && live.snap.gap.topPeak != null && live.snap.gap.botPeak != null && live.snap.gap.tMax >= view.t0 && live.snap.gap.tMax <= view.t1 ? (() => {
-                    const g = live.snap.gap!;
+                  {/* Live dotted line connecting current CE LTP and current PE LTP at the right edge (stays on from cross to next cross, including when 2/3 is locked) */}
+                  {liveGapActive && tail && tail.ce != null && tail.pe != null && tail.t >= view.t0 && tail.t <= view.t1 ? (() => {
+                    const tx = x(tail.t);
+                    const yCe = y(tail.ce);
+                    const yPe = y(tail.pe);
+                    const curGap = Math.abs(tail.ce - tail.pe);
+                    const gs = lay.spots.get("live|gap");
+                    return (
+                      <g data-live-gap-line="1" data-live-gap-status={liveGapActive.status}>
+                        <title>Live gap ₹{curGap.toFixed(2)} (CE {tail.ce.toFixed(2)} · PE {tail.pe.toFixed(2)}) · {liveGapActive.status}</title>
+                        <line
+                          x1={tx}
+                          y1={yCe}
+                          x2={tx}
+                          y2={yPe}
+                          stroke="var(--color-warn)"
+                          strokeWidth="1.6"
+                          strokeDasharray="2 3"
+                        />
+                        {gs ? (
+                          <text
+                            x={gs.x}
+                            y={gs.y + 8.5}
+                            fontSize="8.5"
+                            fontWeight="600"
+                            fill="var(--color-warn)"
+                            stroke="var(--color-bg)"
+                            strokeWidth="3"
+                            strokeLinejoin="round"
+                            paintOrder="stroke"
+                          >
+                            ₹{curGap.toFixed(1)}
+                          </text>
+                        ) : null}
+                      </g>
+                    );
+                  })() : null}
+                  {/* Forming widest-point mark (while 2/3 or 2.1/3.1 is forming) */}
+                  {liveGapActive && (liveGapActive.status === "forming" || liveGapActive.status === "forming_sub") && liveGapActive.tMax != null && liveGapActive.topPeak != null && liveGapActive.botPeak != null && liveGapActive.tMax >= view.t0 && liveGapActive.tMax <= view.t1 ? (() => {
+                    const g = liveGapActive;
                     const px = x(g.tMax!);
                     const yTop = y(g.topPeak!);
                     const yBot = y(g.botPeak!);
+                    const gapSpan = Math.abs(yBot - yTop);
+                    const nearTail = tail != null && Math.abs(px - x(tail.t)) <= 6;
                     const l2 = g.status === "forming_sub" ? `2.${g.subIndex}` : "2";
                     const l3 = g.status === "forming_sub" ? `3.${g.subIndex}` : "3";
+                    const fs = lay.spots.get("forming|gap");
                     return (
                       <g data-forming-peak="1">
                         <title>Forming {l2}/{l3} live · widest gap ₹{g.maxGap.toFixed(2)} at {clock(g.tMax!)} IST (moves live until confirmed)</title>
-                        <line
-                          x1={px} y1={Math.min(yTop, yBot) + 8} x2={px} y2={Math.max(yTop, yBot) - 8}
-                          stroke="var(--color-warn)" strokeWidth="1.6" strokeDasharray="4 3"
-                          markerStart="url(#gap-arrow-up)" markerEnd="url(#gap-arrow-down)"
-                        />
+                        {!nearTail ? (
+                          <line
+                            x1={px}
+                            y1={gapSpan > 14 ? Math.min(yTop, yBot) + 8 : Math.min(yTop, yBot)}
+                            x2={px}
+                            y2={gapSpan > 14 ? Math.max(yTop, yBot) - 8 : Math.max(yTop, yBot)}
+                            stroke="var(--color-warn)" strokeWidth="1.5" strokeDasharray="2 3"
+                            markerStart={gapSpan > 14 ? "url(#gap-arrow-up)" : undefined}
+                            markerEnd={gapSpan > 14 ? "url(#gap-arrow-down)" : undefined}
+                          />
+                        ) : null}
                         <circle cx={px} cy={yTop} r="6.5" fill="var(--color-bg)" stroke="var(--color-warn)" strokeWidth="1.6" strokeDasharray="2 1.5" />
                         <text x={px} y={yTop + 3} fontSize="7.5" fontWeight="700" textAnchor="middle" fill="var(--color-warn)">{l2}</text>
                         <circle cx={px} cy={yBot} r="6.5" fill="var(--color-bg)" stroke="var(--color-warn)" strokeWidth="1.6" strokeDasharray="2 1.5" />
                         <text x={px} y={yBot + 3} fontSize="7.5" fontWeight="700" textAnchor="middle" fill="var(--color-warn)">{l3}</text>
-                        <text x={px + 8} y={(yTop + yBot) / 2 + 3} fontSize="8.5" fontWeight="600" fill="var(--color-warn)" stroke="var(--color-bg)" strokeWidth="3" strokeLinejoin="round" paintOrder="stroke">
-                          Forming ₹{g.maxGap.toFixed(1)}
-                        </text>
+                        {fs ? (
+                          <text x={fs.x} y={fs.y + 8.5} fontSize="8.5" fontWeight="600" fill="var(--color-warn)" stroke="var(--color-bg)" strokeWidth="3" strokeLinejoin="round" paintOrder="stroke">
+                            Forming ₹{g.maxGap.toFixed(1)}
+                          </text>
+                        ) : null}
                       </g>
                     );
                   })() : null}
