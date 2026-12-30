@@ -1,5 +1,6 @@
 import { createServerFn } from "@tanstack/react-start";
-import { V5_COLS, summarizeDays, type CycleEvent, type CycleRec, type CycleV5, type DaySummary } from "./cycle-log";
+import { V5_COLS, summarizeDays, v5FromRow, type CycleEvent, type CycleRec, type CycleV5, type DaySummary } from "./cycle-log";
+export { v5FromRow };
 
 export type CyclesDay = {
   day: string;
@@ -59,17 +60,6 @@ export function recOf(r: Row): CycleRec & { no: number | null } {
   };
 }
 
-/** The v5 columns of a row (null when the row has none: an older rule). */
-export function v5FromRow(r: Record<string, unknown>): CycleV5 | null {
-  if (r.cross_px == null && r.rise_angle_deg == null && r.entry3_ts == null && r.exit2_ts == null) return null;
-  const out: Record<string, number | string | null> = {};
-  for (const [c, k] of V5_COLS) {
-    const v = r[c];
-    out[k] = v == null ? null : c.endsWith("_kind") || c.endsWith("_label") ? String(v) : Number(v);
-  }
-  return out as unknown as CycleV5;
-}
-
 function clean(input: { day?: string } | undefined): { day: string } {
   const day = String(input?.day ?? "");
   if (day && !/^\d{4}-\d{2}-\d{2}$/.test(day)) throw new Error("Bad day.");
@@ -88,13 +78,13 @@ export const loadCycles = createServerFn({ method: "POST" })
     let ready = true;
     let perDay: PerDay[] = [];
     try {
-      cycles = (await store.historyQuery<Row>(`select ${COLS} from cycle_log where day = $1 order by symbol, start_ts`, [day])).map(recOf);
+      cycles = (await store.historyQuery<Row>(`select ${COLS} from cycle_log where day = $1 order by symbol, start_ts`, [day])).map(recOf).filter((r) => r.v5?.isAtm !== 0);
       days = (await store.historyQuery<{ day: string }>("select distinct day from cycle_log order by day desc limit 90")).map((r) => r.day);
       try {
         perDay = (await store.historyQuery<{ day: string; cycles: number; peaks: number; avg_angle: number | null; avg_gap: number | null; avg_gap_pct: number | null; entries3: number; exits2: number; pnl2: number | null }>(
           `select day, count(*)::int as cycles, count(p23_ts)::int as peaks, avg(rise_angle_deg)::float8 as avg_angle, avg(max_gap)::float8 as avg_gap,
                   avg(max_gap_pct)::float8 as avg_gap_pct, count(entry3_ts)::int as entries3, count(exit2_ts)::int as exits2, coalesce(sum(exit2_pnl_real), 0)::float8 as pnl2
-             from cycle_log where day >= to_char((now() at time zone 'Asia/Kolkata') - interval '45 days', 'YYYY-MM-DD')
+             from cycle_log where day >= to_char((now() at time zone 'Asia/Kolkata') - interval '45 days', 'YYYY-MM-DD') and coalesce(is_atm, 1) <> 0
             group by day order by day desc limit 30`,
         )).map((r) => ({ day: r.day, cycles: Number(r.cycles), peaks: Number(r.peaks), avgAngle: r.avg_angle == null ? null : Number(r.avg_angle), avgGap: r.avg_gap == null ? null : Number(r.avg_gap),
           avgGapPct: r.avg_gap_pct == null ? null : Number(r.avg_gap_pct), entries3: Number(r.entries3), exits2: Number(r.exits2), pnl2Real: Number(r.pnl2 ?? 0) }));

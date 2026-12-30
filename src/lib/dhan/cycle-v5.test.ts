@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { CycleEngine, statutory, type CycleTrade, type LegQuote, type Obs } from "./cycle-speed.ts";
-import { V5Engine, V5_PARAMS, V5_K, legFresh, switchCost, openingAngles, angleScaleOf, type V5Cycle } from "./cycle-v5.ts";
+import { V5Engine, V5_PARAMS, V5_K, legFresh, switchCost, openingAngles, angleScaleOf, replayTickMinutes, type TickMinuteRow, type V5Cycle } from "./cycle-v5.ts";
 import { liveEvent, livePair, liveSnapshot, liveSubscribe, liveThrottle, liveTick, sseFrame } from "./live-bus.ts";
 import { paritySteps, type TapeLeg } from "./circle-chart.ts";
 import { pickExpiry, contractIsLive } from "./week.ts";
@@ -275,7 +275,7 @@ test("v5 angle of expansion: slopes in ₹/s and %/min, gap rate, degrees with 1
   assert.ok(closed[0]!.v5!.riseAngleDeg! > 0);
   assert.ok(closed[0]!.v5!.entry3Ts != null && closed[0]!.v5!.entry3Kind === "PE");
   assert.ok(closed[1]!.v5!.exit2Ts != null && closed[1]!.v5!.exit2Kind === "PE" && closed[1]!.v5!.exit2PnlReal! > 0);
-  assert.equal(cycleRowOf(closed[0]!).length, 67);
+  assert.equal(cycleRowOf(closed[0]!).length, 68);
   // opening angle: carried into the cycle log, signed per leg, total = |CE| + |PE|
   const v = closed[0]!.v5!;
   assert.ok(v.ceAngleDeg != null && v.peAngleDeg != null && v.openAngleDeg != null);
@@ -569,4 +569,135 @@ test("multi-strike monitoring: open position stays on its own strike and is neve
   assert.equal(eng.open?.strike, 25500, "25500 PE stays open until 25500's own exit");
   assert.equal(eng.trades.length, 1, "no overlapping trade opened on 25450");
   assert.ok(eng.liveGapOf(25450, (id) => px.get(id))?.status === "locked", "25450 is still monitored live");
+});
+
+test("restart recovery: replayTickMinutes rebuilds cycle & 2.1/3.1 with zero trades, attaches open trade, and matches uninterrupted run", () => {
+  const params = { ...BASE, confHoldSec: 2, confRetrace: 0.3, maxLotsPerPos: 2, maxLossInr: null, strikeLocked: true };
+  // Timeline: cross at s=5 (PE top), 2/3 peak at s=15 (gap 12), locks by s=22, then widens to 2.1/3.1 at s=38 (gap 24), locks by s=45
+  // Simulated restart at s=30 (after 2/3 locked, before 2.1/3.1).
+  const keys: Key[] = [
+    [0, 101, 99],
+    [5, 99, 101],    // cross: PE on top
+    [15, 94, 106],   // 2/3 peak (gap 12)
+    [22, 97, 103],   // pullback holds -> 2/3 locks & buys 1 lot CE
+    [30, 96, 104],   // <-- simulated restart here
+    [38, 88, 112],   // 2.1/3.1 peak (gap 24)
+    [46, 93, 107],   // pullback holds -> 2.1/3.1 locks & adds 2nd lot CE
+    [50, 93, 107],
+  ];
+  const all = series(keys);
+  const pair = { strike: 25150, ceId: "c150", peId: "p150" };
+
+  // Uninterrupted engine
+  const engFull = new V5Engine("NIFTY", 65, params);
+  const pxF = new Map<string, LegQuote>();
+  for (const x of all) {
+    pxF.set("c150", { id: "c150", ltp: x.ce, t: x.t, quote: { bid: x.ce - 0.05, ask: x.ce + 0.05, t: x.t } });
+    pxF.set("p150", { id: "p150", ltp: x.pe, t: x.t, quote: { bid: x.pe - 0.05, ask: x.pe + 0.05, t: x.t } });
+    engFull.step({ t: x.t, minute: minOf(x.t), ce: pxF.get("c150")!, pe: pxF.get("p150")!, strike: 25150, future: 25150 }, (id) => pxF.get(id), [pair]);
+  }
+
+  // Pre-restart engine up to s=30
+  const restartT = T0 + 30_000;
+  const engPre = new V5Engine("NIFTY", 65, params);
+  const pxP = new Map<string, LegQuote>();
+  for (const x of all) {
+    if (x.t > restartT) break;
+    pxP.set("c150", { id: "c150", ltp: x.ce, t: x.t, quote: { bid: x.ce - 0.05, ask: x.ce + 0.05, t: x.t } });
+    pxP.set("p150", { id: "p150", ltp: x.pe, t: x.t, quote: { bid: x.pe - 0.05, ask: x.pe + 0.05, t: x.t } });
+    engPre.step({ t: x.t, minute: minOf(x.t), ce: pxP.get("c150")!, pe: pxP.get("p150")!, strike: 25150, future: 25150 }, (id) => pxP.get(id), [pair]);
+  }
+  assert.ok(engPre.open && engPre.open.lots === 1 && engPre.open.kind === "CE", "1 lot CE open before restart");
+
+  // Build tick_minute rows for s <= 30
+  const cePx = new Array(60).fill(0), pePx = new Array(60).fill(0);
+  const ceBid = new Array(60).fill(0), ceAsk = new Array(60).fill(0);
+  const peBid = new Array(60).fill(0), peAsk = new Array(60).fill(0);
+  for (const x of all) {
+    if (x.t > restartT) break;
+    const s = Math.floor((x.t - T0) / 1000);
+    cePx[s] = x.ce; pePx[s] = x.pe;
+    ceBid[s] = x.ce - 0.05; ceAsk[s] = x.ce + 0.05;
+    peBid[s] = x.pe - 0.05; peAsk[s] = x.pe + 0.05;
+  }
+  const rows: TickMinuteRow[] = [
+    { security_id: "c150", kind: "CE", strike: 25150, t: T0, px: cePx, bid: ceBid, ask: ceAsk },
+    { security_id: "p150", kind: "PE", strike: 25150, t: T0, px: pePx, bid: peBid, ask: peAsk },
+  ];
+
+  // Post-restart fresh engine
+  const engPost = new V5Engine("NIFTY", 65, params);
+  replayTickMinutes(engPost, rows, restartT);
+  assert.equal(engPost.trades.length, 0, "replay must never create trades");
+  assert.equal(engPost.open, null, "replay must leave open null before restoreOpen");
+  const rebuiltCy = engPost.strikeCycles.get(25150);
+  assert.ok(rebuiltCy && rebuiltCy.p23Ts != null && !rebuiltCy.v5.pending, "cycle rebuilt with 2/3 locked and pending cleared");
+
+  engPost.restoreOpen(JSON.parse(JSON.stringify(engPre.open)));
+  assert.equal(rebuiltCy.v5.entry?.tradeId, engPre.open!.id, "restored trade linked to rebuilt cycle");
+
+  // Resume live ticks after restart (s > 30)
+  const pxPost = new Map<string, LegQuote>();
+  for (const x of all) {
+    if (x.t <= restartT) continue;
+    pxPost.set("c150", { id: "c150", ltp: x.ce, t: x.t, quote: { bid: x.ce - 0.05, ask: x.ce + 0.05, t: x.t } });
+    pxPost.set("p150", { id: "p150", ltp: x.pe, t: x.t, quote: { bid: x.pe - 0.05, ask: x.pe + 0.05, t: x.t } });
+    engPost.step({ t: x.t, minute: minOf(x.t), ce: pxPost.get("c150")!, pe: pxPost.get("p150")!, strike: 25150, future: 25150 }, (id) => pxPost.get(id), [pair]);
+  }
+
+  const postOpen = (engPost as V5Engine).open;
+  assert.equal(postOpen?.lots, engFull.open?.lots, "2.1/3.1 averaging add fires after restart just like uninterrupted");
+  assert.equal(postOpen?.lots, 2);
+  assert.equal(engPost.strikeCycles.get(25150)?.v5.subPeaks?.length, engFull.strikeCycles.get(25150)?.v5.subPeaks?.length);
+  assert.equal(engPost.strikeCycles.get(25150)?.v5.subPeaks?.[0]?.confTs, engFull.strikeCycles.get(25150)?.v5.subPeaks?.[0]?.confTs);
+});
+
+test("restart recovery: missed cross while down & markMaxLossHit prevents re-entry while keeping 2.1/3.1 marks", () => {
+  const params = { ...BASE, confHoldSec: 2, confRetrace: 0.3, maxLotsPerPos: 2, maxLossInr: 3000, strikeLocked: true };
+  const pair = { strike: 25150, ceId: "c150", peId: "p150" };
+  // Replay ticks up to s=22 (PE on top, 2/3 locked)
+  const preKeys: Key[] = [[0, 101, 99], [5, 99, 101], [15, 94, 106], [22, 97, 103], [26, 97, 103]];
+  const cePx = new Array(60).fill(0), pePx = new Array(60).fill(0);
+  for (const x of series(preKeys)) {
+    const s = Math.floor((x.t - T0) / 1000);
+    cePx[s] = x.ce; pePx[s] = x.pe;
+  }
+  const rows: TickMinuteRow[] = [
+    { security_id: "c150", kind: "CE", strike: 25150, t: T0, px: cePx },
+    { security_id: "p150", kind: "PE", strike: 25150, t: T0, px: pePx },
+  ];
+
+  // Case A: markMaxLossHit blocks averaging add on 2.1/3.1, but 2.1/3.1 mark STILL confirms!
+  const engA = new V5Engine("NIFTY", 65, params);
+  replayTickMinutes(engA, rows);
+  const cyA = engA.strikeCycles.get(25150)!;
+  engA.markMaxLossHit(25150, cyA.t0);
+  assert.equal(cyA.v5.maxLossHit, true);
+  const pxA = new Map<string, LegQuote>();
+  for (const x of series([[30, 96, 104], [42, 82, 118], [50, 92, 108], [58, 92, 108]])) {
+    pxA.set("c150", { id: "c150", ltp: x.ce, t: x.t, quote: { bid: x.ce - 0.05, ask: x.ce + 0.05, t: x.t } });
+    pxA.set("p150", { id: "p150", ltp: x.pe, t: x.t, quote: { bid: x.pe - 0.05, ask: x.pe + 0.05, t: x.t } });
+    engA.step({ t: x.t, minute: minOf(x.t), ce: pxA.get("c150")!, pe: pxA.get("p150")!, strike: 25150, future: 25150 }, (id) => pxA.get(id), [pair]);
+  }
+  assert.equal(engA.trades.length, 0, "no entry or add after maxLossHit");
+  assert.equal(engA.strikeCycles.get(25150)?.v5.subPeaks?.length, 1, "2.1/3.1 mark still continues after max-loss exit");
+
+  // Case B: missed cross while server was down (gap from s=22 to s=40 where CE flipped above PE) -> detects cross & exits restored CE at new point 2
+  const engB = new V5Engine("NIFTY", 65, params);
+  replayTickMinutes(engB, rows);
+  const cyB = engB.strikeCycles.get(25150)!;
+  engB.restoreOpen({
+    id: "cycle-speed|NIFTY|1|B|1", strategy: "cycle-speed", ruleVer: "v5", symbol: "NIFTY", leg: "B", kind: "CE",
+    securityId: "c150", strike: 25150, lot: 65, lots: 1, orderCount: 1, adds: [],
+    circleTs: cyB.t0, entryTs: T0 + 22_000, entryLtp: 97, entryFill: 97.05, entryPoint: "3", fillEst: false, status: "open", reason: "point 3",
+  });
+  const pxB = new Map<string, LegQuote>();
+  for (const x of series([[40, 106, 94], [48, 114, 86], [56, 108, 92], [60, 108, 92]])) {
+    pxB.set("c150", { id: "c150", ltp: x.ce, t: x.t, quote: { bid: x.ce - 0.05, ask: x.ce + 0.05, t: x.t } });
+    pxB.set("p150", { id: "p150", ltp: x.pe, t: x.t, quote: { bid: x.pe - 0.05, ask: x.pe + 0.05, t: x.t } });
+    engB.step({ t: x.t, minute: minOf(x.t), ce: pxB.get("c150")!, pe: pxB.get("p150")!, strike: 25150, future: 25150 }, (id) => pxB.get(id), [pair]);
+  }
+  const closedCe = engB.trades.find((t) => t.id === "cycle-speed|NIFTY|1|B|1");
+  assert.equal(closedCe?.status, "closed", "missed cross detected on resume and restored CE exited at new cycle's point 2");
+  assert.equal(closedCe?.exitPoint, "2");
 });

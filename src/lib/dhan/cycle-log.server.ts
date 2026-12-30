@@ -19,15 +19,17 @@ let lastFlush = 0;
 let warned = 0;
 
 /** Call once per instrument step, right after engine.step(). */
-export function cycleLogObserve(eng: EngineLike, o: Obs, priceOf: (id: string) => LegQuote | undefined, ctx: { day: string; expiry: string }): void {
+export function cycleLogObserve(eng: EngineLike, o: Obs, priceOf: (id: string) => LegQuote | undefined, ctx: { day: string; expiry: string }): boolean {
   let tr = trackers.get(eng.symbol);
   if (!tr || tr.lot !== eng.lot) { tr = new CycleTracker(eng.symbol, eng.lot); trackers.set(eng.symbol, tr); }
-  for (const rec of tr.observe(eng, o, priceOf, ctx)) dirty.set(rec.id, rec);
+  const recs = tr.observe(eng, o, priceOf, ctx);
+  for (const rec of recs) dirty.set(rec.id, rec);
   if (dirty.size && !flushing && o.t - lastFlush >= 5000) {
     flushing = true;
     lastFlush = o.t;
     void flush().finally(() => { flushing = false; });
   }
+  return recs.length > 0;
 }
 
 async function flush(): Promise<void> {

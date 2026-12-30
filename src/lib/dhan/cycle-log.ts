@@ -15,7 +15,7 @@ import { CYCLE_TUNE, RULE_VER, costPerShare, smallFloorPct, type Cycle, type Cyc
 import type { CycleShape, V5Info } from "./cycle-v5.ts";
 
 /** What the tracker reads from an engine (CycleEngine v3/v4 or V5Engine). */
-export type EngineLike = { symbol: string; lot: number; cyc: Cycle | null; trades: CycleTrade[]; hist: number[]; profile: DayProfile; ruleVer?: string };
+export type EngineLike = { symbol: string; lot: number; cyc: Cycle | null; strikeCycles?: ReadonlyMap<number, Cycle>; trades: CycleTrade[]; hist: number[]; profile: DayProfile; ruleVer?: string };
 type AnyCycle = Cycle & { shape?: CycleShape; v5?: V5Info };
 
 export type CycleEvent = {
@@ -99,9 +99,11 @@ export type CycleV5 = {
   exit2Strike?: number | null;
   /** JSON-encoded 2.1/3.1 sub-peaks confirmed inside this cycle. */
   subPeaksJson?: string | null;
+  /** 1 = primary ATM / traded cycle (shown on Cycles page stats), 0 = non-ATM monitored strike cycle (chart picker only), null = legacy row (treated as 1). */
+  isAtm?: number | null;
 };
 
-export function v5Of(cy: AnyCycle): CycleV5 | null {
+export function v5Of(cy: AnyCycle, isAtm = 1): CycleV5 | null {
   if (!cy.shape || !cy.v5) return null;
   const s = cy.shape, v = cy.v5;
   return {
@@ -115,6 +117,7 @@ export function v5Of(cy: AnyCycle): CycleV5 | null {
     volForce: s.volForce ?? null, bounceWeight: s.bounceWeight ?? null, predBouncePx: s.predBouncePx ?? null, volLabel: s.volLabel ?? null,
     exit2Strike: v.exit?.strike ?? null,
     subPeaksJson: v.subPeaks && v.subPeaks.length > 0 ? JSON.stringify(v.subPeaks) : null,
+    isAtm,
   };
 }
 
@@ -131,8 +134,19 @@ export const V5_COLS: [string, keyof CycleV5][] = [
   ["cross_ts", "crossTs"],
   // live causal volume-force & bounce weight at 2/3 confirmation (null when volume is absent)
   ["vol_force", "volForce"], ["bounce_weight", "bounceWeight"], ["pred_bounce_px", "predBouncePx"], ["vol_label", "volLabel"],
-  ["exit2_strike", "exit2Strike"], ["sub_peaks_json", "subPeaksJson"],
+  ["exit2_strike", "exit2Strike"], ["sub_peaks_json", "subPeaksJson"], ["is_atm", "isAtm"],
 ];
+/** The v5 columns of a DB row (null when the row has none: an older rule). */
+export function v5FromRow(r: Record<string, unknown>): CycleV5 | null {
+  if (r.cross_px == null && r.rise_angle_deg == null && r.entry3_ts == null && r.exit2_ts == null) return null;
+  const out: Record<string, number | string | null> = {};
+  for (const [c, k] of V5_COLS) {
+    const v = r[c];
+    out[k] = v == null ? null : c.endsWith("_kind") || c.endsWith("_label") || c.endsWith("_json") ? String(v) : Number(v);
+  }
+  return out as unknown as CycleV5;
+}
+
 /** SQL type of each v5 column (schema in nifty-db.server.ts must match). */
 export function v5ColType(col: string): string {
   return col.endsWith("_kind") || col.endsWith("_label") || col.endsWith("_json") ? "text" : col.endsWith("_ts") ? "bigint" : "double precision";
@@ -143,6 +157,8 @@ type Cur = {
   startTs: number; strike: number; topKind: "CE" | "PE";
   lastMid: number;
   sig: string;
+  multiStrike: boolean;
+  isAtm: boolean;
 };
 
 const SESSION_END_MIN = 15 * 60 + 30;
@@ -166,16 +182,37 @@ export function eventOf(t: CycleTrade, now: number): CycleEvent {
 export class CycleTracker {
   readonly symbol: string;
   readonly lot: number;
-  private cur: Cur | null = null;
-  /** The engine cycle that ended by the clock (session end / day roll): not started again. */
-  private ended: object | null = null;
+  /** Active tracked cycles keyed by strike (0 in single-pair mode, strike > 0 in multi-strike mode). */
+  private curs = new Map<number, Cur>();
+  /** Engine cycles that ended by the clock (session end / day roll): not started again. */
+  private ended = new WeakSet<object>();
   constructor(symbol: string, lot: number) { this.symbol = symbol; this.lot = lot; }
 
-  /** Returns the records that changed on this step (a finished cycle, and/or the running one). */
+  /** Returns the records that changed on this step (finished cycles, and/or running ones). */
   observe(eng: EngineLike, o: Obs, priceOf: (id: string) => LegQuote | undefined, ctx: { day: string; expiry: string }): CycleRec[] {
     const out: CycleRec[] = [];
-    const cy = eng.cyc;
-    const prev = this.cur;
+    const hasMulti = !!eng.strikeCycles && eng.strikeCycles.size > 0;
+    if (hasMulti) {
+      const keys = new Set<number>([...this.curs.keys(), ...eng.strikeCycles!.keys()]);
+      for (const key of keys) {
+        if (key === 0) continue;
+        const cy = eng.strikeCycles!.get(key) ?? null;
+        this.observeOne(key, cy, true, eng, o, priceOf, ctx, out);
+      }
+      // If a legacy single-pair slot existed before multi-strike began, close it cleanly.
+      if (this.curs.has(0)) this.observeOne(0, null, false, eng, o, priceOf, ctx, out);
+      return out;
+    }
+    this.observeOne(0, eng.cyc, false, eng, o, priceOf, ctx, out);
+    return out;
+  }
+
+  private observeOne(
+    key: number, cy: Cycle | null, multiStrike: boolean,
+    eng: EngineLike, o: Obs, priceOf: (id: string) => LegQuote | undefined, ctx: { day: string; expiry: string },
+    out: CycleRec[],
+  ): void {
+    const prev = this.curs.get(key) ?? null;
     if (prev) {
       const sameCycle = cy === prev.ref;
       const sessionEnd = o.minute >= SESSION_END_MIN;
@@ -184,25 +221,29 @@ export class CycleTracker {
         const endTs = !sameCycle ? (prev.ref.endTs ?? o.t) : o.t;
         const reason = !sameCycle ? "point-4" : dayRoll ? "day-roll" : "session-end";
         out.push(this.record(prev, eng, endTs, reason, ctx, o.t));
-        this.cur = null;
-        if (sameCycle) this.ended = prev.ref; // ended by the clock: wait for the next cross
+        this.curs.delete(key);
+        if (sameCycle) this.ended.add(prev.ref); // ended by the clock: wait for the next cross
       }
     }
-    if (!this.cur && cy && cy !== this.ended) {
-      this.cur = { ref: cy, startTs: cy.t0, strike: cy.strike, topKind: cy.topKind, lastMid: cy.midAtMax, sig: "" };
+    if (!this.curs.has(key) && cy && !this.ended.has(cy)) {
+      const isAtm = !multiStrike || (o.strike > 0 && cy.strike === o.strike) || cy === eng.cyc;
+      this.curs.set(key, { ref: cy, startTs: cy.t0, strike: cy.strike, topKind: cy.topKind, lastMid: cy.midAtMax, sig: "", multiStrike, isAtm });
     }
-    const c = this.cur;
-    if (!c || !cy) return out;
+    const c = this.curs.get(key);
+    if (!c || !cy) return;
     const ce = priceOf(cy.ceId)?.ltp ?? 0, pe = priceOf(cy.peId)?.ltp ?? 0;
     if (ce > 0 && pe > 0) c.lastMid = (ce + pe) / 2;
-    const trades = eng.trades.filter((t) => t.circleTs === c.startTs);
+    const trades = eng.trades.filter((t) => t.circleTs === c.startTs && (c.strike === 0 || t.strike === c.strike));
     const v = (cy as AnyCycle).v5;
-    const sig = `${cy.maxGap.toFixed(3)}|${cy.p23Ts ?? ""}|${cy.skipped ?? ""}|${trades.map((t) => `${t.id}:${t.status}`).join(",")}|${v?.entry?.tradeId ?? ""}|${v?.exit?.tradeId ?? ""}`;
+    if (!c.isAtm && ((o.strike > 0 && c.strike === o.strike) || cy === eng.cyc || v?.entry != null || v?.exit != null || trades.length > 0)) {
+      c.isAtm = true;
+    }
+    const subSig = v?.subPeaks?.map((sp) => `${sp.index}:${sp.confTs}:${sp.gap.toFixed(2)}:${sp.addDone ? 1 : 0}`).join(",") ?? "";
+    const sig = `${cy.maxGap.toFixed(3)}|${cy.p23Ts ?? ""}|${cy.skipped ?? ""}|${trades.map((t) => `${t.id}:${t.status}:${t.lots ?? 1}`).join(",")}|${v?.entry?.tradeId ?? ""}|${v?.exit?.tradeId ?? ""}|${subSig}|${c.isAtm ? 1 : 0}`;
     if (sig !== c.sig) {
       c.sig = sig;
       out.push(this.record(c, eng, null, null, ctx, o.t));
     }
-    return out;
   }
 
   private record(c: Cur, eng: EngineLike, endTs: number | null, endReason: string | null, ctx: { day: string; expiry: string }, now: number): CycleRec {
@@ -213,10 +254,11 @@ export class CycleTracker {
     const mid = cy.midAtMax > 0 ? cy.midAtMax : c.lastMid;
     const maxGapPct = mid > 0 ? (100 * cy.maxGap) / mid : 0;
     const maxGapCost = mid > 0 ? cy.maxGap / costPerShare(mid, this.lot) : 0;
-    const events = eng.trades.filter((t) => t.circleTs === c.startTs).map((t) => eventOf(t, end));
+    const events = eng.trades.filter((t) => t.circleTs === c.startTs && (c.strike === 0 || t.strike === c.strike)).map((t) => eventOf(t, end));
     const skipped = cy.skipped ?? null;
+    const id = c.multiStrike && c.strike > 0 ? `cycle|${this.symbol}|${c.strike}|${c.startTs}` : `cycle|${this.symbol}|${c.startTs}`;
     return {
-      id: `cycle|${this.symbol}|${c.startTs}`, symbol: this.symbol, day: ctx.day, expiry: ctx.expiry,
+      id, symbol: this.symbol, day: ctx.day, expiry: ctx.expiry,
       startTs: c.startTs, endTs, status: endTs == null ? "open" : "closed", endReason,
       durationSec, strike: c.strike, topKind: c.topKind,
       gap0: cy.gap0, maxGap: cy.maxGap, maxGapPct,
@@ -228,7 +270,7 @@ export class CycleTracker {
       holdSec: events.reduce((s, e) => s + e.holdSec, 0),
       p23Ts: cy.p23Ts, p23PeakTs: cy.p23PeakTs, p23Gap: cy.p23Gap, p4Ts: endReason === "point-4" ? endTs : null,
       prevGapPct: cy.prevGapPct, prevDurSec: cy.prevDurSec, gapPctile: cy.gapPctile, ruleVer: eng.ruleVer ?? RULE_VER,
-      v5: v5Of(cy),
+      v5: v5Of(cy, c.isAtm ? 1 : 0),
     };
   }
 }
@@ -293,6 +335,8 @@ function v5Sum(rs: readonly Sum[]) {
 export function summarizeDays(recs: readonly Sum[]): DaySummary[] {
   const by = new Map<string, Sum[]>();
   for (const r of recs) {
+    // Non-ATM shadow strike cycles are recorded for the chart strike picker only; never duplicate Cycles page stats.
+    if (r.v5?.isAtm === 0) continue;
     const k = `${r.day}|${r.symbol}`;
     (by.get(k) ?? by.set(k, []).get(k)!).push(r);
   }

@@ -2,7 +2,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { CycleEngine, V3_PARAMS, type LegQuote, type Obs } from "./cycle-speed.ts";
-import { CycleTracker, V5_COLS, cycleRowOf, isSmall, summarizeDays, v5ColType, type CycleRec } from "./cycle-log.ts";
+import { CycleTracker, V5_COLS, cycleRowOf, isSmall, summarizeDays, v5ColType, v5FromRow, type CycleRec } from "./cycle-log.ts";
+import { V5Engine } from "./cycle-v5.ts";
 
 const T0 = Date.UTC(2026, 11, 8, 4, 30); // 10:00 IST
 const minOf = (t: number) => Math.floor(t / 60_000 + 330) % 1440;
@@ -106,4 +107,71 @@ test("row for the table has one value per column and a JSON events array", () =>
   // every v5 column exists in the schema with the type the row carries
   const schema = readFileSync(new URL("../nifty-db.server.ts", import.meta.url), "utf8");
   for (const [c] of V5_COLS) assert.ok(schema.includes(`alter table cycle_log add column if not exists ${c} ${v5ColType(c)};`), c);
+});
+
+test("multi-strike CycleTracker records every monitored strike without id collisions, flushes subPeaks immediately, and excludes non-ATM rows from summarizeDays", () => {
+  const eng = new V5Engine("NIFTY", 65, { k: 3, floorTicks: 2, tick: 0.05, sepK: 0, confHoldSec: 2, confRetrace: 0.3, maxLotsPerPos: 2, maxLossInr: null, strikeLocked: true });
+  const tracker = new CycleTracker("NIFTY", 65);
+  const pairs = [
+    { strike: 25150, ceId: "c150", peId: "p150" },
+    { strike: 25200, ceId: "c200", peId: "p200" },
+  ];
+  const px = new Map<string, LegQuote>();
+  const set = (id: string, v: number, t: number) => px.set(id, { id, ltp: v, t, quote: { bid: v - 0.05, ask: v + 0.05, t } });
+  const byId = new Map<string, CycleRec>();
+  let sawSubPeakEmit = false;
+
+  // Both strikes cross at the exact same second (s=5); 25150 is ATM, 25200 is non-ATM shadow strike.
+  const pts: [number, number, number][] = [
+    [0, 101, 99],
+    [5, 99, 101],   // simultaneous cross on both 25150 and 25200
+    [15, 94, 106],  // 2/3 peak
+    [22, 97, 103],
+    [26, 97, 103],  // 2/3 locks after 2s hold
+    [42, 80, 120],  // 2.1/3.1 peak (gap 40)
+    [50, 92, 108],  // pullback to gap 16
+    [58, 92, 108],  // 2.1/3.1 locks (maxGap did NOT change here -> sig must detect subPeaks!)
+  ];
+  for (let i = 0; i + 1 < pts.length; i++) {
+    const [s0, c0, p0] = pts[i]!, [s1, c1, p1] = pts[i + 1]!;
+    for (let s = s0; s < s1; s++) {
+      const w = (s - s0) / (s1 - s0);
+      const t = T0 + s * 1000;
+      const c = c0 + (c1 - c0) * w, p = p0 + (p1 - p0) * w;
+      set("c150", c, t); set("p150", p, t);
+      set("c200", c, t); set("p200", p, t);
+      const o: Obs = { t, minute: minOf(t), ce: px.get("c150")!, pe: px.get("p150")!, strike: 25150, future: 25150 };
+      eng.step(o, (id) => px.get(id), pairs);
+      const emitted = tracker.observe(eng, o, (id) => px.get(id), { day: "2026-12-08", expiry: "2026-12-08" });
+      for (const r of emitted) {
+        byId.set(r.id, r);
+        if (r.strike === 25150 && r.v5?.subPeaksJson) sawSubPeakEmit = true;
+      }
+    }
+  }
+
+  const recs = [...byId.values()];
+  assert.equal(recs.length, 2, "both 25150 and 25200 recorded with distinct strike-qualified ids");
+  const r150 = recs.find((r) => r.strike === 25150)!;
+  const r200 = recs.find((r) => r.strike === 25200)!;
+  assert.notEqual(r150.id, r200.id, "no id collision even on simultaneous cross");
+  assert.ok(r150.id.includes("|25150|") && r200.id.includes("|25200|"));
+  assert.equal(r150.v5?.isAtm, 1, "ATM strike marked primary");
+  assert.equal(r200.v5?.isAtm, 0, "non-ATM strike marked shadow");
+  assert.ok(sawSubPeakEmit, "confirming 2.1/3.1 emitted immediately via subPeaks in sig");
+  assert.equal(JSON.parse(r150.v5!.subPeaksJson!).length, 1);
+  assert.equal(r150.nEntries, 1, "trade linked to 25150 only");
+  assert.equal(r200.nEntries, 0, "trade did NOT leak to 25200 even with identical circleTs");
+
+  // summarizeDays must NOT duplicate stats with non-ATM shadow cycles
+  const sum = summarizeDays(recs);
+  assert.equal(sum.length, 1);
+  assert.equal(sum[0]!.cycles, 1, "Cycles page summary counts only primary ATM cycles");
+});
+
+test("v5FromRow preserves sub_peaks_json as a string rather than coercing to NaN", () => {
+  const sp = JSON.stringify([{ index: 1, label2: "2.1", label3: "3.1", peakTs: 1000, confTs: 2000, gap: 37.3, topPx: 182.05, botPx: 144.75 }]);
+  const v = v5FromRow({ cross_px: 158, sub_peaks_json: sp, is_atm: 1 });
+  assert.equal(v?.subPeaksJson, sp);
+  assert.equal(v?.isAtm, 1);
 });

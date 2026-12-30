@@ -11,7 +11,8 @@ import { istDateKey } from "@/lib/market/hours";
 import { cycleLogObserve } from "./cycle-log.server";
 import { readScripWhere } from "./nifty";
 import { CycleEngine, CYCLE_TUNE, median, RULE_VER, dayProfile, holidaysFrom, niftyChainFromRows, parityStrike, tradingDaysLeft, STRATEGY_ID, type ChainRow, type CycleTrade, type LegQuote, type Quote } from "./cycle-speed";
-import { V5Engine, RULE_VER_V5, v5EnvParams, type StrikePair } from "./cycle-v5";
+import { V5Engine, RULE_VER_V5, replayTickMinutes, v5EnvParams, type StrikePair, type TickMinuteRow } from "./cycle-v5";
+import { historyQuery } from "./tick-history.server";
 import { liveEvent, liveGap, livePair } from "./live-bus";
 
 export type CycleLeg = { kind: string; strike: number; ltp: number };
@@ -32,9 +33,15 @@ const volumes = new Map<string, number>();
 const seen = new Map<string, number>();
 type Engine = CycleEngine | V5Engine;
 const engines = new Map<string, Engine>();
-/** Restart recovery (v5): today's open paper rows are read once before any engine may enter. */
+/** Restart recovery (v5): today's open paper rows + NIFTY tick_minute replay run once before any engine may enter. */
 let restore: "todo" | "running" | "done" = "todo";
+let restoreDay = "";
 let restoreRows: CycleTrade[] = [];
+let maxLossRows: { symbol: string; strike: number; circleTs: number }[] = [];
+let replayTickRows: TickMinuteRow[] | null = null;
+const replayedKeys = new Set<string>();
+type LiveBufItem = { obs: { t: number; minute: number; ce: LegQuote; pe: LegQuote; strike: number; future: number }; allPairs: StrikePair[]; px: Map<string, LegQuote> };
+let replayLiveBuf: LiveBufItem[] = [];
 const restoredIds = new Set<string>();
 let restoreTries = 0;
 let restoreAt = 0;
@@ -134,7 +141,17 @@ export function cycleSpeedStep(runs: readonly CycleRun[], now = Date.now()): voi
       // The day's rules by trading days left to this instrument's option expiry (cycle-speed only). Set at the first
       // step of a session and again at each day roll; one log line per instrument per day.
       if (profileDay.get(run.symbol) !== day || eng.profile.dte === 99) {
-        if (profileDay.has(run.symbol) && profileDay.get(run.symbol) !== day) eng.newDay(); // day roll: no cycle carries over
+        if (profileDay.has(run.symbol) && profileDay.get(run.symbol) !== day) {
+          eng.newDay(); // day roll: no cycle carries over
+          if (restoreDay && restoreDay !== day) {
+            restoreDay = day;
+            restoreRows = [];
+            maxLossRows = [];
+            replayTickRows = null;
+            replayLiveBuf = [];
+            restoredIds.clear();
+          }
+        }
         const dte = tradingDaysLeft(day, run.expiry, holidaysFrom());
         const profile = dayProfile(dte);
         eng.setProfile(profile);
@@ -154,6 +171,16 @@ export function cycleSpeedStep(runs: readonly CycleRun[], now = Date.now()): voi
       const obs = ce && pe && pair
         ? { t: now, minute: istMinute(now), ce, pe, strike: pair.strike, future }
         : { t: now, minute: istMinute(now), ce: { id: "", ltp: 0 }, pe: { id: "", ltp: 0 }, strike: 0, future };
+      // While NIFTY startup replay is in flight, buffer live ticks so rebuild catches up seamlessly without gaps.
+      if (run.symbol === "NIFTY" && eng instanceof V5Engine && restore !== "done" && allPairs && allPairs.length > 0 && replayLiveBuf.length < 120) {
+        const pxSnap = new Map<string, LegQuote>();
+        for (const p of allPairs) {
+          const cq = priceOf(p.ceId), pq = priceOf(p.peId);
+          if (cq) pxSnap.set(p.ceId, { ...cq, quote: cq.quote ? { ...cq.quote } : undefined });
+          if (pq) pxSnap.set(p.peId, { ...pq, quote: pq.quote ? { ...pq.quote } : undefined });
+        }
+        replayLiveBuf.push({ obs: { ...obs, ce: { ...obs.ce }, pe: { ...obs.pe } }, allPairs: [...allPairs], px: pxSnap });
+      }
       const changed = eng instanceof V5Engine ? eng.step(obs, priceOf, allPairs) : eng.step(obs, priceOf);
       if (eng instanceof V5Engine) {
         const strikesToPub = allPairs ? allPairs.map((p) => p.strike) : (pair ? [pair.strike] : []);
@@ -162,7 +189,9 @@ export function cycleSpeedStep(runs: readonly CycleRun[], now = Date.now()): voi
         }
       }
       // Cycle log (data only, never changes a rule): its own failure must not touch the strategy.
-      try { cycleLogObserve(eng, { t: now, minute: istMinute(now), ce: ce ?? { id: "", ltp: 0 }, pe: pe ?? { id: "", ltp: 0 }, strike: pair?.strike ?? 0, future }, priceOf, { day, expiry: run.expiry }); } catch { /* logging only */ }
+      let cycChanged = false;
+      try { cycChanged = cycleLogObserve(eng, { t: now, minute: istMinute(now), ce: ce ?? { id: "", ltp: 0 }, pe: pe ?? { id: "", ltp: 0 }, strike: pair?.strike ?? 0, future }, priceOf, { day, expiry: run.expiry }); } catch { /* logging only */ }
+      if (cycChanged) { try { liveEvent(run.symbol, "cycle", now); } catch { /* chart only */ } }
       if (changed.length) { try { liveEvent(run.symbol, "trade", now); } catch { /* chart only */ } }
       for (const tr of changed) {
         dirty.set(tr.id, { trade: { ...tr }, expiry: run.expiry, day });
@@ -253,39 +282,85 @@ function startRestore(day: string, runs: readonly CycleRun[]): void {
   restore = "running";
   restoreAt = Date.now();
   restoreTries += 1;
-  void niftyQuery<{ id: string; symbol: string; security_id: string; kind: string; strike: number; lots: number | null; lot: number; entry_ts: number; entry: number; entry_fill: number | null; circle_ts: number | null; reason: string; dte: number | null; day_type: string | null; leg: string | null; expiry: string; adds_json: string | null }>(
-    `select id, symbol, security_id, kind, strike, lots, lot, entry_ts::float8 as entry_ts, entry, entry_fill, circle_ts::float8 as circle_ts, reason, dte, day_type, leg, expiry, adds_json
-       from nifty_trade where strategy = $1 and status = 'open' and day = $2 and rule_ver = $3 order by entry_ts`,
-    [STRATEGY_ID, day, RULE_VER_V5],
-  )
-    .then((rows) => {
-      restoreRows = rows.map((r) => {
-        let adds: CycleTrade["adds"] = [];
-        if (r.adds_json) { try { adds = JSON.parse(r.adds_json); } catch { adds = []; } }
-        const lots = Math.max(1, Number(r.lots ?? 1));
-        return {
-          id: r.id, strategy: STRATEGY_ID, ruleVer: RULE_VER_V5, symbol: r.symbol, leg: r.leg === "A" ? "A" : "B", kind: r.kind === "PE" ? "PE" : "CE",
-          securityId: String(r.security_id), strike: Number(r.strike), lots, orderCount: Math.max(lots, 1 + (adds?.length ?? 0)), adds,
-          lot: Number(r.lot), circleTs: Number(r.circle_ts ?? r.entry_ts), entryTs: Number(r.entry_ts),
-          entryLtp: Number(r.entry), entryFill: Number(r.entry_fill ?? r.entry), entryPoint: "3", fillEst: r.entry_fill == null, status: "open", reason: r.reason,
-          dte: r.dte ?? undefined, dayType: (r.day_type ?? undefined) as CycleTrade["dayType"],
-        };
-      });
-      restore = "done";
-      for (const run of runs) {
-        const eng = engines.get(run.symbol);
-        if (eng instanceof V5Engine) restoreInto(eng, run.expiry);
-      }
-      console.log(`[cycle-speed] v5 restart check: ${restoreRows.length} open paper trade(s) restored${restoreRows.length ? ` (${restoreRows.map((t) => `${t.symbol} ${t.kind} ${t.strike}`).join(", ")})` : ""}; entries enabled`);
-    })
-    .catch((err) => {
-      restore = "todo";
-      if (restoreTries <= 3 || restoreTries % 30 === 0) console.warn(`[cycle-speed] v5 restart check failed (entries wait, retrying): ${err instanceof Error ? err.message : String(err)}`);
+  const tStart = Date.now();
+  void (async () => {
+    const rows = await niftyQuery<{
+      id: string; symbol: string; security_id: string; kind: string; strike: number; lots: number | null; lot: number;
+      entry_ts: number; entry: number; entry_fill: number | null; circle_ts: number | null; reason: string;
+      dte: number | null; day_type: string | null; leg: string | null; expiry: string; adds_json: string | null;
+      status: string; exit_point: string | null; exit_why: string | null;
+    }>(
+      `select id, symbol, security_id, kind, strike, lots, lot, entry_ts::float8 as entry_ts, entry, entry_fill, circle_ts::float8 as circle_ts,
+              reason, dte, day_type, leg, expiry, adds_json, status, exit_point, exit_why
+         from nifty_trade
+        where strategy = $1 and day = $2 and rule_ver = $3 and (status = 'open' or exit_point = 'stop')
+        order by entry_ts`,
+      [STRATEGY_ID, day, RULE_VER_V5],
+    );
+    restoreRows = rows.filter((r) => r.status === "open").map((r) => {
+      let adds: CycleTrade["adds"] = [];
+      if (r.adds_json) { try { adds = JSON.parse(r.adds_json); } catch { adds = []; } }
+      const lots = Math.max(1, Number(r.lots ?? 1));
+      return {
+        id: r.id, strategy: STRATEGY_ID, ruleVer: RULE_VER_V5, symbol: r.symbol, leg: r.leg === "A" ? "A" : "B", kind: r.kind === "PE" ? "PE" : "CE",
+        securityId: String(r.security_id), strike: Number(r.strike), lots, orderCount: Math.max(lots, 1 + (adds?.length ?? 0)), adds,
+        lot: Number(r.lot), circleTs: Number(r.circle_ts ?? r.entry_ts), entryTs: Number(r.entry_ts),
+        entryLtp: Number(r.entry), entryFill: Number(r.entry_fill ?? r.entry), entryPoint: "3", fillEst: r.entry_fill == null, status: "open", reason: r.reason,
+        dte: r.dte ?? undefined, dayType: (r.day_type ?? undefined) as CycleTrade["dayType"],
+      };
     });
+    maxLossRows = rows
+      .filter((r) => r.status === "closed" && r.exit_point === "stop" && (r.exit_why ?? "").toLowerCase().includes("max loss"))
+      .map((r) => ({ symbol: r.symbol, strike: Number(r.strike), circleTs: Number(r.circle_ts ?? r.entry_ts) }));
+
+    // Causally rebuild today's NIFTY cycles from saved 1s tick_minute rows. On DB error, fall back safely to trade-only restore.
+    try {
+      replayTickRows = await historyQuery<TickMinuteRow>(
+        `select security_id, kind, strike, t::float8 as t, px, bid, ask, vol
+           from tick_minute
+          where day = $1 and symbol = 'NIFTY' and kind in ('CE', 'PE')
+          order by t`,
+        [day],
+      );
+    } catch (err) {
+      replayTickRows = null;
+      console.warn(`[cycle-speed] NIFTY cycle replay skipped (DB error, falling back): ${err instanceof Error ? err.message : String(err)}`);
+    }
+
+    restoreDay = day;
+    restore = "done";
+    for (const run of runs) {
+      const eng = engines.get(run.symbol);
+      if (eng instanceof V5Engine) restoreInto(eng, run.expiry);
+    }
+    console.log(`[cycle-speed] v5 restart check (${Date.now() - tStart}ms): ${restoreRows.length} open paper trade(s) restored${restoreRows.length ? ` (${restoreRows.map((t) => `${t.symbol} ${t.kind} ${t.strike}`).join(", ")})` : ""}; entries enabled`);
+  })().catch((err) => {
+    restore = "todo";
+    if (restoreTries <= 3 || restoreTries % 30 === 0) console.warn(`[cycle-speed] v5 restart check failed (entries wait, retrying): ${err instanceof Error ? err.message : String(err)}`);
+  });
 }
 
-/** Give an engine its restored open row (one per symbol at most; the newest wins if there were several). */
+/** Rebuild NIFTY's active strike cycles (if tick_minute rows were loaded) and attach any restored open trade. */
 function restoreInto(eng: V5Engine, _expiry: string): void {
+  const rk = `${restoreDay}|${eng.symbol}`;
+  if (eng.symbol === "NIFTY" && !replayedKeys.has(rk)) {
+    replayedKeys.add(rk);
+    if (replayTickRows && replayTickRows.length > 0) {
+      const t0 = Date.now();
+      eng.newDay();
+      const { seconds, strikes } = replayTickMinutes(eng, replayTickRows);
+      for (const item of replayLiveBuf) {
+        eng.replayStep(item.obs, (id) => item.px.get(id), item.allPairs);
+      }
+      eng.clearPending();
+      for (const ml of maxLossRows) {
+        if (ml.symbol === eng.symbol) eng.markMaxLossHit(ml.strike, ml.circleTs);
+      }
+      console.log(`[cycle-speed] NIFTY cycle replay: ${seconds}s replayed across ${strikes} active strike(s) in ${Date.now() - t0}ms`);
+    }
+    replayTickRows = null;
+    replayLiveBuf = [];
+  }
   const mine = restoreRows.filter((t) => t.symbol === eng.symbol && t.lot === eng.lot);
   const tr = mine[mine.length - 1];
   if (tr && !eng.open) { eng.restoreOpen(tr); restoredIds.add(tr.id); }

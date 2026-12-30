@@ -21,7 +21,7 @@
  *     confHoldSec seconds. A decision at time t reads only observations ≤ t (prefix invariant).
  */
 import {
-  APP_BROKERAGE, CYCLE_TUNE, STRATEGY_ID, dayProfile, deadBand, envNum, fillPrice, quoteFresh, statutory,
+  APP_BROKERAGE, CYCLE_TUNE, STRATEGY_ID, dayProfile, deadBand, envNum, fillPrice, parityStrike, quoteFresh, statutory,
   type Cycle, type CycleTrade, type DayProfile, type ExitPoint, type LegQuote, type Obs, type Quote, type TradeAdd,
 } from "./cycle-speed.ts";
 import { VolumeForceTracker, type VolumeForceSnap } from "./volume-force.ts";
@@ -243,6 +243,7 @@ export class V5Engine {
   private volForce = new VolumeForceTracker();
   private lastT = -Infinity;
   private seq = 0;
+  private replaying = false;
 
   constructor(symbol: string, lot: number, params: Partial<V5Params> = {}) {
     this.symbol = symbol;
@@ -264,7 +265,8 @@ export class V5Engine {
   seedHistory(pcts: number[]) { this.hist = pcts.filter((x) => Number.isFinite(x) && x > 0).slice(-CYCLE_TUNE.histMax); }
   typicalHalfPct(id: string): number | null { return this.halfSpread.get(id) ?? null; }
 
-  /** After a restart: today's open v5 paper trade (including multi-lot adds) becomes the held position again. */
+  /** After a restart: today's open v5 paper trade (including multi-lot adds) becomes the held position again
+   *  and attaches to its rebuilt cycle when present so 2.1/3.1 averaging and point-2 exit continue seamlessly. */
   restoreOpen(tr: CycleTrade) {
     if (this.open) return;
     const lots = Math.max(1, Math.floor(tr.lots ?? 1));
@@ -272,6 +274,48 @@ export class V5Engine {
     const orderCount = Math.max(lots, tr.orderCount ?? (1 + adds.length));
     this.open = { ...tr, lots, orderCount, adds, status: "open" };
     this.trades.push(this.open);
+    const cy = this.strikeCycles.get(tr.strike) ?? (this.cyc?.strike === tr.strike ? this.cyc : null);
+    if (cy && Math.abs(cy.t0 - tr.circleTs) <= 60_000 && cy.topKind !== tr.kind) {
+      cy.bDone = true;
+      cy.v5.pending = false;
+      cy.v5.entry = { tradeId: tr.id, ts: tr.entryTs, kind: tr.kind, ltp: tr.entryLtp, fill: tr.entryFill };
+      const sps = cy.v5.subPeaks ?? [];
+      for (const add of adds) {
+        const sp = sps.find((x) => x.index === add.index)
+          ?? sps.find((x) => Math.abs(x.confTs - add.ts) <= 10_000);
+        if (sp) {
+          sp.addDone = true;
+          sp.fillTs = add.ts;
+          sp.fillPx = add.ltp;
+        }
+      }
+    }
+  }
+
+  /** After a restart replay: mark a rebuilt cycle that already hit maxLossInr earlier today so it will not re-enter or add. */
+  markMaxLossHit(strike: number, circleTs: number) {
+    const cy = this.strikeCycles.get(strike) ?? (this.cyc?.strike === strike ? this.cyc : null);
+    if (cy && Math.abs(cy.t0 - circleTs) <= 60_000) {
+      cy.v5.maxLossHit = true;
+      cy.v5.pending = false;
+    }
+  }
+
+  /** Clear any pending action flag on rebuilt cycles so live ticks never fire late on an old pre-restart signal. */
+  clearPending() {
+    for (const cy of this.strikeCycles.values()) cy.v5.pending = false;
+    if (this.cyc) this.cyc.v5.pending = false;
+  }
+
+  /** Causal replay step (restart recovery only): runs the exact same cycle/peak/sub-peak logic with trading actions disabled. */
+  replayStep(o: Obs, priceOf: (id: string) => LegQuote | undefined, allPairs?: readonly StrikePair[]): void {
+    const prev = this.replaying;
+    this.replaying = true;
+    try {
+      this.step(o, priceOf, allPairs);
+    } finally {
+      this.replaying = prev;
+    }
   }
 
   /** Live gap snapshot for one monitored strike (for the live chart gap monitor and forming 2/3 badges). */
@@ -314,7 +358,7 @@ export class V5Engine {
     for (const q of [o.ce, o.pe]) this.learn(q, o.t);
 
     // 1. Square-off (15:15 / forced 15:29), disaster stopPct, and maxLossInr guard
-    if (this.open) {
+    if (this.open && !this.replaying) {
       const held = priceOf(this.open.securityId);
       if (o.minute >= T.flatMin) {
         if (legFresh(held, o.t, P.staleMs)) out.push(this.close(this.open, held, o.t, "flat 15:15", "flat"));
@@ -512,6 +556,7 @@ export class V5Engine {
           const botKind: "CE" | "PE" = cy.topKind === "CE" ? "PE" : "CE";
           const canEnter = o.minute >= T.firstEntryMin && o.minute < Math.min(this.profile.lastEntryMin, T.flatMin);
           if (
+            !this.replaying &&
             P.maxLotsPerPos > 1 &&
             this.entriesReady &&
             canEnter &&
@@ -632,6 +677,7 @@ export class V5Engine {
   }
 
   private act(cy: V5Cycle, o: Obs, priceOf: (id: string) => LegQuote | undefined): CycleTrade[] {
+    if (this.replaying) { cy.v5.pending = false; return []; }
     const P = this.params, T = CYCLE_TUNE;
     const out: CycleTrade[] = [];
     if (this.open) {
@@ -753,6 +799,114 @@ export class V5Engine {
 
 function clockOf(ts: number): string {
   return new Date(ts + 330 * 60_000).toISOString().slice(11, 19);
+}
+
+/** One saved 1-second tick_minute row from Neon (used for causal restart recovery). */
+export type TickMinuteRow = {
+  security_id: string | number;
+  kind: string;
+  strike: number;
+  t: number;
+  px: number[];
+  bid?: number[] | null;
+  ask?: number[] | null;
+  vol?: number[] | null;
+};
+
+/**
+ * Causally replay today's saved 1-second tick_minute rows through a V5Engine with trading actions disabled.
+ * Rebuilds every monitored strike's active cycle, 2/3 peak, 2.1/3.1 sub-peaks, noise, sides, and volume force
+ * without creating, modifying, or duplicating any trade.
+ */
+export function replayTickMinutes(eng: V5Engine, rows: readonly TickMinuteRow[], maxTs?: number): { seconds: number; strikes: number } {
+  if (!rows.length) return { seconds: 0, strikes: 0 };
+  const byMin = new Map<number, TickMinuteRow[]>();
+  for (const r of rows) {
+    if (r.kind !== "CE" && r.kind !== "PE") continue;
+    const mt = Number(r.t);
+    if (!Number.isFinite(mt)) continue;
+    let bucket = byMin.get(mt);
+    if (!bucket) { bucket = []; byMin.set(mt, bucket); }
+    bucket.push(r);
+  }
+  const mins = [...byMin.keys()].sort((a, b) => a - b);
+  const byStrike = new Map<number, { ceId?: string; peId?: string }>();
+  let allPairs: StrikePair[] = [];
+  let pairsDirty = false;
+  const last = new Map<string, LegQuote>();
+  const cumVol = new Map<string, number>();
+  const priceOf = (id: string) => last.get(id);
+  let curStrike: number | null = null;
+  let seconds = 0;
+  const emptyLeg: LegQuote = { id: "", ltp: 0 };
+
+  for (const mt of mins) {
+    if (maxTs != null && mt > maxTs) break;
+    const minRows = byMin.get(mt)!;
+    for (const r of minRows) {
+      const k = Number(r.strike);
+      const id = String(r.security_id);
+      if (!(k > 0) || !id) continue;
+      const entry = byStrike.get(k) ?? {};
+      if (r.kind === "CE" && entry.ceId !== id) { entry.ceId = id; pairsDirty = true; }
+      else if (r.kind === "PE" && entry.peId !== id) { entry.peId = id; pairsDirty = true; }
+      byStrike.set(k, entry);
+    }
+    if (pairsDirty) {
+      allPairs = [];
+      for (const [strike, e] of byStrike) {
+        if (e.ceId && e.peId) allPairs.push({ strike, ceId: e.ceId, peId: e.peId });
+      }
+      allPairs.sort((a, b) => a.strike - b.strike);
+      pairsDirty = false;
+    }
+    for (let s = 0; s < 60; s++) {
+      const t = mt + s * 1000;
+      if (maxTs != null && t > maxTs) break;
+      let any = false;
+      for (const r of minRows) {
+        const v = r.px?.[s];
+        const b = r.bid?.[s];
+        const a = r.ask?.[s];
+        const dv = r.vol?.[s];
+        const hasPx = typeof v === "number" && v > 0;
+        const hasBa = typeof b === "number" && typeof a === "number" && b > 0 && a >= b;
+        if (!hasPx && !hasBa) continue;
+        any = true;
+        const id = String(r.security_id);
+        const prev = last.get(id);
+        if (typeof dv === "number" && dv > 0 && Number.isFinite(dv)) {
+          cumVol.set(id, (cumVol.get(id) ?? 0) + dv);
+        }
+        last.set(id, {
+          id,
+          ltp: hasPx ? v : (prev?.ltp ?? 0),
+          t,
+          quote: hasBa ? { bid: b, ask: a, t } : prev?.quote,
+          volume: cumVol.get(id),
+        });
+      }
+      if (!any || !allPairs.length) continue;
+      seconds++;
+      const ready = allPairs.filter((p) => (last.get(p.ceId)?.ltp ?? 0) > 0 && (last.get(p.peId)?.ltp ?? 0) > 0);
+      curStrike = parityStrike(
+        ready.map((p) => ({ strike: p.strike, ce: last.get(p.ceId)!.ltp, pe: last.get(p.peId)!.ltp })),
+        curStrike,
+      );
+      const atm = ready.find((p) => p.strike === curStrike);
+      const o: Obs = {
+        t,
+        minute: Math.floor(t / 60_000 + 330) % 1440,
+        ce: atm ? last.get(atm.ceId)! : emptyLeg,
+        pe: atm ? last.get(atm.peId)! : emptyLeg,
+        strike: atm ? atm.strike : 0,
+        future: 0,
+      };
+      eng.replayStep(o, priceOf, allPairs);
+    }
+  }
+  eng.clearPending();
+  return { seconds, strikes: eng.strikeCycles.size };
 }
 
 export type { Quote };
