@@ -53,7 +53,7 @@ export const Route = createFileRoute("/api/live")({
               const snap = liveSnapshot(symbol, Date.now(), wantedStrike);
               if (!snap) return;
               // Only when the pair or one of its two prices/quotes changed (other legs' ticks are not sent).
-              const key = `${snap.strike}|${snap.atmStrike}|${snap.ce?.ltp}|${snap.ce?.bid}|${snap.ce?.ask}|${snap.ce?.vol}|${snap.pe?.ltp}|${snap.pe?.bid}|${snap.pe?.ask}|${snap.pe?.vol}`;
+              const key = `${snap.strike}|${snap.atmStrike}|${snap.ce?.ltp}|${snap.ce?.bid}|${snap.ce?.ask}|${snap.ce?.vol}|${snap.pe?.ltp}|${snap.pe?.bid}|${snap.pe?.ask}|${snap.pe?.vol}|${snap.gap?.status}|${snap.gap?.maxGap?.toFixed(2)}|${snap.gap?.subPeaks?.length ?? 0}`;
               if (key === last) return;
               last = key;
               send(sseFrame("px", snap, ++n));

@@ -57,12 +57,15 @@ export type GateInput = {
   settings: DeskSettings;
   now: Date;
   cut: SessionCut;
+  /** Averaging adds (2.1/3.1, 2.2/3.2) are strictly paper-only and must never send a real order. */
+  isAveragingAdd?: boolean;
   env?: NodeJS.Dict<string>;
 };
 
 export type GateResult = { ok: true; lots: number } | { ok: false; reason: string };
 
 export function realOrderGate(input: GateInput): GateResult {
+  if (input.isAveragingAdd) return { ok: false, reason: "averaging adds are paper only" };
   const env = input.env ?? process.env;
   if (env.ARTHA_LIVE !== "1") return { ok: false, reason: "ARTHA_LIVE is not 1" };
   if (input.symbol === "BANKNIFTY" || !input.traded.includes(input.symbol)) return { ok: false, reason: `${input.symbol} is not traded by this desk` };

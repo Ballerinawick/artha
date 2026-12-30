@@ -117,3 +117,19 @@ test("feed subscription: NIFTY + ten stocks at the leg cap stays far under Dhan'
   for (const m of messages) assert.ok(JSON.parse(m).InstrumentList.length <= 100);
   assert.equal(messages.reduce((n, m) => n + JSON.parse(m).InstrumentCount, 0), 452);
 });
+
+test("averaging adds are blocked even when ARTHA_LIVE=1 and NIFTY live switch is ON", () => {
+  const settings = new Map([["NIFTY", { symbol: "NIFTY", live: true, lots: 2 }]]);
+  const res = realOrderGate({
+    side: "BUY",
+    symbol: "NIFTY",
+    traded: tradedSymbols({}),
+    settings,
+    now: at(11, 0),
+    cut,
+    isAveragingAdd: true,
+    env: { ARTHA_LIVE: "1" },
+  });
+  assert.equal(res.ok, false);
+  if (!res.ok) assert.match(res.reason, /paper only/i);
+});

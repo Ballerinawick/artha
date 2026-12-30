@@ -11,7 +11,7 @@ import { CycleTracker, cycleRowOf, v5Of } from "./cycle-log.ts";
 const T0 = Date.UTC(2026, 11, 14, 4, 30); // 10:00 IST
 // The mechanics tests below run the plain rule (dead band only, peak at the first θ pull-back); the NIFTY defaults
 // (separation band, held pull-back) have their own tests at the end.
-const BASE = { sepK: 0, confHoldSec: 0, confRetrace: 0 };
+const BASE = { sepK: 0, confHoldSec: 0, confRetrace: 0, maxLotsPerPos: 1, maxLossInr: null, strikeLocked: false };
 const minOf = (t: number) => Math.floor(t / 60_000 + 330) % 1440;
 type Key = [number, number, number]; // [second, ce, pe]
 
@@ -275,7 +275,7 @@ test("v5 angle of expansion: slopes in ₹/s and %/min, gap rate, degrees with 1
   assert.ok(closed[0]!.v5!.riseAngleDeg! > 0);
   assert.ok(closed[0]!.v5!.entry3Ts != null && closed[0]!.v5!.entry3Kind === "PE");
   assert.ok(closed[1]!.v5!.exit2Ts != null && closed[1]!.v5!.exit2Kind === "PE" && closed[1]!.v5!.exit2PnlReal! > 0);
-  assert.equal(cycleRowOf(closed[0]!).length, 65);
+  assert.equal(cycleRowOf(closed[0]!).length, 67);
   // opening angle: carried into the cycle log, signed per leg, total = |CE| + |PE|
   const v = closed[0]!.v5!;
   assert.ok(v.ceAngleDeg != null && v.peAngleDeg != null && v.openAngleDeg != null);
@@ -443,4 +443,130 @@ test("opening angle scale: NIFTY ₹30 = 1 min, stocks ₹1 = 1 min", () => {
   // a ₹30 move in 1 minute is 45° on NIFTY
   assert.ok(Math.abs(openingAngles(100, 0, 60_000, 130, 70, 30)!.ce - 45) < 1e-9);
   assert.ok(Math.abs(openingAngles(100, 0, 60_000, 130, 70, 30)!.open - 90) < 1e-9);
+});
+
+test("live gap monitor: forming 2/3 moves live, locks causally, and is prefix-invariant", () => {
+  const keys: Key[] = [
+    [0, 98, 102], [10, 100, 100], [20, 104, 96], [40, 108, 92], [50, 105, 95], [65, 105, 95],
+  ];
+  const obs = series(keys);
+  const runTo = (limit: number) => {
+    const eng = new V5Engine("NIFTY", 65, { ...BASE, confHoldSec: 10, confRetrace: 0.3, maxLotsPerPos: 2, maxLossInr: 3000, strikeLocked: true });
+    const px = new Map<string, LegQuote>();
+    const snaps: ReturnType<V5Engine["liveGapOf"]>[] = [];
+    for (const x of obs.slice(0, limit)) {
+      px.set("ce", { id: "ce", ltp: x.ce, t: x.t, quote: { bid: x.ce - 0.05, ask: x.ce + 0.05, t: x.t } });
+      px.set("pe", { id: "pe", ltp: x.pe, t: x.t, quote: { bid: x.pe - 0.05, ask: x.pe + 0.05, t: x.t } });
+      eng.step({ t: x.t, minute: minOf(x.t), ce: px.get("ce")!, pe: px.get("pe")!, strike: 25500, future: 25500 }, (id) => px.get(id), [{ strike: 25500, ceId: "ce", peId: "pe" }]);
+      snaps.push(eng.liveGapOf(25500, (id) => px.get(id), x.t));
+    }
+    return snaps;
+  };
+  const fullSnaps = runTo(obs.length);
+  const at30 = fullSnaps[30]!;
+  assert.equal(at30.status, "forming", "before confirmation, 2/3 is forming live");
+  assert.ok(at30.maxGap > 8);
+  const atEnd = fullSnaps[fullSnaps.length - 1]!;
+  assert.equal(atEnd.status, "locked", "after 10s held pullback, 2/3 locks");
+  assert.ok(atEnd.p23PeakTs != null && atEnd.p23ConfTs != null && atEnd.p23ConfTs > atEnd.p23PeakTs);
+  // Prefix invariance: running only up to tick 35 yields identical liveGapOf snapshots
+  const prefSnaps = runTo(35);
+  assert.deepEqual(prefSnaps[30], fullSnaps[30]);
+});
+
+test("averaging adds (2.1/3.1, 2.2/3.2): weighted average price, lot cap, and exit of all lots at next cycle point 2", () => {
+  // Cycle 1: CE leads -> peak 1 (gap 12) -> pullback -> entry 1 lot PE -> widens to gap 28 -> pullback -> 3.1 add (2 lots) -> widens to gap 46 -> pullback -> capped at 2 lots!
+  // Cycle 2: PE crosses above CE -> peak 2 -> exits ALL 2 lots of PE at point 2!
+  const keys: Key[] = [
+    [0, 99, 101], [5, 100, 100],
+    [25, 106, 94], [30, 103, 97], [34, 103, 97], // 2/3 confirms around t=30..34, buys 1 lot PE (~97)
+    [55, 114, 86], [62, 110, 90], [66, 110, 90], // 2.1/3.1 confirms, adds 1 lot PE (~90), avg ~93.5, lots=2
+    [90, 123, 77], [97, 118, 82], [101, 118, 82], // 2.2/3.2 confirms, but cap=2 blocks 3rd lot
+    [130, 95, 105], [150, 88, 112], [156, 92, 108], [160, 92, 108], // Cycle 2 PE on top -> exits ALL 2 lots PE
+  ];
+  const obs = series(keys);
+  const eng = new V5Engine("NIFTY", 65, { ...BASE, confHoldSec: 2, confRetrace: 0.3, maxLotsPerPos: 2, maxLossInr: null, strikeLocked: true });
+  const px = new Map<string, LegQuote>();
+  for (const x of obs) {
+    px.set("ce", { id: "ce", ltp: x.ce, t: x.t, quote: { bid: x.ce - 0.05, ask: x.ce + 0.05, t: x.t } });
+    px.set("pe", { id: "pe", ltp: x.pe, t: x.t, quote: { bid: x.pe - 0.05, ask: x.pe + 0.05, t: x.t } });
+    eng.step({ t: x.t, minute: minOf(x.t), ce: px.get("ce")!, pe: px.get("pe")!, strike: 25500, future: 25500 }, (id) => px.get(id), [{ strike: 25500, ceId: "ce", peId: "pe" }]);
+  }
+  const peTrade = eng.trades.find((t) => t.kind === "PE")!;
+  assert.ok(peTrade, "PE trade opened");
+  assert.equal(peTrade.lots, 2, "averaged up to cap of 2 lots (3rd add blocked by cap)");
+  assert.equal(peTrade.adds?.length, 1, "one 3.1 add recorded");
+  assert.equal(peTrade.adds![0]!.label, "3.1");
+  assert.ok(peTrade.entryLtp < 96 && peTrade.entryLtp > 91, "weighted average entry price between 97 and 90: " + peTrade.entryLtp);
+  assert.equal(peTrade.status, "closed", "all 2 lots exited at next cycle point 2");
+  assert.equal(peTrade.exitPoint, "2");
+  assert.ok((peTrade.pnlReal ?? 0) > 1000, "2-lot profit reflected in pnlReal: " + peTrade.pnlReal);
+});
+
+test("max-loss exit closes all lots and blocks re-entry on the same cycle", () => {
+  const keys: Key[] = [
+    [0, 99, 101], [5, 100, 100],
+    [20, 106, 94], [25, 103, 97], [28, 103, 97], // buys 1 lot PE @ ~97
+    [50, 145, 45], // PE crashes to 45 -> loss > ₹3,000 -> max-loss exit!
+    [70, 155, 35], [76, 148, 42], [80, 148, 42], // 2.1/3.1 forms on same cycle -> MUST NOT re-enter
+  ];
+  const obs = series(keys);
+  const eng = new V5Engine("NIFTY", 65, { ...BASE, confHoldSec: 2, confRetrace: 0.3, maxLotsPerPos: 2, maxLossInr: 3000, strikeLocked: true });
+  const px = new Map<string, LegQuote>();
+  for (const x of obs) {
+    px.set("ce", { id: "ce", ltp: x.ce, t: x.t, quote: { bid: x.ce - 0.05, ask: x.ce + 0.05, t: x.t } });
+    px.set("pe", { id: "pe", ltp: x.pe, t: x.t, quote: { bid: x.pe - 0.05, ask: x.pe + 0.05, t: x.t } });
+    eng.step({ t: x.t, minute: minOf(x.t), ce: px.get("ce")!, pe: px.get("pe")!, strike: 25500, future: 25500 }, (id) => px.get(id), [{ strike: 25500, ceId: "ce", peId: "pe" }]);
+  }
+  assert.equal(eng.trades.length, 1, "no re-entry on the same cycle after max-loss");
+  assert.equal(eng.trades[0]!.status, "closed");
+  assert.equal(eng.trades[0]!.exitPoint, "stop");
+  assert.match(eng.trades[0]!.exitWhy ?? "", /max loss/i);
+  assert.equal(eng.stats.maxLossExits, 1);
+  assert.equal(eng.open, null);
+});
+
+test("restart restore handles multi-lot open position and exits all lots", () => {
+  const eng = new V5Engine("NIFTY", 65, { ...BASE, maxLotsPerPos: 3, maxLossInr: 3000, strikeLocked: true });
+  eng.restoreOpen({
+    id: "cycle-speed|NIFTY|1|B|1", strategy: "cycle-speed", ruleVer: "v5", symbol: "NIFTY", leg: "B", kind: "PE",
+    securityId: "pe", strike: 25500, lot: 65, lots: 2, orderCount: 2,
+    adds: [{ index: 1, label: "3.1", ts: T0 + 10_000, ltp: 90, fill: 90.05 }],
+    circleTs: T0, entryTs: T0, entryLtp: 95, entryFill: 95.05, entryPoint: "3", fillEst: false, status: "open", reason: "restored",
+  });
+  assert.equal(eng.open?.lots, 2);
+  assert.equal(eng.open?.adds?.length, 1);
+  const closed = eng.close(eng.open!, { id: "pe", ltp: 110, t: T0 + 60_000, quote: { bid: 109.95, ask: 110.05, t: T0 + 60_000 } }, T0 + 60_000, "point 2", "2");
+  // 2 lots * 65 = 130 qty; (109.95 - 95.05) * 130 = 1937 gross, minus costs -> > 1800
+  assert.ok((closed.pnlReal ?? 0) > 1800, "2-lot restored position exited with full 2-lot P&L: " + closed.pnlReal);
+  assert.equal(eng.open, null);
+});
+
+test("multi-strike monitoring: open position stays on its own strike and is never exited by another strike's point 2", () => {
+  const eng = new V5Engine("NIFTY", 65, { ...BASE, confHoldSec: 1, confRetrace: 0.3, maxLotsPerPos: 2, maxLossInr: null, strikeLocked: true });
+  const pairs = [
+    { strike: 25500, ceId: "c500", peId: "p500" },
+    { strike: 25450, ceId: "c450", peId: "p450" },
+  ];
+  const px = new Map<string, LegQuote>();
+  const set = (id: string, v: number, t: number) => px.set(id, { id, ltp: v, t, quote: { bid: v - 0.05, ask: v + 0.05, t } });
+  // Step 1: ATM = 25500 -> CE leads on 25500 -> buys 25500 PE
+  const k500: Key[] = [[0, 99, 101], [5, 100, 100], [18, 107, 93], [22, 103, 97], [25, 103, 97]];
+  for (const x of series(k500)) {
+    set("c500", x.ce, x.t); set("p500", x.pe, x.t);
+    set("c450", 102, x.t); set("p450", 98, x.t);
+    eng.step({ t: x.t, minute: minOf(x.t), ce: px.get("c500")!, pe: px.get("p500")!, strike: 25500, future: 25500 }, (id) => px.get(id), pairs);
+  }
+  assert.equal(eng.open?.strike, 25500);
+  assert.equal(eng.open?.kind, "PE");
+  // Step 2: ATM moves to 25450, and 25450 has a PE-top cycle that confirms point 2 -> MUST NOT exit 25500 PE or open overlapping position!
+  const k450: Key[] = [[30, 101, 99], [35, 100, 100], [48, 90, 110], [52, 96, 104], [58, 96, 104]];
+  for (const x of series(k450)) {
+    set("c500", 110, x.t); set("p500", 90, x.t); // 25500 has NOT crossed
+    set("c450", x.ce, x.t); set("p450", x.pe, x.t);
+    eng.step({ t: x.t, minute: minOf(x.t), ce: px.get("c450")!, pe: px.get("p450")!, strike: 25450, future: 25450 }, (id) => px.get(id), pairs);
+  }
+  assert.equal(eng.open?.strike, 25500, "25500 PE stays open until 25500's own exit");
+  assert.equal(eng.trades.length, 1, "no overlapping trade opened on 25450");
+  assert.ok(eng.liveGapOf(25450, (id) => px.get(id))?.status === "locked", "25450 is still monitored live");
 });

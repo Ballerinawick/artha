@@ -95,6 +95,10 @@ export type CycleV5 = {
   exit2Ts: number | null; exit2Kind: string | null; exit2Px: number | null; exit2Fill: number | null; exit2PnlReal: number | null; exit2PnlApp: number | null;
   /** Live causal Volume-as-Force bounce & weight metrics at 2/3 confirmation (null when volume is absent). */
   volForce?: number | null; bounceWeight?: number | null; predBouncePx?: number | null; volLabel?: string | null;
+  /** Strike of the exited trade on point 2 (prevents cross-strike label confusion). */
+  exit2Strike?: number | null;
+  /** JSON-encoded 2.1/3.1 sub-peaks confirmed inside this cycle. */
+  subPeaksJson?: string | null;
 };
 
 export function v5Of(cy: AnyCycle): CycleV5 | null {
@@ -109,6 +113,8 @@ export function v5Of(cy: AnyCycle): CycleV5 | null {
     exit2Ts: v.exit?.ts ?? null, exit2Kind: v.exit?.kind ?? null, exit2Px: v.exit?.ltp ?? null, exit2Fill: v.exit?.fill ?? null,
     exit2PnlReal: v.exit?.pnlReal ?? null, exit2PnlApp: v.exit?.pnlApp ?? null,
     volForce: s.volForce ?? null, bounceWeight: s.bounceWeight ?? null, predBouncePx: s.predBouncePx ?? null, volLabel: s.volLabel ?? null,
+    exit2Strike: v.exit?.strike ?? null,
+    subPeaksJson: v.subPeaks && v.subPeaks.length > 0 ? JSON.stringify(v.subPeaks) : null,
   };
 }
 
@@ -125,10 +131,11 @@ export const V5_COLS: [string, keyof CycleV5][] = [
   ["cross_ts", "crossTs"],
   // live causal volume-force & bounce weight at 2/3 confirmation (null when volume is absent)
   ["vol_force", "volForce"], ["bounce_weight", "bounceWeight"], ["pred_bounce_px", "predBouncePx"], ["vol_label", "volLabel"],
+  ["exit2_strike", "exit2Strike"], ["sub_peaks_json", "subPeaksJson"],
 ];
 /** SQL type of each v5 column (schema in nifty-db.server.ts must match). */
 export function v5ColType(col: string): string {
-  return col.endsWith("_kind") || col.endsWith("_label") ? "text" : col.endsWith("_ts") ? "bigint" : "double precision";
+  return col.endsWith("_kind") || col.endsWith("_label") || col.endsWith("_json") ? "text" : col.endsWith("_ts") ? "bigint" : "double precision";
 }
 
 type Cur = {

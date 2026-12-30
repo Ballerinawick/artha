@@ -165,6 +165,18 @@ export type Obs = { t: number; minute: number; ce: LegQuote; pe: LegQuote; strik
 export type EntryPoint = "1" | "3";
 export type ExitPoint = "2" | "4" | "flat" | "escape" | "stop";
 
+export type TradeAdd = {
+  /** 1 for 3.1, 2 for 3.2, etc. */
+  index: number;
+  label: string;
+  ts: number;
+  ltp: number;
+  fill: number;
+  peakTs?: number | null;
+  peakPx?: number | null;
+  gap?: number | null;
+};
+
 export type CycleTrade = {
   id: string;
   strategy: typeof STRATEGY_ID;
@@ -177,6 +189,12 @@ export type CycleTrade = {
   securityId: string;
   strike: number;
   lot: number;
+  /** Total lots held in this paper position (1 for base entry; incremented on 3.1/3.2 averaging adds). */
+  lots?: number;
+  /** Total buy orders placed (1 + adds.length), used so real-cost fees include ₹20+GST per add order. */
+  orderCount?: number;
+  /** Averaging adds (3.1, 3.2, ...) on this same strike and leg. */
+  adds?: TradeAdd[];
   circleTs: number;
   entryTs: number;
   entryLtp: number;

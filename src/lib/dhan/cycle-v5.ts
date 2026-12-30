@@ -1,56 +1,71 @@
 /**
- * cycle-speed v5 "point 3 -> next point 2" (PAPER ONLY; the owner's hand drawing of 2026-12-14).
+ * cycle-speed v5 "point 3 -> next point 2" (PAPER ONLY; the owner's hand drawing of 2026-12-14 & 2026-12-30).
  *
- * One CE/PE pair, gap = top leg − bottom leg (always ≥ 0 inside a cycle, by definition of "top").
- *   1   = a real CE/PE cross (sign change of CE − PE beyond the dead band). Nothing is bought here.
- *   2/3 = the cycle's maximum expansion. Top leg = point 2, bottom leg = point 3.
- *         ENTRY at 3: buy the bottom (cheaper) leg.
- *   4/1 = the next cross. The bought leg is held through it and becomes the next cycle's TOP leg.
- *   next 2 = EXIT: sell it at the next cycle's maximum expansion, and in the same step buy that cycle's
- *         bottom leg (its point 3). So from the first point 3 of the day it switches once per cycle.
+ * One CE/PE pair per strike, gap = top leg − bottom leg (always ≥ 0 inside a cycle, by definition of "top").
+ *   1   = a real CE/PE cross (sign change of CE − PE beyond the separation band). Nothing is bought here.
+ *   2/3 = the cycle's first confirmed wide expansion. Top leg = point 2, bottom leg = point 3.
+ *         ENTRY at 3: buy 1 lot of the bottom (cheaper) leg (current ATM strike only when flat).
+ *   2.1/3.1, 2.2/3.2 = if the gap later widens meaningfully beyond the previous confirmed wide before the next cross
+ *         (by ≥ max(addStepMult × θ, round-trip cost)) and pulls back causally, mark 2.1/3.1 (etc.) and add 1 lot
+ *         of the SAME leg on the SAME strike up to maxLotsPerPos (paper only), averaging the entry price.
+ *   4/1 = the next real cross on that strike.
+ *   next 2 = EXIT: sell ALL lots at the new cycle's confirmed point 2, and if this strike is still the current ATM,
+ *         buy 1 lot of its point 3 at the same moment.
  *
- * LIVE MAX-EXPANSION DETECTION (causal, no history, no hindsight):
- *   - per cycle: running max of the gap and its time, reset at every cross of the pair;
+ * LIVE MAX-EXPANSION DETECTION (strictly causal, no history, no hindsight):
+ *   - per strike & cycle: running max of the gap and its time, exposed live as "forming" ②/③ on every tick;
  *   - noise of the pair, live: EWMA (α = NOISE_ALPHA) of |Δgap| between consecutive observations that carry new
- *     information (a newer tick or quote on either leg; a frozen feed never lowers it), seeded at the cycle start from the same EWMA of today's earlier observations (never
- *     another day). Bid/ask noise = (spread CE + spread PE) / 2 from the CURRENT quotes;
+ *     information; bid/ask noise = (spread CE + spread PE) / 2 from current quotes;
  *   - θ = max(k × max(noise, bid/ask noise), floorTicks × ₹0.05);
- *   - the peak is confirmed at the first observation where (running max − gap) ≥ θ, and only once the gap
- *     really expanded after the cross (running max − gap at the cross ≥ θ). A decision at time t reads
- *     only observations ≤ t (tested: a prefix of a series gives the same decisions).
- *   - one action set per cycle: after the confirmation nothing happens until the next cross.
- *
- * GUARD (the only filter): the point-3 entry is skipped when the cycle's max gap is smaller than the live
- * round-trip cost of the switch on the bottom leg: (ask − bid) + charges(₹20/order, STT, NSE, SEBI, stamp, GST)
- * per share. The exit at point 2 is never skipped. Counted in stats.costSkips.
- *
- * EDGE CASES (decisions):
- *   - ATM change: a cycle stays on its own pair (an ATM move never ends it); a real cross on the new ATM
- *     pair ends it and starts the next cycle there. A held leg keeps its own contract until its exit:
- *     it is sold at the first confirmed max expansion where its kind (CE/PE) is the top kind. If after an
- *     ATM change the held kind is the BOTTOM kind of the new cycle, it is held (it already is "the bottom
- *     leg"); no second leg is bought.
- *   - stale quotes: nothing is decided on a contract whose last tick/quote is older than staleMs (5 s);
- *     a confirmed action waiting on a stale leg is retried on the next fresh observation of the same cycle.
- *   - both legs moving the same way: only the gap matters (no cross, no peak while the gap is flat).
- *   - a cross exactly at equal prices (gap 0) is inside the dead band: the side changes only beyond it.
- *   - duplicate or out-of-order observations (same or older t) are ignored.
- *   - 15:15 IST square-off (flat at the first fresh quote from 15:15; forced at the last known price,
- *     marked est, at 15:29); entries 09:30–15:00 IST, 13:30 on an expiry day; after the last entry a peak still
- *     sells the held leg but buys nothing.
- *   - restart: the server restores today's open v5 paper row into engine.open before the first step
- *     (restoreOpen), so nothing is bought twice; its exit is the next qualifying point 2.
- *   - optional disaster stop (stopPct, OFF by default): sell when the held leg's LTP ≤ entry × (1 − stopPct %).
- *
- * ANGLE OF EXPANSION (information only; it never changes an entry or exit): see CycleShape.
+ *   - confirmation at the first observation where pull-back ≥ max(θ × volMult, confRetrace × widening) holds for
+ *     confHoldSec seconds. A decision at time t reads only observations ≤ t (prefix invariant).
  */
 import {
-  APP_BROKERAGE, CYCLE_TUNE, STRATEGY_ID, dayProfile, deadBand, fillPrice, quoteFresh, statutory,
-  type Cycle, type CycleTrade, type DayProfile, type ExitPoint, type LegQuote, type Obs, type Quote,
+  APP_BROKERAGE, CYCLE_TUNE, STRATEGY_ID, dayProfile, deadBand, envNum, fillPrice, quoteFresh, statutory,
+  type Cycle, type CycleTrade, type DayProfile, type ExitPoint, type LegQuote, type Obs, type Quote, type TradeAdd,
 } from "./cycle-speed.ts";
 import { VolumeForceTracker, type VolumeForceSnap } from "./volume-force.ts";
 
 export const RULE_VER_V5 = "v5";
+/** Extra brokerage + 18% GST per additional averaging buy order (statutory() already counts 1 buy + 1 sell). */
+export const EXTRA_ORDER_FEE = 20 * 1.18;
+
+export type StrikePair = { strike: number; ceId: string; peId: string };
+
+export type SubPeak = {
+  /** 1 for 2.1/3.1, 2 for 2.2/3.2, etc. */
+  index: number;
+  label2: string;
+  label3: string;
+  peakTs: number;
+  confTs: number;
+  gap: number;
+  topPx: number;
+  botPx: number;
+  fillTs?: number | null;
+  fillPx?: number | null;
+  addDone?: boolean;
+};
+
+export type LiveGapSnap = {
+  strike: number;
+  ceId: string;
+  peId: string;
+  topKind: "CE" | "PE" | null;
+  currentGap: number;
+  maxGap: number;
+  tMax: number | null;
+  topPeak: number | null;
+  botPeak: number | null;
+  /** idle = no active cycle yet; forming = before 2/3 lock; locked = 2/3 confirmed; forming_sub = wider than last confirmed peak. */
+  status: "idle" | "forming" | "locked" | "forming_sub";
+  subIndex: number;
+  p23PeakTs: number | null;
+  p23ConfTs: number | null;
+  p23Gap: number | null;
+  subPeaks: SubPeak[];
+  t: number;
+};
 
 export type V5Params = {
   /** Confirmation threshold θ = max(k × noise, floorTicks × tick). */
@@ -63,8 +78,7 @@ export type V5Params = {
   staleMs: number;
   /** Optional disaster stop in % of the entry LTP (null = off). */
   stopPct: number | null;
-  /** Separation band of a cross: the side of a pair flips only when the other leg leads by
-   *  max(dead band, sepK × max(live gap noise, live bid/ask noise)). Re-touches inside the band never start a cycle. 0 = dead band only. */
+  /** Separation band of a cross: sepK × max(live gap noise, live bid/ask noise). 0 = dead band only. */
   sepK: number;
   /** Peak confirmation also needs the pull-back to hold this many seconds with no new max (0 = at the first tick). */
   confHoldSec: number;
@@ -72,42 +86,67 @@ export type V5Params = {
   confRetrace: number;
   /** Pull-back must also be ≥ this multiple of the deepest dip this cycle already recovered from; 0 = off. */
   confSwing: number;
+  /** Max total lots per paper position (1 = no averaging adds; 2..4 = allow 2.1/3.1 averaging adds). */
+  maxLotsPerPos: number;
+  /** Max loss in ₹ per paper position (after estimated exit costs). Null = off. After a max-loss exit, no re-entry on that same cycle. */
+  maxLossInr: number | null;
+  /** Minimum new gap widening above last confirmed peak for 2.1/3.1: max(addStepMult × θ, round-trip cost). */
+  addStepMult: number;
+  /** Keep an open position locked to its own strike until its own strike's exit, and only open new positions on the current ATM strike. */
+  strikeLocked: boolean;
 };
+
 /** k chosen on the recorded 1 s ticks (TRAIN 2026-12-07/08, see scripts/v5-replay.ts and the report). */
 export const V5_K = 6;
-export const V5_PARAMS: V5Params = { k: V5_K, floorTicks: 2, tick: 0.05, costGuard: true, staleMs: 5_000, stopPct: null, sepK: 0, confHoldSec: 0, confRetrace: 0, confSwing: 0 };
-/** Per instrument defaults over V5_PARAMS. NIFTY (chosen on TRAIN 2026-12-02..04, checked on 12-07..15 and the 30-day bars,
- *  see scripts/v5b-study.ts): the cross needs a separation band of 6 × live noise (no cycles from wiggles around CE = PE),
- *  and the peak needs a pull-back of ≥ θ and ≥ 40 % of the widening that holds 10 s. Stocks: unchanged (no consistent gain). */
-export const V5_SYMBOL_PARAMS: Record<string, Partial<V5Params>> = { NIFTY: { sepK: 6, confHoldSec: 10, confRetrace: 0.4 } };
+export const V5_PARAMS: V5Params = {
+  k: V5_K, floorTicks: 2, tick: 0.05, costGuard: true, staleMs: 5_000, stopPct: null,
+  sepK: 0, confHoldSec: 0, confRetrace: 0, confSwing: 0,
+  maxLotsPerPos: 1, maxLossInr: null, addStepMult: 1.5, strikeLocked: false,
+};
+
+/** Conservative NIFTY paper defaults chosen from the 9-day 1s replay (Dec 2..30):
+ *  - maxLotsPerPos: 2 (smallest drawdown among averaging caps 2/3/4; configurable via ARTHA_V5_MAX_LOTS)
+ *  - maxLossInr: 3000 (caps worst single position at ~₹3,100 vs -₹13,262 uncapped; configurable via ARTHA_V5_MAX_LOSS_INR)
+ *  - strikeLocked: true (open new positions only on current ATM, keep open position on its own strike until its own exit)
+ *  Stocks: unchanged (1 lot, no averaging, no maxLossInr). */
+export const V5_NIFTY_DEFAULT_MAX_LOTS = 2;
+export const V5_NIFTY_DEFAULT_MAX_LOSS_INR = 3000;
+
+export const V5_SYMBOL_PARAMS: Record<string, Partial<V5Params>> = {
+  NIFTY: {
+    sepK: 6, confHoldSec: 10, confRetrace: 0.4,
+    maxLotsPerPos: V5_NIFTY_DEFAULT_MAX_LOTS,
+    maxLossInr: V5_NIFTY_DEFAULT_MAX_LOSS_INR,
+    addStepMult: 1.5,
+    strikeLocked: true,
+  },
+};
+
+/** Read optional env overrides for NIFTY paper averaging cap and max loss. Stocks ignore these. */
+export function v5EnvParams(symbol: string, env: Record<string, string | undefined> = typeof process !== "undefined" ? process.env : {}): Partial<V5Params> {
+  if (symbol !== "NIFTY") return {};
+  const out: Partial<V5Params> = {};
+  const cap = envNum("ARTHA_V5_MAX_LOTS", env);
+  if (cap != null) out.maxLotsPerPos = Math.max(1, Math.min(4, Math.floor(cap)));
+  const loss = envNum("ARTHA_V5_MAX_LOSS_INR", env);
+  if (loss != null) out.maxLossInr = loss > 0 ? Math.round(loss) : null;
+  return out;
+}
+
 export const NOISE_ALPHA = 0.1;
 const FORCE_FLAT_MIN = 15 * 60 + 29;
 
-/** Angle of expansion, all causal (known at the confirmation tick; the closing part at the cycle's end).
- *  Degrees are zoom-free: the gap is measured in % of the cycle's premium at the cross (average of CE and PE),
- *  time in minutes, and ANGLE_UNIT (10) % of premium per minute = 45°: angle = atan((Δgap% / Δmin) / 10). */
 export type CycleShape = {
-  /** Prices of the top and bottom legs at the cross, at the peak; the average premium at the cross. */
   top0: number; bot0: number; mid0: number;
   topPeak: number | null; botPeak: number | null;
-  /** The top and bottom prices at the confirmed peak (point 2 / point 3), frozen at confirmation. topPeak / botPeak keep following later, wider gaps of the same cycle. */
   p23Top: number | null; p23Bot: number | null;
-  /** Seconds from the cross to the peak. */
   tPeakSec: number | null;
-  /** ₹ per second, cross -> peak (bottom usually negative). */
   topSlope: number | null; botSlope: number | null;
-  /** % of the premium at the cross per minute. */
   topSlopePctMin: number | null; botSlopePctMin: number | null;
-  /** d|CE − PE|/dt cross -> peak, ₹ per second, and its angle in degrees. */
   gapRate: number | null; riseAngleDeg: number | null;
-  /** Peak -> end of the cycle (next cross / end): ₹ per second of narrowing, and its angle. */
   closeRate: number | null; closeAngleDeg: number | null;
-  /** Opening angle (information only), see openingAngles(): CE and PE each from the cross to the peak at a fixed 1 ₹ = 1 minute,
-   *  signed (CE up = +, PE down = −), and the total opening |CE| + |PE|. */
   ceAngleDeg: number | null; peAngleDeg: number | null; openAngleDeg: number | null;
-  /** Where the lines really met: the last sign change of CE − PE before this cycle started (time, average price). */
   crossTs: number; crossPx: number;
-  /** Live causal Volume-as-Force bounce & weight metrics frozen at 2/3 confirmation (null when volume is absent). */
   volForce?: number | null; bounceWeight?: number | null; predBouncePx?: number | null; volLabel?: string | null;
 };
 
@@ -115,43 +154,42 @@ export type V5Info = {
   pairKey: string;
   theta: number | null;
   noise: number;
-  /** Live gap noise at the confirmation. */
   confGap: number | null;
-  /** The v5 actions of this cycle (point 3 entry, the exit of the held leg at this cycle's point 2). */
   entry: { tradeId: string; ts: number; kind: "CE" | "PE"; ltp: number; fill: number } | null;
-  exit: { tradeId: string; ts: number; kind: "CE" | "PE"; ltp: number; fill: number; pnlReal: number; pnlApp: number } | null;
-  /** The action set found at the confirmation is not done yet (a stale leg). */
+  exit: { tradeId: string; ts: number; kind: "CE" | "PE"; strike?: number; ltp: number; fill: number; pnlReal: number; pnlApp: number } | null;
   pending: boolean;
-  /** Last gap seen on the pair (for the closing rate). */
   lastGap: number;
   lastT: number;
-  /** The gap pulled back by θ before it had widened by θ after the cross (counted once; not a peak). */
   noExpansion?: boolean;
-  /** Smart confirmation state: since when the pull-back holds, the dip since the last new max, the deepest recovered dip. */
   pullSince?: number | null;
   dipNow?: number;
   dipRecovered?: number;
+  /** Sub-peaks (2.1/3.1, 2.2/3.2, ...) confirmed after the initial 2/3 inside this same cycle. */
+  subPeaks?: SubPeak[];
+  lastConfGap?: number;
+  subMaxGap?: number;
+  subTMax?: number;
+  subTopPeak?: number | null;
+  subBotPeak?: number | null;
+  subPullSince?: number | null;
+  /** True once a max-loss exit fired on this cycle; blocks any re-entry or add on this same cycle. */
+  maxLossHit?: boolean;
 };
 export type V5Cycle = Cycle & { shape: CycleShape; v5: V5Info };
 
-export type V5Stats = { cycles: number; peaks: number; entries: number; exits: number; costSkips: number; windowSkips: number; staleDefers: number; heldBottom: number; noExpansion: number };
+export type V5Stats = {
+  cycles: number; peaks: number; entries: number; adds: number; exits: number;
+  costSkips: number; windowSkips: number; staleDefers: number; heldBottom: number; noExpansion: number; maxLossExits: number;
+};
 
 const keyOf = (ce: string, pe: string) => ce + "|" + pe;
-/** Angle scale: ANGLE_UNIT % of the premium per minute = 45° (zoom-free). 10 keeps typical ATM cycles (5–30 %/min) mid-scale. */
 export const ANGLE_UNIT = 10;
 export const deg = (pctPerMin: number) => (Math.atan(pctPerMin / ANGLE_UNIT) * 180) / Math.PI;
 
-/** Fixed scale of the opening angle: ₹ of price that count as 1 minute of time (independent of any zoom). Stocks 1 ₹ = 1 min;
- *  NIFTY ₹30 = 1 min (at 1 ₹ = 1 min every NIFTY leg sat near 85°: legs move ~₹11/min at the peak). */
 export const OPEN_ANGLE_RS_PER_MIN = 1;
 export const OPEN_ANGLE_RS_PER_MIN_NIFTY = 30;
 export const angleScaleOf = (symbol: string) => (symbol === "NIFTY" ? OPEN_ANGLE_RS_PER_MIN_NIFTY : OPEN_ANGLE_RS_PER_MIN);
-/**
- * The opening angle of a cycle, measured from the cross (point 1) with the horizontal to the right = 0°.
- * Each leg: angle = atan(Δprice ₹ / Δtime min) from the cross price/time to that leg's price at the peak, at the fixed
- * scale 1 ₹ = 1 min. Signed: a leg that rose is positive, one that fell is negative (the top leg goes up, the bottom one down).
- * open = |CE| + |PE|. Pure and causal: it reads only the cross and the peak the engine already holds. Null for a zero time span.
- */
+
 export function openingAngles(crossPx: number, crossT: number, peakT: number, cePeak: number, pePeak: number, rsPerMin = OPEN_ANGLE_RS_PER_MIN): { ce: number; pe: number; open: number } | null {
   const min = (peakT - crossT) / 60_000;
   if (!(min > 0) || !(crossPx > 0) || !(cePeak > 0) || !(pePeak > 0)) return null;
@@ -160,7 +198,6 @@ export function openingAngles(crossPx: number, crossT: number, peakT: number, ce
   return { ce, pe, open: Math.abs(ce) + Math.abs(pe) };
 }
 
-/** Newest time we heard about a contract (tick or quote). */
 export function seenAt(q: LegQuote | undefined): number {
   if (!q) return -Infinity;
   return Math.max(q.t ?? -Infinity, q.quote?.t ?? -Infinity);
@@ -168,67 +205,158 @@ export function seenAt(q: LegQuote | undefined): number {
 export function legFresh(q: LegQuote | undefined, now: number, staleMs: number): q is LegQuote {
   return !!q && q.ltp > 0 && now - seenAt(q) <= staleMs;
 }
-/** Live round-trip cost per share of buying this leg now and selling it later: spread + charges. */
 export function switchCost(q: LegQuote, lot: number, now: number, typicalHalfPct: number | null): number {
   const ltp = q.ltp;
   const spread = quoteFresh(q.quote, now) ? Math.max(0, q.quote!.ask - q.quote!.bid) : 2 * ltp * ((typicalHalfPct ?? CYCLE_TUNE.fallbackHalfSpreadPct) / 100);
   return spread + statutory(ltp * lot, ltp * lot) / lot;
 }
 
-/** Per-symbol v5 engine. Same surface as CycleEngine where the server, the cycle log and the replays read it. */
+/** Real-cost P&L of a multi-lot position (includes ₹20+GST per extra averaging buy order). */
+export function positionCostReal(avgEntryFill: number, exitFill: number, lots: number, lot: number, orderCount = lots): { costReal: number; pnlReal: number } {
+  const qty = Math.max(1, lots) * lot;
+  const base = statutory(avgEntryFill * qty, exitFill * qty);
+  const extra = Math.max(0, orderCount - 1) * EXTRA_ORDER_FEE;
+  const costReal = base + extra;
+  return { costReal, pnlReal: (exitFill - avgEntryFill) * qty - costReal };
+}
+
+/** Per-symbol v5 engine. Supports single-pair mode (stocks & legacy callers) and multi-strike mode (NIFTY ATM±4). */
 export class V5Engine {
   readonly symbol: string;
   readonly lot: number;
   readonly params: V5Params;
   readonly ruleVer = RULE_VER_V5;
+  /** Active cycle of the current ATM strike (or the single tracked pair in single-pair mode). */
   cyc: V5Cycle | null = null;
+  /** Active cycle per monitored strike (used when allPairs is passed to step). */
+  strikeCycles = new Map<number, V5Cycle>();
   open: CycleTrade | null = null;
   trades: CycleTrade[] = [];
-  /** Finished cycles' max gap % (read by the cycle log's "small" flag only; never by a v5 rule). */
   hist: number[] = [];
   profile: DayProfile = dayProfile(99);
-  stats: V5Stats = { cycles: 0, peaks: 0, entries: 0, exits: 0, costSkips: 0, windowSkips: 0, staleDefers: 0, heldBottom: 0, noExpansion: 0 };
-  /** False until the server has restored today's open row (no entry before that: no double buy after a restart). */
+  stats: V5Stats = { cycles: 0, peaks: 0, entries: 0, adds: 0, exits: 0, costSkips: 0, windowSkips: 0, staleDefers: 0, heldBottom: 0, noExpansion: 0, maxLossExits: 0 };
   entriesReady = true;
   private sides = new Map<string, number>();
   private noise = new Map<string, { n: number; last: number; seen: number }>();
   private halfSpread = new Map<string, number>();
-  /** Per pair: the sign of CE − PE and where it last changed (time, average price). */
   private zero = new Map<string, { sgn: number; t: number; mid: number }>();
   private volForce = new VolumeForceTracker();
   private lastT = -Infinity;
   private seq = 0;
+
   constructor(symbol: string, lot: number, params: Partial<V5Params> = {}) {
-    this.symbol = symbol; this.lot = lot; this.params = { ...V5_PARAMS, ...(V5_SYMBOL_PARAMS[symbol] ?? {}), ...params };
+    this.symbol = symbol;
+    this.lot = lot;
+    this.params = { ...V5_PARAMS, ...(V5_SYMBOL_PARAMS[symbol] ?? {}), ...params };
   }
+
   setProfile(p: DayProfile) { this.profile = p; }
-  /** A new trading day: no cycle, side or noise carries over (an open trade is closed by the 15:15 square-off before). */
-  newDay() { this.cyc = null; this.open = null; this.sides.clear(); this.noise.clear(); this.zero.clear(); this.volForce.resetDay(); this.lastT = -Infinity; }
+  newDay() {
+    this.cyc = null;
+    this.strikeCycles.clear();
+    this.open = null;
+    this.sides.clear();
+    this.noise.clear();
+    this.zero.clear();
+    this.volForce.resetDay();
+    this.lastT = -Infinity;
+  }
   seedHistory(pcts: number[]) { this.hist = pcts.filter((x) => Number.isFinite(x) && x > 0).slice(-CYCLE_TUNE.histMax); }
   typicalHalfPct(id: string): number | null { return this.halfSpread.get(id) ?? null; }
-  /** After a restart: today's open v5 paper trade becomes the held leg again (its row id is kept). */
+
+  /** After a restart: today's open v5 paper trade (including multi-lot adds) becomes the held position again. */
   restoreOpen(tr: CycleTrade) {
     if (this.open) return;
-    this.open = { ...tr, status: "open" };
+    const lots = Math.max(1, Math.floor(tr.lots ?? 1));
+    const adds = Array.isArray(tr.adds) ? tr.adds.map((a) => ({ ...a })) : [];
+    const orderCount = Math.max(lots, tr.orderCount ?? (1 + adds.length));
+    this.open = { ...tr, lots, orderCount, adds, status: "open" };
     this.trades.push(this.open);
   }
 
-  step(o: Obs, priceOf: (id: string) => LegQuote | undefined): CycleTrade[] {
-    if (!(o.t > this.lastT)) return []; // duplicate / out of order
+  /** Live gap snapshot for one monitored strike (for the live chart gap monitor and forming 2/3 badges). */
+  liveGapOf(strike: number, priceOf: (id: string) => LegQuote | undefined, now = this.lastT): LiveGapSnap | null {
+    const cy = this.strikeCycles.get(strike) ?? (this.cyc?.strike === strike ? this.cyc : null);
+    if (!cy) return null;
+    const ce = priceOf(cy.ceId), pe = priceOf(cy.peId);
+    const currentGap = ce && pe && ce.ltp > 0 && pe.ltp > 0 ? cy.side * (ce.ltp - pe.ltp) : cy.v5.lastGap;
+    const subPeaks = cy.v5.subPeaks ? cy.v5.subPeaks.map((sp) => ({ ...sp })) : [];
+    if (cy.p23Ts == null) {
+      return {
+        strike, ceId: cy.ceId, peId: cy.peId, topKind: cy.topKind,
+        currentGap: Math.max(0, currentGap), maxGap: cy.maxGap, tMax: cy.tMax,
+        topPeak: cy.shape.topPeak, botPeak: cy.shape.botPeak,
+        status: "forming", subIndex: 0, p23PeakTs: null, p23ConfTs: null, p23Gap: null, subPeaks, t: now,
+      };
+    }
+    const lastConf = cy.v5.lastConfGap ?? cy.p23Gap ?? cy.maxGap;
+    const subMax = cy.v5.subMaxGap ?? lastConf;
+    const formingSub = subMax > lastConf;
+    return {
+      strike, ceId: cy.ceId, peId: cy.peId, topKind: cy.topKind,
+      currentGap: Math.max(0, currentGap),
+      maxGap: formingSub ? subMax : cy.maxGap,
+      tMax: formingSub ? (cy.v5.subTMax ?? cy.tMax) : cy.p23PeakTs,
+      topPeak: formingSub ? (cy.v5.subTopPeak ?? cy.shape.topPeak) : cy.shape.p23Top,
+      botPeak: formingSub ? (cy.v5.subBotPeak ?? cy.shape.botPeak) : cy.shape.p23Bot,
+      status: formingSub ? "forming_sub" : "locked",
+      subIndex: subPeaks.length + (formingSub ? 1 : 0),
+      p23PeakTs: cy.p23PeakTs, p23ConfTs: cy.p23Ts, p23Gap: cy.p23Gap, subPeaks, t: now,
+    };
+  }
+
+  /** Step the engine by one second. Pass allPairs (NIFTY ATM±4) to monitor every strike live in parallel. */
+  step(o: Obs, priceOf: (id: string) => LegQuote | undefined, allPairs?: readonly StrikePair[]): CycleTrade[] {
+    if (!(o.t > this.lastT)) return [];
     this.lastT = o.t;
     const T = CYCLE_TUNE, P = this.params;
     const out: CycleTrade[] = [];
     for (const q of [o.ce, o.pe]) this.learn(q, o.t);
-    // square-off and the optional disaster stop
+
+    // 1. Square-off (15:15 / forced 15:29), disaster stopPct, and maxLossInr guard
     if (this.open) {
       const held = priceOf(this.open.securityId);
       if (o.minute >= T.flatMin) {
         if (legFresh(held, o.t, P.staleMs)) out.push(this.close(this.open, held, o.t, "flat 15:15", "flat"));
-        else if (o.minute >= FORCE_FLAT_MIN && (priceOf(this.open.securityId)?.ltp ?? 0) > 0) out.push(this.close(this.open, priceOf(this.open.securityId)!, o.t, "flat (forced at the last known price, quote stale)", "flat", true));
-      } else if (P.stopPct != null && legFresh(held, o.t, P.staleMs) && held.ltp <= this.open.entryLtp * (1 - P.stopPct / 100)) {
-        out.push(this.close(this.open, held, o.t, "disaster stop " + P.stopPct + "%", "stop"));
+        else if (o.minute >= FORCE_FLAT_MIN && (priceOf(this.open.securityId)?.ltp ?? 0) > 0) {
+          out.push(this.close(this.open, priceOf(this.open.securityId)!, o.t, "flat (forced at the last known price, quote stale)", "flat", true));
+        }
+      } else if (legFresh(held, o.t, P.staleMs)) {
+        if (P.maxLossInr != null && P.maxLossInr > 0) {
+          const lots = this.open.lots ?? 1;
+          const orders = this.open.orderCount ?? lots;
+          const sellFill = fillPrice(held.ltp, "sell", held.quote, o.t, this.typicalHalfPct(this.open.securityId));
+          const { pnlReal } = positionCostReal(this.open.entryFill, sellFill, lots, this.lot, orders);
+          if (pnlReal <= -P.maxLossInr) {
+            const active = this.strikeCycles.get(this.open.strike) ?? (this.cyc?.strike === this.open.strike ? this.cyc : null);
+            if (active) active.v5.maxLossHit = true;
+            this.stats.maxLossExits++;
+            out.push(this.close(this.open, held, o.t, `max loss ₹${P.maxLossInr} (${lots} lot${lots > 1 ? "s" : ""})`, "stop"));
+          }
+        }
+        if (this.open && P.stopPct != null && held.ltp <= this.open.entryLtp * (1 - P.stopPct / 100)) {
+          out.push(this.close(this.open, held, o.t, "disaster stop " + P.stopPct + "%", "stop"));
+        }
       }
     }
+
+    // 2. Multi-strike mode (NIFTY ATM±4): monitor every recorded strike independently
+    if (allPairs && allPairs.length > 0) {
+      for (const pair of allPairs) {
+        const ce = priceOf(pair.ceId), pe = priceOf(pair.peId);
+        if (ce) this.learn(ce, o.t);
+        if (pe) this.learn(pe, o.t);
+        const strikeOut = this.stepStrike(pair.strike, pair.ceId, pair.peId, ce, pe, o, priceOf);
+        if (strikeOut.length) out.push(...strikeOut);
+      }
+      // Keep this.cyc pointed at current ATM strike's cycle (or open position's strike if ATM has none yet)
+      this.cyc = (o.strike > 0 ? this.strikeCycles.get(o.strike) : undefined)
+        ?? (this.open ? this.strikeCycles.get(this.open.strike) : undefined)
+        ?? this.cyc;
+      return out;
+    }
+
+    // 3. Single-pair mode (stocks & legacy callers/tests)
     const atmKey = o.ce.id && o.pe.id ? keyOf(o.ce.id, o.pe.id) : "";
     const cy = this.cyc;
     if (cy) {
@@ -242,40 +370,17 @@ export class V5Engine {
         if (crossed) {
           this.finish(cy, o.t, cy.side * d);
           this.sides.set(cy.v5.pairKey, -cy.side);
-          if (cy.v5.pairKey === atmKey) this.begin(o, ce, pe);
+          if (cy.v5.pairKey === atmKey) this.cyc = this.begin(o, ce, pe, o.strike);
         } else {
-          const gap = cy.side * d;
-          cy.v5.lastGap = gap; cy.v5.lastT = o.t;
-          if (gap > cy.maxGap) {
-            if (cy.p23Ts == null) { cy.v5.dipRecovered = Math.max(cy.v5.dipRecovered ?? 0, cy.v5.dipNow ?? 0); cy.v5.dipNow = 0; cy.v5.pullSince = null; }
-            cy.maxGap = gap; cy.tMax = o.t; cy.midAtMax = (ce.ltp + pe.ltp) / 2;
-            cy.shape.topPeak = cy.side > 0 ? ce.ltp : pe.ltp; cy.shape.botPeak = cy.side > 0 ? pe.ltp : ce.ltp;
-          }
-          const vf = this.volForce.observe({ pairKey: cy.v5.pairKey, side: cy.side, ceId: cy.ceId, peId: cy.peId, ceVol: ce.volume, peVol: pe.volume, gap, maxGap: cy.maxGap, t: o.t });
-          if (cy.p23Ts == null) {
-            const theta = this.theta(cy.v5.pairKey, ce, pe, o.t);
-            const pull = cy.maxGap - gap;
-            cy.v5.dipNow = Math.max(cy.v5.dipNow ?? 0, pull);
-            // smart threshold: causal live volume-force multiplier (strictly 1.0 when volume is absent; bounded [0.80, 1.20] when live)
-            const need = Math.max(theta * vf.thetaMult, P.confRetrace * (cy.maxGap - cy.gap0), P.confSwing * (cy.v5.dipRecovered ?? 0));
-            cy.v5.theta = need;
-            if (pull >= need && o.t > cy.tMax) {
-              if (cy.maxGap - cy.gap0 >= theta) {
-                if (cy.v5.pullSince == null) cy.v5.pullSince = o.t;
-                if (o.t - cy.v5.pullSince >= P.confHoldSec * 1000) this.confirm(cy, o, gap, vf);
-              } else if (!cy.v5.noExpansion) { cy.v5.noExpansion = true; this.stats.noExpansion++; } // not a peak yet: the gap never widened
-            } else cy.v5.pullSince = null;
-          }
-          if (cy.v5.pending) out.push(...this.act(cy, o, priceOf));
+          out.push(...this.updateCycle(cy, ce, pe, o, priceOf));
         }
       } else if (cy.v5.pending) this.stats.staleDefers++;
-      // The ATM moved away from the cycle's pair: a real cross on the current ATM pair ends this cycle and starts the next.
       if (this.cyc === cy && atmKey && atmKey !== cy.v5.pairKey && legFresh(o.ce, o.t, P.staleMs) && legFresh(o.pe, o.t, P.staleMs)) {
         this.zeroObs(atmKey, o.ce.ltp, o.pe.ltp, o.t);
         this.noiseObs(atmKey, o.ce.ltp - o.pe.ltp, Math.max(seenAt(o.ce), seenAt(o.pe)));
         if (this.sideCross(atmKey, o.ce, o.pe, o.t)) {
           this.finish(cy, o.t, cy.v5.lastGap);
-          this.begin(o, o.ce, o.pe);
+          this.cyc = this.begin(o, o.ce, o.pe, o.strike);
         }
       }
       return out;
@@ -283,11 +388,154 @@ export class V5Engine {
     if (!atmKey || !legFresh(o.ce, o.t, P.staleMs) || !legFresh(o.pe, o.t, P.staleMs)) return out;
     this.zeroObs(atmKey, o.ce.ltp, o.pe.ltp, o.t);
     this.noiseObs(atmKey, o.ce.ltp - o.pe.ltp, Math.max(seenAt(o.ce), seenAt(o.pe)));
-    if (this.sideCross(atmKey, o.ce, o.pe, o.t)) this.begin(o, o.ce, o.pe);
+    if (this.sideCross(atmKey, o.ce, o.pe, o.t)) this.cyc = this.begin(o, o.ce, o.pe, o.strike);
     return out;
   }
 
-  /** Watches a pair's side; true on a real sign change (beyond the dead band) after a known side. */
+  /** Step one strike independently in multi-strike mode. */
+  private stepStrike(
+    strike: number, ceId: string, peId: string,
+    ce: LegQuote | undefined, pe: LegQuote | undefined,
+    o: Obs, priceOf: (id: string) => LegQuote | undefined,
+  ): CycleTrade[] {
+    const P = this.params;
+    const out: CycleTrade[] = [];
+    const cy = this.strikeCycles.get(strike) ?? null;
+    if (!legFresh(ce, o.t, P.staleMs) || !legFresh(pe, o.t, P.staleMs)) {
+      if (cy?.v5.pending) this.stats.staleDefers++;
+      return out;
+    }
+    const key = keyOf(ceId, peId);
+    const d = ce.ltp - pe.ltp;
+    this.zeroObs(key, ce.ltp, pe.ltp, o.t);
+    this.noiseObs(key, cy ? cy.side * d : d, Math.max(seenAt(ce), seenAt(pe)));
+    if (!cy) {
+      if (this.sideCross(key, ce, pe, o.t)) {
+        const next = this.begin(o, ce, pe, strike);
+        this.strikeCycles.set(strike, next);
+      }
+      return out;
+    }
+    const db = this.band(key, ce, pe, o.t);
+    const crossed = (cy.side > 0 && d <= -db) || (cy.side < 0 && d >= db);
+    if (crossed) {
+      this.finish(cy, o.t, cy.side * d);
+      this.sides.set(key, -cy.side);
+      const next = this.begin(o, ce, pe, strike);
+      this.strikeCycles.set(strike, next);
+      return out;
+    }
+    out.push(...this.updateCycle(cy, ce, pe, o, priceOf));
+    return out;
+  }
+
+  /** Update an active cycle on fresh CE/PE quotes: running max, 2/3 confirmation, 2.1/3.1 sub-peaks, and actions. */
+  private updateCycle(cy: V5Cycle, ce: LegQuote, pe: LegQuote, o: Obs, priceOf: (id: string) => LegQuote | undefined): CycleTrade[] {
+    const P = this.params, T = CYCLE_TUNE;
+    const out: CycleTrade[] = [];
+    const d = ce.ltp - pe.ltp;
+    const gap = cy.side * d;
+    cy.v5.lastGap = gap;
+    cy.v5.lastT = o.t;
+    if (gap > cy.maxGap) {
+      if (cy.p23Ts == null) {
+        cy.v5.dipRecovered = Math.max(cy.v5.dipRecovered ?? 0, cy.v5.dipNow ?? 0);
+        cy.v5.dipNow = 0;
+        cy.v5.pullSince = null;
+      }
+      cy.maxGap = gap; cy.tMax = o.t; cy.midAtMax = (ce.ltp + pe.ltp) / 2;
+      cy.shape.topPeak = cy.side > 0 ? ce.ltp : pe.ltp;
+      cy.shape.botPeak = cy.side > 0 ? pe.ltp : ce.ltp;
+    }
+    const vf = this.volForce.observe({
+      pairKey: cy.v5.pairKey, side: cy.side, ceId: cy.ceId, peId: cy.peId,
+      ceVol: ce.volume, peVol: pe.volume, gap, maxGap: cy.maxGap, t: o.t,
+    });
+    const theta = this.theta(cy.v5.pairKey, ce, pe, o.t);
+
+    if (cy.p23Ts == null) {
+      const pull = cy.maxGap - gap;
+      cy.v5.dipNow = Math.max(cy.v5.dipNow ?? 0, pull);
+      const need = Math.max(theta * vf.thetaMult, P.confRetrace * (cy.maxGap - cy.gap0), P.confSwing * (cy.v5.dipRecovered ?? 0));
+      cy.v5.theta = need;
+      if (pull >= need && o.t > cy.tMax) {
+        if (cy.maxGap - cy.gap0 >= theta) {
+          if (cy.v5.pullSince == null) cy.v5.pullSince = o.t;
+          if (o.t - cy.v5.pullSince >= P.confHoldSec * 1000) this.confirm(cy, o, gap, vf);
+        } else if (!cy.v5.noExpansion) {
+          cy.v5.noExpansion = true;
+          this.stats.noExpansion++;
+        }
+      } else cy.v5.pullSince = null;
+    } else {
+      // Track 2.1/3.1, 2.2/3.2 sub-peaks after the initial 2/3 has locked
+      const lastConf = cy.v5.lastConfGap ?? cy.p23Gap ?? cy.maxGap;
+      if (cy.v5.subMaxGap == null || cy.v5.subMaxGap < lastConf) {
+        cy.v5.subMaxGap = lastConf;
+        cy.v5.subTMax = o.t;
+      }
+      if (gap > cy.v5.subMaxGap) {
+        cy.v5.subMaxGap = gap;
+        cy.v5.subTMax = o.t;
+        cy.v5.subTopPeak = cy.side > 0 ? ce.ltp : pe.ltp;
+        cy.v5.subBotPeak = cy.side > 0 ? pe.ltp : ce.ltp;
+        cy.v5.subPullSince = null;
+      }
+      const newWiden = cy.v5.subMaxGap - lastConf;
+      const botQ = cy.topKind === "CE" ? pe : ce;
+      const cost = switchCost(botQ, this.lot, o.t, this.typicalHalfPct(botQ.id));
+      const minStep = Math.max(P.addStepMult * theta, cost);
+      const subPull = cy.v5.subMaxGap - gap;
+      const subNeed = Math.max(theta * vf.thetaMult, P.confRetrace * newWiden);
+      if (newWiden >= minStep && subPull >= subNeed && o.t > (cy.v5.subTMax ?? o.t)) {
+        if (cy.v5.subPullSince == null) cy.v5.subPullSince = o.t;
+        if (o.t - cy.v5.subPullSince >= P.confHoldSec * 1000) {
+          const list = cy.v5.subPeaks ?? (cy.v5.subPeaks = []);
+          const idx = list.length + 1;
+          const sp: SubPeak = {
+            index: idx,
+            label2: `2.${idx}`,
+            label3: `3.${idx}`,
+            peakTs: cy.v5.subTMax ?? o.t,
+            confTs: o.t,
+            gap: cy.v5.subMaxGap,
+            topPx: cy.v5.subTopPeak ?? (cy.side > 0 ? ce.ltp : pe.ltp),
+            botPx: cy.v5.subBotPeak ?? (cy.side > 0 ? pe.ltp : ce.ltp),
+            fillTs: null,
+            fillPx: null,
+            addDone: false,
+          };
+          list.push(sp);
+          cy.v5.lastConfGap = cy.v5.subMaxGap;
+          cy.v5.subPullSince = null;
+          // Averaging add (PAPER ONLY): same strike, same leg, under cap, not maxLossHit, inside entry window
+          const botKind: "CE" | "PE" = cy.topKind === "CE" ? "PE" : "CE";
+          const canEnter = o.minute >= T.firstEntryMin && o.minute < Math.min(this.profile.lastEntryMin, T.flatMin);
+          if (
+            P.maxLotsPerPos > 1 &&
+            this.entriesReady &&
+            canEnter &&
+            !cy.v5.maxLossHit &&
+            this.open &&
+            this.open.strike === cy.strike &&
+            this.open.kind === botKind &&
+            (this.open.lots ?? 1) < P.maxLotsPerPos &&
+            legFresh(botQ, o.t, P.staleMs)
+          ) {
+            const tr = this.addLot(this.open, sp, botQ, o.t);
+            sp.fillTs = o.t;
+            sp.fillPx = botQ.ltp;
+            sp.addDone = true;
+            out.push(tr);
+          }
+        }
+      } else cy.v5.subPullSince = null;
+    }
+
+    if (cy.v5.pending) out.push(...this.act(cy, o, priceOf));
+    return out;
+  }
+
   private sideCross(key: string, ceQ: LegQuote, peQ: LegQuote, now: number): boolean {
     const ce = ceQ.ltp, pe = peQ.ltp;
     const side = this.sides.get(key) ?? 0, d = ce - pe, db = this.band(key, ceQ, peQ, now);
@@ -296,8 +544,6 @@ export class V5Engine {
     return false;
   }
 
-  /** Live |Δgap| EWMA of a pair (today only), updated only when one of its legs brought new information (a tick or
-   *  quote newer than the last update), so a frozen feed never shrinks θ. x = CE − PE (or the gap; only |x| is used). */
   private noiseObs(key: string, x: number, seen: number) {
     const z = this.noise.get(key);
     const ax = Math.abs(x);
@@ -308,7 +554,7 @@ export class V5Engine {
     z.n = z.n === 0 ? dlt : z.n * (1 - NOISE_ALPHA) + dlt * NOISE_ALPHA;
     z.last = ax;
   }
-  /** Cross band of a pair now: max(dead band, sepK × max(gap noise, bid/ask noise)). sepK 0 = the plain dead band. */
+
   band(key: string, ce: LegQuote, pe: LegQuote, now: number): number {
     const db = deadBand(ce.ltp, pe.ltp), P = this.params;
     if (!(P.sepK > 0)) return db;
@@ -316,13 +562,14 @@ export class V5Engine {
     const ba = quoteFresh(ce.quote, now) && quoteFresh(pe.quote, now) ? ((ce.quote!.ask - ce.quote!.bid) + (pe.quote!.ask - pe.quote!.bid)) / 2 : 0;
     return Math.max(db, P.sepK * Math.max(n, ba));
   }
-  /** Remembers where CE − PE last changed sign on a pair (the point where the lines met). */
+
   private zeroObs(key: string, ce: number, pe: number, t: number) {
     const d = ce - pe, sgn = d > 0 ? 1 : d < 0 ? -1 : 0, z = this.zero.get(key);
     if (!z) { this.zero.set(key, { sgn, t, mid: (ce + pe) / 2 }); return; }
     if (sgn !== z.sgn && sgn !== 0) { z.t = t; z.mid = (ce + pe) / 2; z.sgn = sgn; }
     else if (sgn === 0) { z.t = t; z.mid = (ce + pe) / 2; }
   }
+
   private theta(key: string, ce: LegQuote, pe: LegQuote, now: number): number {
     const P = this.params;
     const n = this.noise.get(key)?.n ?? 0;
@@ -330,14 +577,12 @@ export class V5Engine {
     return Math.max(P.k * Math.max(n, ba), P.floorTicks * P.tick);
   }
 
-  /** Point 1 on the pair of (ce, pe). */
-  private begin(o: Obs, ce: LegQuote, pe: LegQuote) {
+  private begin(o: Obs, ce: LegQuote, pe: LegQuote, strike: number): V5Cycle {
     const d = ce.ltp - pe.ltp, topIsCe = d > 0, mid = (ce.ltp + pe.ltp) / 2;
     const key = keyOf(ce.id, pe.id);
     this.sides.set(key, topIsCe ? 1 : -1);
     const z = this.zero.get(key);
     const crossTs = z && z.t <= o.t ? z.t : o.t, crossPx = z && z.t <= o.t ? z.mid : mid;
-    const strike = key === keyOf(o.ce.id, o.pe.id) ? o.strike : (this.cyc?.strike ?? o.strike);
     const cy: V5Cycle = {
       t0: o.t, k0: o.t, strike, ceId: ce.id, peId: pe.id,
       topId: topIsCe ? ce.id : pe.id, botId: topIsCe ? pe.id : ce.id, topKind: topIsCe ? "CE" : "PE", side: topIsCe ? 1 : -1,
@@ -350,16 +595,19 @@ export class V5Engine {
         ceAngleDeg: null, peAngleDeg: null, openAngleDeg: null, p23Top: null, p23Bot: null, crossTs, crossPx,
         volForce: null, bounceWeight: null, predBouncePx: null, volLabel: null,
       },
-      v5: { pairKey: key, theta: null, noise: this.noise.get(key)?.n ?? 0, confGap: null, entry: null, exit: null, pending: false, lastGap: Math.abs(d), lastT: o.t },
+      v5: {
+        pairKey: key, theta: null, noise: this.noise.get(key)?.n ?? 0, confGap: null,
+        entry: null, exit: null, pending: false, lastGap: Math.abs(d), lastT: o.t, subPeaks: [],
+      },
     };
-    this.cyc = cy;
     this.volForce.startCycle(key, cy.side, cy.gap0, o.t);
     this.stats.cycles++;
+    return cy;
   }
 
-  /** The max expansion of this cycle is confirmed: freeze the shape and queue the action set. */
   private confirm(cy: V5Cycle, o: Obs, gap: number, vf?: VolumeForceSnap) {
     cy.p23Ts = o.t; cy.p23PeakTs = cy.tMax; cy.p23Gap = cy.maxGap; cy.v5.confGap = gap; cy.v5.pending = true;
+    cy.v5.lastConfGap = cy.maxGap; cy.v5.subMaxGap = cy.maxGap; cy.v5.subTMax = o.t;
     this.stats.peaks++;
     const s = cy.shape, sec = (cy.tMax - cy.t0) / 1000;
     s.tPeakSec = sec;
@@ -371,7 +619,6 @@ export class V5Engine {
       s.gapRate = (cy.maxGap - cy.gap0) / sec;
       s.riseAngleDeg = deg((100 * 60 * s.gapRate) / s.mid0);
     }
-    // Opening angle (NIFTY ₹30 = 1 min, stocks ₹1 = 1 min), from where the lines met to the peak: known at this tick, never changes afterwards.
     const topPk = s.topPeak ?? s.top0, botPk = s.botPeak ?? s.bot0;
     s.p23Top = topPk; s.p23Bot = botPk;
     const oa = openingAngles(s.crossPx, s.crossTs, cy.tMax, cy.topKind === "CE" ? topPk : botPk, cy.topKind === "CE" ? botPk : topPk, angleScaleOf(this.symbol));
@@ -384,26 +631,38 @@ export class V5Engine {
     }
   }
 
-  /** Point 2 exit of the held leg and the point 3 entry, as far as the quotes allow now. */
   private act(cy: V5Cycle, o: Obs, priceOf: (id: string) => LegQuote | undefined): CycleTrade[] {
     const P = this.params, T = CYCLE_TUNE;
     const out: CycleTrade[] = [];
     if (this.open) {
+      if (P.strikeLocked && this.open.strike !== cy.strike) {
+        // Open position belongs to another strike: do not exit it on this strike's cycle, and do not open overlapping positions.
+        cy.v5.pending = false;
+        return out;
+      }
       if (this.open.kind !== cy.topKind) {
-        // After an ATM change the held kind can be the new cycle's bottom kind: keep holding it.
         if (!cy.skipped) { cy.skipped = "holding " + this.open.kind + " (it is this cycle's bottom kind)"; this.stats.heldBottom++; }
         cy.v5.pending = false;
         return out;
       }
       const held = priceOf(this.open.securityId);
       if (!legFresh(held, o.t, P.staleMs)) { this.stats.staleDefers++; return out; }
-      const tr = this.open;
-      out.push(this.close(tr, held, o.t, "point 2: max expansion of cycle " + clockOf(cy.t0) + " (gap " + cy.maxGap.toFixed(2) + ")", "2"));
-      cy.v5.exit = { tradeId: tr.id, ts: o.t, kind: tr.kind, ltp: tr.exitLtp!, fill: tr.exitFill!, pnlReal: tr.pnlReal!, pnlApp: tr.pnlApp! };
+      const closed = this.close(this.open, held, o.t, "point 2: max expansion of cycle " + clockOf(cy.t0) + " (gap " + cy.maxGap.toFixed(2) + ")", "2");
+      cy.v5.exit = { tradeId: closed.id, ts: o.t, kind: closed.kind, strike: closed.strike, ltp: closed.exitLtp!, fill: closed.exitFill!, pnlReal: closed.pnlReal!, pnlApp: closed.pnlApp! };
+      out.push(closed);
     }
-    // point 3 entry
+    // New entry: only on current ATM strike when strikeLocked, and never on a cycle that already hit maxLoss
+    if (P.strikeLocked && o.strike > 0 && cy.strike !== o.strike) {
+      cy.v5.pending = false;
+      return out;
+    }
+    if (cy.v5.maxLossHit) {
+      cy.v5.pending = false;
+      if (!cy.skipped) cy.skipped = "max-loss hit on this cycle";
+      return out;
+    }
     const canEnter = o.minute >= T.firstEntryMin && o.minute < Math.min(this.profile.lastEntryMin, T.flatMin);
-    if (!canEnter) { cy.v5.pending = false; if (!cy.skipped) { cy.skipped = "outside entry window"; this.stats.windowSkips++; } return out; }
+    if (!canEnter) { cy.v5.pending = false; if (!cy.skipped) cy.skipped = "outside entry window"; this.stats.windowSkips++; return out; }
     if (!this.entriesReady) { cy.v5.pending = false; if (!cy.skipped) cy.skipped = "waiting for the restart restore"; return out; }
     const bot = priceOf(cy.botId);
     if (!legFresh(bot, o.t, P.staleMs)) { this.stats.staleDefers++; return out; }
@@ -431,7 +690,7 @@ export class V5Engine {
     const pct = cy.midAtMax > 0 ? (100 * cy.maxGap) / cy.midAtMax : 0;
     if (pct > 0) { this.hist.push(pct); if (this.hist.length > CYCLE_TUNE.histMax) this.hist.shift(); }
     this.volForce.endCycle();
-    this.cyc = null;
+    if (this.cyc === cy) this.cyc = null;
   }
 
   private learn(q: LegQuote, now: number) {
@@ -441,11 +700,13 @@ export class V5Engine {
     const prev = this.halfSpread.get(q.id);
     this.halfSpread.set(q.id, prev == null ? half : prev * 0.95 + half * 0.05);
   }
+
   private openTrade(cy: V5Cycle, kind: "CE" | "PE", q: LegQuote, t: number, reason: string): CycleTrade {
     const id = cy.botId;
     const tr: CycleTrade = {
       id: STRATEGY_ID + "|" + this.symbol + "|" + t + "|B|" + ++this.seq,
       strategy: STRATEGY_ID, ruleVer: RULE_VER_V5, symbol: this.symbol, leg: "B", kind, securityId: id, strike: cy.strike, lot: this.lot,
+      lots: 1, orderCount: 1, adds: [],
       circleTs: cy.t0, entryTs: t, entryLtp: q.ltp, entryFill: fillPrice(q.ltp, "buy", q.quote, t, this.typicalHalfPct(id)), entryPoint: "3",
       fillEst: !quoteFresh(q.quote, t), status: "open", reason, dte: this.profile.dte, dayType: this.profile.dayType,
     };
@@ -454,13 +715,36 @@ export class V5Engine {
     this.stats.entries++;
     return tr;
   }
-  /** Close a trade (also used by replays at the data's end). */
+
+  /** Add 1 paper lot to the open position at a confirmed 3.1/3.2 sub-peak, averaging the price. */
+  private addLot(tr: CycleTrade, sp: SubPeak, q: LegQuote, t: number): CycleTrade {
+    const prevLots = Math.max(1, tr.lots ?? 1);
+    const fill = fillPrice(q.ltp, "buy", q.quote, t, this.typicalHalfPct(tr.securityId));
+    if (!quoteFresh(q.quote, t)) tr.fillEst = true;
+    tr.entryLtp = (tr.entryLtp * prevLots + q.ltp) / (prevLots + 1);
+    tr.entryFill = (tr.entryFill * prevLots + fill) / (prevLots + 1);
+    tr.lots = prevLots + 1;
+    tr.orderCount = (tr.orderCount ?? prevLots) + 1;
+    const add: TradeAdd = { index: sp.index, label: sp.label3, ts: t, ltp: q.ltp, fill, peakTs: sp.peakTs, peakPx: sp.botPx, gap: sp.gap };
+    tr.adds = [...(tr.adds ?? []), add];
+    tr.reason = `${tr.reason}; +${sp.label3} @ ${q.ltp.toFixed(2)} (avg ${tr.entryLtp.toFixed(2)}, ${tr.lots} lots)`;
+    this.stats.adds++;
+    return tr;
+  }
+
+  /** Close ALL lots of a trade (also used by replays at the data's end). */
   close(tr: CycleTrade, q: LegQuote, t: number, why: string, point: ExitPoint, est = false): CycleTrade {
-    tr.exitTs = t; tr.exitLtp = q.ltp; tr.exitFill = fillPrice(q.ltp, "sell", q.quote, t, this.typicalHalfPct(tr.securityId)); tr.exitWhy = why; tr.exitPoint = point; tr.status = "closed";
+    const lots = Math.max(1, tr.lots ?? 1);
+    const orders = Math.max(lots, tr.orderCount ?? lots);
+    const qty = lots * tr.lot;
+    tr.exitTs = t; tr.exitLtp = q.ltp;
+    tr.exitFill = fillPrice(q.ltp, "sell", q.quote, t, this.typicalHalfPct(tr.securityId));
+    tr.exitWhy = why; tr.exitPoint = point; tr.status = "closed";
     if (est || !quoteFresh(q.quote, t)) tr.fillEst = true;
-    tr.pnlApp = (tr.exitLtp - tr.entryLtp) * tr.lot - APP_BROKERAGE;
-    tr.costReal = statutory(tr.entryFill * tr.lot, tr.exitFill * tr.lot);
-    tr.pnlReal = (tr.exitFill - tr.entryFill) * tr.lot - tr.costReal;
+    tr.pnlApp = (tr.exitLtp - tr.entryLtp) * qty - APP_BROKERAGE * lots;
+    const { costReal, pnlReal } = positionCostReal(tr.entryFill, tr.exitFill, lots, tr.lot, orders);
+    tr.costReal = costReal;
+    tr.pnlReal = pnlReal;
     if (this.open === tr) this.open = null;
     this.stats.exits++;
     return tr;

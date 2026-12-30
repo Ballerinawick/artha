@@ -197,6 +197,11 @@ alter table cycle_log add column if not exists vol_force double precision;
 alter table cycle_log add column if not exists bounce_weight double precision;
 alter table cycle_log add column if not exists pred_bounce_px double precision;
 alter table cycle_log add column if not exists vol_label text;
+-- strike of the exited trade on point 2 (prevents cross-strike label confusion) and 2.1/3.1 sub-peaks JSON
+alter table cycle_log add column if not exists exit2_strike double precision;
+alter table cycle_log add column if not exists sub_peaks_json text;
+-- averaging adds JSON on multi-lot paper trades (nifty_trade)
+alter table nifty_trade add column if not exists adds_json text;
 `;
 
 let ready: Promise<void> | null = null;

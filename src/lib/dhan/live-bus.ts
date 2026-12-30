@@ -4,6 +4,7 @@
  * Kept on globalThis so the watcher and the route share one bus even if a dev server loads a module twice.
  * READ ONLY for the strategy: nothing here can place an order or change a trade.
  */
+import type { LiveGapSnap } from "./cycle-v5.ts";
 export type LivePx = { id: string; kind: string; strike: number; ltp: number; bid: number | null; ask: number | null; vol?: number | null; t: number };
 /** The CE/PE pair the paper strategy watches for a symbol (NIFTY: the weekly parity ATM), and its option expiry. */
 export type LivePair = { strike: number; ceId: string; peId: string; expiry: string; t: number };
@@ -12,12 +13,13 @@ export type LiveEvent = { symbol: string; type: "trade" | "cycle"; t: number };
 type Bus = {
   px: Map<string, Map<string, LivePx>>;
   pair: Map<string, LivePair>;
+  gaps: Map<string, Map<number, LiveGapSnap>>;
   listeners: Set<(e: LiveEvent) => void>;
   version: Map<string, number>;
 };
 const ref = globalThis as typeof globalThis & { __arthaLiveBus?: Bus };
 function bus(): Bus {
-  return (ref.__arthaLiveBus ??= { px: new Map(), pair: new Map(), listeners: new Set(), version: new Map() });
+  return (ref.__arthaLiveBus ??= { px: new Map(), pair: new Map(), gaps: new Map(), listeners: new Set(), version: new Map() });
 }
 
 /** One tick (called by the watcher for every option/future tick of a desk leg). Never throws. */
@@ -32,6 +34,16 @@ export function livePair(symbol: string, pair: LivePair | null): void {
   const b = bus();
   if (pair) b.pair.set(symbol, pair); else b.pair.delete(symbol);
 }
+export function liveGap(symbol: string, strike: number, snap: LiveGapSnap | null): void {
+  const b = bus();
+  let m = b.gaps.get(symbol);
+  if (!m) { m = new Map(); b.gaps.set(symbol, m); }
+  if (snap) m.set(strike, snap); else m.delete(strike);
+}
+export function liveGapsOf(symbol: string): LiveGapSnap[] {
+  const m = bus().gaps.get(symbol);
+  return m ? [...m.values()].sort((a, b) => a.strike - b.strike) : [];
+}
 /** A paper trade or cycle of this symbol changed: clients reload the marks. */
 export function liveEvent(symbol: string, type: LiveEvent["type"], t = Date.now()): void {
   for (const fn of bus().listeners) { try { fn({ symbol, type, t }); } catch { /* a dead client */ } }
@@ -45,7 +57,7 @@ export function liveListeners(): number { return bus().listeners.size; }
 export function liveVersion(symbol: string): number { return bus().version.get(symbol) ?? 0; }
 
 /** The snapshot one SSE message carries: the strategy's pair and only its CE and PE prices. Null with no pair or no price. */
-export function liveSnapshot(symbol: string, now = Date.now(), wantedStrike?: number | null): { symbol: string; t: number; strike: number; atmStrike: number; expiry: string; ce: LivePx | null; pe: LivePx | null } | null {
+export function liveSnapshot(symbol: string, now = Date.now(), wantedStrike?: number | null): { symbol: string; t: number; strike: number; atmStrike: number; expiry: string; ce: LivePx | null; pe: LivePx | null; gap?: LiveGapSnap | null } | null {
   const b = bus();
   const p = b.pair.get(symbol);
   const m = b.px.get(symbol);
@@ -57,11 +69,11 @@ export function liveSnapshot(symbol: string, now = Date.now(), wantedStrike?: nu
       if (px.kind === "CE") ce = px;
       else if (px.kind === "PE") pe = px;
     }
-    if (ce || pe) return { symbol, t: now, strike: wantedStrike, atmStrike: p.strike, expiry: p.expiry, ce, pe };
+    if (ce || pe) return { symbol, t: now, strike: wantedStrike, atmStrike: p.strike, expiry: p.expiry, ce, pe, gap: b.gaps.get(symbol)?.get(wantedStrike) ?? null };
   }
   const ce = m.get(p.ceId) ?? null, pe = m.get(p.peId) ?? null;
   if (!ce && !pe) return null;
-  return { symbol, t: now, strike: p.strike, atmStrike: p.strike, expiry: p.expiry, ce, pe };
+  return { symbol, t: now, strike: p.strike, atmStrike: p.strike, expiry: p.expiry, ce, pe, gap: b.gaps.get(symbol)?.get(p.strike) ?? null };
 }
 
 /** Client side: throttle for the SSE stream in ms (phones: never faster than 250 ms, never slower than 2 s). */

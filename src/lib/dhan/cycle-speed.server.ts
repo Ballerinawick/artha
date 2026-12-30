@@ -11,8 +11,8 @@ import { istDateKey } from "@/lib/market/hours";
 import { cycleLogObserve } from "./cycle-log.server";
 import { readScripWhere } from "./nifty";
 import { CycleEngine, CYCLE_TUNE, median, RULE_VER, dayProfile, holidaysFrom, niftyChainFromRows, parityStrike, tradingDaysLeft, STRATEGY_ID, type ChainRow, type CycleTrade, type LegQuote, type Quote } from "./cycle-speed";
-import { V5Engine, RULE_VER_V5 } from "./cycle-v5";
-import { liveEvent, livePair } from "./live-bus";
+import { V5Engine, RULE_VER_V5, v5EnvParams, type StrikePair } from "./cycle-v5";
+import { liveEvent, liveGap, livePair } from "./live-bus";
 
 export type CycleLeg = { kind: string; strike: number; ltp: number };
 export type CycleRun = {
@@ -123,7 +123,7 @@ export function cycleSpeedStep(runs: readonly CycleRun[], now = Date.now()): voi
       let eng = engines.get(run.symbol);
       const rule = cycleRule();
       if (!eng || eng.lot !== run.lot || (rule === "v5") !== (eng instanceof V5Engine)) {
-        eng = rule === "v5" ? new V5Engine(run.symbol, run.lot) : new CycleEngine(run.symbol, run.lot);
+        eng = rule === "v5" ? new V5Engine(run.symbol, run.lot, v5EnvParams(run.symbol)) : new CycleEngine(run.symbol, run.lot);
         engines.set(run.symbol, eng);
         if (eng instanceof V5Engine) {
           eng.entriesReady = restore === "done";
@@ -149,10 +149,18 @@ export function cycleSpeedStep(runs: readonly CycleRun[], now = Date.now()): voi
         return leg ? { id, ltp: leg.ltp, quote: quotes.get(id), t: seen.get(id), volume: volumes.get(id) } : undefined;
       };
       const future = run.legs.get(run.futureId)?.ltp ?? 0;
+      const allPairs: StrikePair[] | undefined = run.symbol === "NIFTY" && eng instanceof V5Engine ? allPairsOf(run) : undefined;
       const ce = pair ? priceOf(pair.ce) : undefined, pe = pair ? priceOf(pair.pe) : undefined;
-      const changed = ce && pe && pair
-        ? eng.step({ t: now, minute: istMinute(now), ce, pe, strike: pair.strike, future }, priceOf)
-        : eng.step({ t: now, minute: istMinute(now), ce: { id: "", ltp: 0 }, pe: { id: "", ltp: 0 }, strike: 0, future }, priceOf);
+      const obs = ce && pe && pair
+        ? { t: now, minute: istMinute(now), ce, pe, strike: pair.strike, future }
+        : { t: now, minute: istMinute(now), ce: { id: "", ltp: 0 }, pe: { id: "", ltp: 0 }, strike: 0, future };
+      const changed = eng instanceof V5Engine ? eng.step(obs, priceOf, allPairs) : eng.step(obs, priceOf);
+      if (eng instanceof V5Engine) {
+        const strikesToPub = allPairs ? allPairs.map((p) => p.strike) : (pair ? [pair.strike] : []);
+        for (const k of strikesToPub) {
+          try { liveGap(run.symbol, k, eng.liveGapOf(k, priceOf, now)); } catch { /* chart only */ }
+        }
+      }
       // Cycle log (data only, never changes a rule): its own failure must not touch the strategy.
       try { cycleLogObserve(eng, { t: now, minute: istMinute(now), ce: ce ?? { id: "", ltp: 0 }, pe: pe ?? { id: "", ltp: 0 }, strike: pair?.strike ?? 0, future }, priceOf, { day, expiry: run.expiry }); } catch { /* logging only */ }
       if (changed.length) { try { liveEvent(run.symbol, "trade", now); } catch { /* chart only */ } }
@@ -180,7 +188,8 @@ export function rowsOf(items: { trade: CycleTrade; expiry: string; day: string }
   return items.map(({ trade: t, expiry, day }) => ({
     id: t.id, day, expiry, security_id: t.securityId, kind: t.kind, strike: t.strike,
     entry_ts: t.entryTs, exit_ts: t.exitTs ?? null, entry: t.entryLtp, exit: t.exitLtp ?? null,
-    status: t.status, reason: t.reason, exit_why: t.exitWhy ?? null, lots: 1, lot: t.lot,
+    status: t.status, reason: t.reason, exit_why: t.exitWhy ?? null, lots: Math.max(1, t.lots ?? 1), lot: t.lot,
+    adds_json: t.adds && t.adds.length > 0 ? JSON.stringify(t.adds) : null,
     pnl: t.pnlApp ?? null, symbol: t.symbol, circle_ts: t.circleTs,
     strategy: STRATEGY_ID, leg: t.leg, entry_fill: t.entryFill, exit_fill: t.exitFill ?? null,
     pnl_real: t.pnlReal ?? null, cost_real: t.costReal ?? null,
@@ -209,20 +218,21 @@ async function flush(): Promise<void> {
     await niftyQuery(
       `insert into nifty_trade
          (id, day, expiry, security_id, kind, strike, entry_ts, exit_ts, entry, exit, status, reason, exit_why, lots, lot, pnl,
-          symbol, circle_ts, strategy, leg, entry_fill, exit_fill, pnl_real, cost_real, dte, day_type, rule_ver, entry_point, exit_point)
+          symbol, circle_ts, strategy, leg, entry_fill, exit_fill, pnl_real, cost_real, dte, day_type, rule_ver, entry_point, exit_point, adds_json)
        select * from unnest(
          $1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::float8[], $7::bigint[], $8::bigint[],
          $9::float8[], $10::float8[], $11::text[], $12::text[], $13::text[], $14::int[], $15::int[], $16::float8[],
-         $17::text[], $18::bigint[], $19::text[], $20::text[], $21::float8[], $22::float8[], $23::float8[], $24::float8[], $25::int[], $26::text[], $27::text[], $28::text[], $29::text[]
+         $17::text[], $18::bigint[], $19::text[], $20::text[], $21::float8[], $22::float8[], $23::float8[], $24::float8[], $25::int[], $26::text[], $27::text[], $28::text[], $29::text[], $30::text[]
        )
        on conflict (id) do update set
+         entry = excluded.entry, entry_fill = excluded.entry_fill, lots = excluded.lots, reason = excluded.reason, adds_json = excluded.adds_json,
          exit_ts = excluded.exit_ts, exit = excluded.exit, status = excluded.status, exit_why = excluded.exit_why,
          pnl = excluded.pnl, exit_fill = excluded.exit_fill, pnl_real = excluded.pnl_real, cost_real = excluded.cost_real, exit_point = excluded.exit_point,
          updated_at = now()
        where nifty_trade.strategy = 'cycle-speed'`,
       [col("id"), col("day"), col("expiry"), col("security_id"), col("kind"), col("strike"), col("entry_ts"), col("exit_ts"),
        col("entry"), col("exit"), col("status"), col("reason"), col("exit_why"), col("lots"), col("lot"), col("pnl"),
-       col("symbol"), col("circle_ts"), col("strategy"), col("leg"), col("entry_fill"), col("exit_fill"), col("pnl_real"), col("cost_real"), col("dte"), col("day_type"), col("rule_ver"), col("entry_point"), col("exit_point")],
+       col("symbol"), col("circle_ts"), col("strategy"), col("leg"), col("entry_fill"), col("exit_fill"), col("pnl_real"), col("cost_real"), col("dte"), col("day_type"), col("rule_ver"), col("entry_point"), col("exit_point"), col("adds_json")],
     );
   } catch (err) {
     // Keep the newest state for the next try (a newer change for the same id wins).
@@ -243,18 +253,24 @@ function startRestore(day: string, runs: readonly CycleRun[]): void {
   restore = "running";
   restoreAt = Date.now();
   restoreTries += 1;
-  void niftyQuery<{ id: string; symbol: string; security_id: string; kind: string; strike: number; lot: number; entry_ts: number; entry: number; entry_fill: number | null; circle_ts: number | null; reason: string; dte: number | null; day_type: string | null; leg: string | null; expiry: string }>(
-    `select id, symbol, security_id, kind, strike, lot, entry_ts::float8 as entry_ts, entry, entry_fill, circle_ts::float8 as circle_ts, reason, dte, day_type, leg, expiry
+  void niftyQuery<{ id: string; symbol: string; security_id: string; kind: string; strike: number; lots: number | null; lot: number; entry_ts: number; entry: number; entry_fill: number | null; circle_ts: number | null; reason: string; dte: number | null; day_type: string | null; leg: string | null; expiry: string; adds_json: string | null }>(
+    `select id, symbol, security_id, kind, strike, lots, lot, entry_ts::float8 as entry_ts, entry, entry_fill, circle_ts::float8 as circle_ts, reason, dte, day_type, leg, expiry, adds_json
        from nifty_trade where strategy = $1 and status = 'open' and day = $2 and rule_ver = $3 order by entry_ts`,
     [STRATEGY_ID, day, RULE_VER_V5],
   )
     .then((rows) => {
-      restoreRows = rows.map((r) => ({
-        id: r.id, strategy: STRATEGY_ID, ruleVer: RULE_VER_V5, symbol: r.symbol, leg: r.leg === "A" ? "A" : "B", kind: r.kind === "PE" ? "PE" : "CE",
-        securityId: String(r.security_id), strike: Number(r.strike), lot: Number(r.lot), circleTs: Number(r.circle_ts ?? r.entry_ts), entryTs: Number(r.entry_ts),
-        entryLtp: Number(r.entry), entryFill: Number(r.entry_fill ?? r.entry), entryPoint: "3", fillEst: r.entry_fill == null, status: "open", reason: r.reason,
-        dte: r.dte ?? undefined, dayType: (r.day_type ?? undefined) as CycleTrade["dayType"],
-      }));
+      restoreRows = rows.map((r) => {
+        let adds: CycleTrade["adds"] = [];
+        if (r.adds_json) { try { adds = JSON.parse(r.adds_json); } catch { adds = []; } }
+        const lots = Math.max(1, Number(r.lots ?? 1));
+        return {
+          id: r.id, strategy: STRATEGY_ID, ruleVer: RULE_VER_V5, symbol: r.symbol, leg: r.leg === "A" ? "A" : "B", kind: r.kind === "PE" ? "PE" : "CE",
+          securityId: String(r.security_id), strike: Number(r.strike), lots, orderCount: Math.max(lots, 1 + (adds?.length ?? 0)), adds,
+          lot: Number(r.lot), circleTs: Number(r.circle_ts ?? r.entry_ts), entryTs: Number(r.entry_ts),
+          entryLtp: Number(r.entry), entryFill: Number(r.entry_fill ?? r.entry), entryPoint: "3", fillEst: r.entry_fill == null, status: "open", reason: r.reason,
+          dte: r.dte ?? undefined, dayType: (r.day_type ?? undefined) as CycleTrade["dayType"],
+        };
+      });
       restore = "done";
       for (const run of runs) {
         const eng = engines.get(run.symbol);
@@ -293,4 +309,33 @@ export async function loadNiftyWeeklyChain(expiry: string): Promise<ChainRow[]> 
     rows.push((name) => col[header.indexOf(name)] ?? "");
   });
   return niftyChainFromRows(rows, expiry);
+}
+
+function allPairsOf(run: CycleRun): StrikePair[] {
+  const byStrike = new Map<number, { ce?: string; pe?: string }>();
+  for (const [id, leg] of run.legs) {
+    if (leg.kind !== "CE" && leg.kind !== "PE") continue;
+    const row = byStrike.get(leg.strike) ?? {};
+    if (leg.kind === "CE") row.ce = id; else row.pe = id;
+    byStrike.set(leg.strike, row);
+  }
+  const out: StrikePair[] = [];
+  for (const [strike, r] of byStrike) {
+    if (r.ce && r.pe) out.push({ strike, ceId: r.ce, peId: r.pe });
+  }
+  return out.sort((a, b) => a.strike - b.strike);
+}
+
+/** Read-only live snapshot of the NIFTY paper engine's open position and config (used by /nifty). */
+export function liveNiftyOpenSnapshot(): { open: CycleTrade | null; maxLotsPerPos: number; maxLossInr: number | null } {
+  const eng = engines.get("NIFTY");
+  if (eng instanceof V5Engine) {
+    return {
+      open: eng.open ? { ...eng.open, adds: eng.open.adds ? [...eng.open.adds] : [] } : null,
+      maxLotsPerPos: eng.params.maxLotsPerPos,
+      maxLossInr: eng.params.maxLossInr,
+    };
+  }
+  const def = new V5Engine("NIFTY", 65, v5EnvParams("NIFTY"));
+  return { open: null, maxLotsPerPos: def.params.maxLotsPerPos, maxLossInr: def.params.maxLossInr };
 }
