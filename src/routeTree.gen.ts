@@ -12,6 +12,7 @@ import { Route as rootRouteImport } from './routes/__root'
 import { Route as IndexRouteImport } from './routes/index'
 import { Route as CirclesRouteImport } from './routes/circles'
 import { Route as CyclesRouteImport } from './routes/cycles'
+import { Route as NiftyRouteImport } from './routes/nifty'
 import { Route as PositionsRouteImport } from './routes/positions'
 import { Route as SettingsRouteImport } from './routes/settings'
 import { Route as V5RouteImport } from './routes/v5'
@@ -30,6 +31,11 @@ const CirclesRoute = CirclesRouteImport.update({
 const CyclesRoute = CyclesRouteImport.update({
   id: '/cycles',
   path: '/cycles',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const NiftyRoute = NiftyRouteImport.update({
+  id: '/nifty',
+  path: '/nifty',
   getParentRoute: () => rootRouteImport,
 } as any)
 const PositionsRoute = PositionsRouteImport.update({
@@ -57,6 +63,7 @@ export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
   '/circles': typeof CirclesRoute
   '/cycles': typeof CyclesRoute
+  '/nifty': typeof NiftyRoute
   '/positions': typeof PositionsRoute
   '/settings': typeof SettingsRoute
   '/v5': typeof V5Route
@@ -66,6 +73,7 @@ export interface FileRoutesByTo {
   '/': typeof IndexRoute
   '/circles': typeof CirclesRoute
   '/cycles': typeof CyclesRoute
+  '/nifty': typeof NiftyRoute
   '/positions': typeof PositionsRoute
   '/settings': typeof SettingsRoute
   '/v5': typeof V5Route
@@ -76,6 +84,7 @@ export interface FileRoutesById {
   '/': typeof IndexRoute
   '/circles': typeof CirclesRoute
   '/cycles': typeof CyclesRoute
+  '/nifty': typeof NiftyRoute
   '/positions': typeof PositionsRoute
   '/settings': typeof SettingsRoute
   '/v5': typeof V5Route
@@ -87,6 +96,7 @@ export interface FileRouteTypes {
     | '/'
     | '/circles'
     | '/cycles'
+    | '/nifty'
     | '/positions'
     | '/settings'
     | '/v5'
@@ -96,6 +106,7 @@ export interface FileRouteTypes {
     | '/'
     | '/circles'
     | '/cycles'
+    | '/nifty'
     | '/positions'
     | '/settings'
     | '/v5'
@@ -105,6 +116,7 @@ export interface FileRouteTypes {
     | '/'
     | '/circles'
     | '/cycles'
+    | '/nifty'
     | '/positions'
     | '/settings'
     | '/v5'
@@ -115,6 +127,7 @@ export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
   CirclesRoute: typeof CirclesRoute
   CyclesRoute: typeof CyclesRoute
+  NiftyRoute: typeof NiftyRoute
   PositionsRoute: typeof PositionsRoute
   SettingsRoute: typeof SettingsRoute
   V5Route: typeof V5Route
@@ -142,6 +155,13 @@ declare module '@tanstack/react-router' {
       path: '/cycles'
       fullPath: '/cycles'
       preLoaderRoute: typeof CyclesRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/nifty': {
+      id: '/nifty'
+      path: '/nifty'
+      fullPath: '/nifty'
+      preLoaderRoute: typeof NiftyRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/positions': {
@@ -179,6 +199,7 @@ const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
   CirclesRoute: CirclesRoute,
   CyclesRoute: CyclesRoute,
+  NiftyRoute: NiftyRoute,
   PositionsRoute: PositionsRoute,
   SettingsRoute: SettingsRoute,
   V5Route: V5Route,
