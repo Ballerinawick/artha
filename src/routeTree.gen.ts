@@ -15,6 +15,7 @@ import { Route as CyclesRouteImport } from './routes/cycles'
 import { Route as NiftyRouteImport } from './routes/nifty'
 import { Route as PositionsRouteImport } from './routes/positions'
 import { Route as SettingsRouteImport } from './routes/settings'
+import { Route as SignalRouteImport } from './routes/signal'
 import { Route as V5RouteImport } from './routes/v5'
 import { Route as ApiLiveRouteImport } from './routes/api.live'
 
@@ -48,6 +49,11 @@ const SettingsRoute = SettingsRouteImport.update({
   path: '/settings',
   getParentRoute: () => rootRouteImport,
 } as any)
+const SignalRoute = SignalRouteImport.update({
+  id: '/signal',
+  path: '/signal',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const V5Route = V5RouteImport.update({
   id: '/v5',
   path: '/v5',
@@ -66,6 +72,7 @@ export interface FileRoutesByFullPath {
   '/nifty': typeof NiftyRoute
   '/positions': typeof PositionsRoute
   '/settings': typeof SettingsRoute
+  '/signal': typeof SignalRoute
   '/v5': typeof V5Route
   '/api/live': typeof ApiLiveRoute
 }
@@ -76,6 +83,7 @@ export interface FileRoutesByTo {
   '/nifty': typeof NiftyRoute
   '/positions': typeof PositionsRoute
   '/settings': typeof SettingsRoute
+  '/signal': typeof SignalRoute
   '/v5': typeof V5Route
   '/api/live': typeof ApiLiveRoute
 }
@@ -87,6 +95,7 @@ export interface FileRoutesById {
   '/nifty': typeof NiftyRoute
   '/positions': typeof PositionsRoute
   '/settings': typeof SettingsRoute
+  '/signal': typeof SignalRoute
   '/v5': typeof V5Route
   '/api/live': typeof ApiLiveRoute
 }
@@ -99,6 +108,7 @@ export interface FileRouteTypes {
     | '/nifty'
     | '/positions'
     | '/settings'
+    | '/signal'
     | '/v5'
     | '/api/live'
   fileRoutesByTo: FileRoutesByTo
@@ -109,6 +119,7 @@ export interface FileRouteTypes {
     | '/nifty'
     | '/positions'
     | '/settings'
+    | '/signal'
     | '/v5'
     | '/api/live'
   id:
@@ -119,6 +130,7 @@ export interface FileRouteTypes {
     | '/nifty'
     | '/positions'
     | '/settings'
+    | '/signal'
     | '/v5'
     | '/api/live'
   fileRoutesById: FileRoutesById
@@ -130,6 +142,7 @@ export interface RootRouteChildren {
   NiftyRoute: typeof NiftyRoute
   PositionsRoute: typeof PositionsRoute
   SettingsRoute: typeof SettingsRoute
+  SignalRoute: typeof SignalRoute
   V5Route: typeof V5Route
   ApiLiveRoute: typeof ApiLiveRoute
 }
@@ -178,6 +191,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof SettingsRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/signal': {
+      id: '/signal'
+      path: '/signal'
+      fullPath: '/signal'
+      preLoaderRoute: typeof SignalRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/v5': {
       id: '/v5'
       path: '/v5'
@@ -202,6 +222,7 @@ const rootRouteChildren: RootRouteChildren = {
   NiftyRoute: NiftyRoute,
   PositionsRoute: PositionsRoute,
   SettingsRoute: SettingsRoute,
+  SignalRoute: SignalRoute,
   V5Route: V5Route,
   ApiLiveRoute: ApiLiveRoute,
 }

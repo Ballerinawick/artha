@@ -40,6 +40,15 @@ export function liveGap(symbol: string, strike: number, snap: LiveGapSnap | null
   if (!m) { m = new Map(); b.gaps.set(symbol, m); }
   if (snap) m.set(strike, snap); else m.delete(strike);
 }
+/** Symbols that have any live price on the bus. */
+export function liveSymbols(): string[] {
+  return [...bus().px.keys()].sort();
+}
+/** Latest price of every contract of a symbol seen on the live bus (read only; used by the Signal page). */
+export function livePricesOf(symbol: string): Map<string, LivePx> {
+  const m = bus().px.get(symbol);
+  return m ? new Map(m) : new Map();
+}
 export function liveGapsOf(symbol: string): LiveGapSnap[] {
   const m = bus().gaps.get(symbol);
   return m ? [...m.values()].sort((a, b) => a.strike - b.strike) : [];

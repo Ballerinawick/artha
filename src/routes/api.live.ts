@@ -15,12 +15,14 @@ export const Route = createFileRoute("/api/live")({
       GET: async ({ request }) => {
         const url = new URL(request.url);
         const symbol = (url.searchParams.get("symbol") ?? "NIFTY").toUpperCase();
-        if (!/^[A-Z][A-Z0-9&-]{0,19}$/.test(symbol)) return new Response("bad symbol", { status: 400 });
+        const signalView = url.searchParams.get("view") === "signal";
+        if (!(signalView && symbol === "ALL") && !/^[A-Z][A-Z0-9&-]{0,19}$/.test(symbol)) return new Response("bad symbol", { status: 400 });
         if (clients >= MAX_CLIENTS) return new Response("busy", { status: 503, headers: { "retry-after": "10" } });
-        const { liveSnapshot, liveSubscribe, liveThrottle, liveVersion, sseFrame } = await import("@/lib/dhan/live-bus");
+        const { liveSnapshot, liveSubscribe, liveThrottle, liveVersion, sseFrame, livePricesOf, liveSymbols } = await import("@/lib/dhan/live-bus");
         const every = liveThrottle(url.searchParams.get("ms"));
         const rawStrike = Number(url.searchParams.get("strike"));
         const wantedStrike = Number.isFinite(rawStrike) && rawStrike > 0 ? rawStrike : null;
+        // view=signal: also push the latest price of every contract (symbol=ALL: every symbol). Signal page, read only.
         const enc = new TextEncoder();
         let timer: ReturnType<typeof setInterval> | null = null;
         let ping: ReturnType<typeof setInterval> | null = null;
@@ -58,10 +60,23 @@ export const Route = createFileRoute("/api/live")({
               last = key;
               send(sseFrame("px", snap, ++n));
             };
+            let lastAll = "";
+            const pushAll = () => {
+              if (!signalView) return;
+              const syms = symbol === "ALL" ? liveSymbols() : [symbol];
+              const list: [string, string, number, number, number][] = [];
+              for (const sy of syms) for (const p of livePricesOf(sy).values()) list.push([sy, p.kind, p.strike, p.ltp, p.t]);
+              if (!list.length) return;
+              const key = JSON.stringify(list);
+              if (key === lastAll) return;
+              lastAll = key;
+              send(sseFrame("all", { symbol, px: list }));
+            };
             push();
-            timer = setInterval(push, every);
+            pushAll();
+            timer = setInterval(() => { push(); pushAll(); }, every);
             ping = setInterval(() => send(sseFrame("ping", { t: Date.now() })), 15_000);
-            off = liveSubscribe((e) => { if (e.symbol === symbol) send(sseFrame("mark", e)); });
+            off = liveSubscribe((e) => { if (e.symbol === symbol || (signalView && symbol === "ALL")) send(sseFrame("mark", e)); });
             request.signal.addEventListener("abort", () => { stop(); try { ctrl.close(); } catch { /* closed */ } });
           },
           cancel() { stop(); },
